@@ -24,6 +24,11 @@
  *   - On iOS the keyboard is avoided with padding, which the 92 % cap includes,
  *     so the body shrinks and keeps the focused field and the submit row in
  *     view. Android resizes the window for the keyboard on its own.
+ *   - A caller may pin its primary actions in `footer`, rendered after the
+ *     body `ScrollView` (outside the scroll) so they stay visible at any
+ *     scroll position; the panel provides the elevated `Surface` level for
+ *     its contents (`SurfaceLevelContext`), so controls inside read the
+ *     elevated fills/borders their `surfaceElevated` ground requires.
  *
  * Accessibility contract:
  *   - The scrim is hidden from assistive technology entirely (it used to be
@@ -108,10 +113,23 @@
  *         undefined `scrollEventThrottle`, so no scroll events bridge to
  *         JS at all for an offset nobody reads; secure sheets stream at
  *         16 ms.
- *     The epoch resets in the Modal `onDismiss` wrapper (not on the
+ *     The epoch resets when dismissal *completes* (not on the
  *     `visible` flip, which would interrupt the slide-out), so the
  *     *next* presentation of a long-lived sheet slides again instead of
- *     losing its animation forever after the first reveal.
+ *     losing its animation forever after the first reveal. Completion
+ *     itself is platform-split: iOS/web fire the Modal `onDismiss`
+ *     after the slide-out, but Android never dispatches it (RN gates
+ *     `onDismiss` to iOS only — `ReactModalHostView` registers just an
+ *     onShow listener), so on Android the completion is synthesised
+ *     from the `visible` true→false edge after the slide-out settles
+ *     (0 ms when the effective `animationType` is already `'none'`),
+ *     guarded to fire exactly once per showing and cancelled by a
+ *     re-show (a rapid reopen must not have focus/announcement yanked
+ *     out of the new presentation; the deferred epoch reset then
+ *     applies at that next show instead). The same idempotent
+ *     completion backs the Modal `onDismiss` prop on every platform,
+ *     so a late/duplicate dismissal event can never double-fire the
+ *     return-focus move or the caller's `onDismiss`.
  *     Engagement goes through that same ref-counted guard:
  *     `preventScreenCaptureAsync` (Android `FLAG_SECURE`; iOS secure
  *     canvas) and the iOS app-switcher blur engage with the first hold
@@ -167,6 +185,7 @@ import { Spacing, type Theme } from '../../theme/tokens';
 import { IconButton } from './Button';
 import { RowClose } from './Icon';
 import { announce } from './States';
+import { SurfaceLevelContext } from './Surface';
 import { Text } from './Text';
 
 /**
@@ -225,19 +244,22 @@ export interface SheetProps {
    */
   onBlockedBack?: () => void;
   /**
-   * Fired by the Modal after dismissal completes (the slide-out has
-   * finished and the underlying screen is presented again). The moment to
-   * return accessibility focus to the row that invoked the sheet — doing
-   * it from the close handler races the still-presented dialog window.
-   * Chained *after* `returnFocus` (see below), so a caller handler that
-   * consumes/clears its own invoker ref cannot starve the focus return.
+   * Fired after dismissal completes (the slide-out has finished and the
+   * underlying screen is presented again) — on iOS/web from the Modal
+   * `onDismiss`, on Android synthesised from the `visible` flip (RN
+   * never dispatches `onDismiss` there), exactly once per showing. The
+   * moment to return accessibility focus to the row that invoked the
+   * sheet — doing it from the close handler races the still-presented
+   * dialog window. Chained *after* `returnFocus` (see below), so a
+   * caller handler that consumes/clears its own invoker ref cannot
+   * starve the focus return.
    */
   onDismiss?: () => void;
   /**
    * Where accessibility focus returns when the sheet finishes dismissing:
    * the invoker (button/row) that opened it, held in a ref the caller
-   * already maintains for the invoker. Applied in the Modal `onDismiss`
-   * wrapper, before `onDismiss`: iOS moves focus
+   * already maintains for the invoker. Applied at dismissal completion
+   * (see `onDismiss`), before `onDismiss`: iOS moves focus
    * (`setAccessibilityFocus`), Android announces `label` (the iOS-only
    * focus stub cannot move TalkBack focus), web announces `label` and
    * best-effort DOM-focuses the target. Without this, dismissing a sheet
@@ -255,6 +277,28 @@ export interface SheetProps {
   title: string;
   subtitle?: string;
   children: React.ReactNode;
+  /**
+   * Pinned actions rendered after (below) the scrolling body, inside the
+   * panel but outside the body `ScrollView`: they stay visible above the
+   * panel's bottom padding whatever the body's scroll position, and the
+   * 92 % host cap shrinks the body around them (`flexShrink` on the body).
+   * This is the slot for a sheet's primary row (Cancel/Create, Copy/"I've
+   * saved it", Cancel/"Delete everything") — actions that must never be
+   * one scroll-to-the-end away behind a long form or inventory. The panel
+   * already supplies the horizontal inset (`SHEET_PANEL_PADDING_X`) and
+   * the bottom padding (`max(insets.bottom, spacing.lg)`), so the footer
+   * wrapper adds only the stacked-actions gap (`spacing.lg`). Like the
+   * body, the footer is gated while a `secure` engagement is pending
+   * (nothing new renders in the still-unprotected dialog).
+   */
+  footer?: React.ReactNode;
+  /**
+   * Whether the body `ScrollView` shows its vertical scroll indicator.
+   * Defaults to `false` (the indicator is noise on a short sheet); a long
+   * form sheet opts in so hidden overflow is cued instead of discoverable
+   * only by swiping.
+   */
+  showsVerticalScrollIndicator?: boolean;
   testID?: string;
   /** Remounts the body ScrollView (scroll reset) when this changes. */
   resetKey?: string | number;
@@ -301,6 +345,19 @@ const BLOCKED_BACK_MESSAGE = 'Still finishing — wait for it to complete';
 const BLOCKED_BACK_ANNOUNCE_THROTTLE_MS = 2_000;
 
 /**
+ * Android dismissal-completion settle time after the `visible` flip
+ * when the effective `animationType` is `'slide'`: the slide-out is
+ * the framework `config_shortAnimTime` window animation (200 ms), so
+ * 300 ms lets the dialog leave before the return-focus announcement,
+ * the caller's `onDismiss` and the secure-epoch key reset run — a
+ * shorter wait races the still-presented dialog, a longer one leaves
+ * TalkBack silent over a gone sheet. `'none'` presentations (secure
+ * epoch engaged, Reduce Motion) have no slide-out to wait for and
+ * complete at 0 ms (see the module note on Android `onDismiss`).
+ */
+const SHEET_SLIDE_DISMISS_SETTLE_MS = 300;
+
+/**
  * The sheet's elevation token (light: a real shadow + Android elevation;
  * dark: deliberate zeros — shadow cannot separate near-black surfaces, so
  * the lifted `surfaceElevated` fill and border do the work there).
@@ -320,6 +377,8 @@ export function Sheet({
   title,
   subtitle,
   children,
+  footer,
+  showsVerticalScrollIndicator = false,
   testID,
   resetKey,
   secure = false,
@@ -330,10 +389,11 @@ export function Sheet({
   const insets = useSafeAreaInsets();
   // Bumped once capture protection engages so the Modal remounts and its
   // Android dialog is recreated sampling `FLAG_SECURE` (module note).
-  // Reset to 0 in the Modal `onDismiss` wrapper (below) — never on the
-  // `visible` flip, which would kill the slide-out mid-animation — so a
-  // later presentation of a long-lived sheet slides again instead of
-  // inheriting `animationType: 'none'` forever after its first reveal.
+  // Reset to 0 when dismissal *completes* (`performDismiss` below) —
+  // never synchronously on the `visible` flip, which would kill the
+  // slide-out mid-animation — so a later presentation of a long-lived
+  // sheet slides again instead of inheriting `animationType: 'none'`
+  // forever after its first reveal.
   const [secureEpoch, setSecureEpoch] = useState(0);
   // True only between engagement landing (prevent awaited + epoch bumped,
   // in the same commit, so the new dialog is created after the activity
@@ -468,19 +528,35 @@ export function Sheet({
     focusTitle();
   };
 
+  // Latest dismissal inputs for the completion below: read through refs
+  // (refreshed every commit) because on Android the completion runs
+  // ~one slide-out after the `visible` flip — by then a caller may have
+  // refreshed the invoker label (workspaces save/clear success updates
+  // it before closing) or swapped its handler, and the stale closures
+  // captured at close time must not win. Same pattern as
+  // `onSecureChangeRef` above.
+  const returnFocusRef = useRef(returnFocus);
+  const onDismissRef = useRef(onDismiss);
+  const resetKeyRef = useRef(resetKey);
+  useEffect(() => {
+    returnFocusRef.current = returnFocus;
+    onDismissRef.current = onDismiss;
+    resetKeyRef.current = resetKey;
+  });
+
   // Return focus to the invoker on dismiss (the `returnFocus` prop):
   // iOS moves VoiceOver focus, Android announces the invoker's label
   // (`setAccessibilityFocus` is an iOS-only stub there), web announces
   // and best-effort DOM-focuses. Mirrors the workspaces budget-editor
   // pattern this generalises.
   const restoreReturnFocus = () => {
-    const target = returnFocus?.ref.current;
+    const target = returnFocusRef.current?.ref.current;
     if (target == null) return;
     if (Platform.OS === 'ios') {
       const node = findNodeHandle(target as never) ?? target;
       AccessibilityInfo.setAccessibilityFocus(node as never);
     } else {
-      if (returnFocus?.label) announce(returnFocus.label);
+      if (returnFocusRef.current?.label) announce(returnFocusRef.current.label);
       if (Platform.OS === 'web') {
         try {
           const node = findNodeHandle(target as never) as unknown as {
@@ -540,18 +616,102 @@ export function Sheet({
     }
   }, [secureEpoch, visible, resetKey]);
 
-  // Modal `onDismiss` wrapper (fires after dismissal completes — the
-  // underlying screen is presented again, so focus moves are safe here
-  // and the secure epoch can reset without disturbing the slide-out).
-  const handleDismiss = () => {
+  // Dismissal completion (module note): secure-epoch/scroll reset,
+  // return-focus, then the caller's `onDismiss`. Idempotent per
+  // showing — `dismissConsumedRef` is reset on the next rising edge —
+  // so the Android synthesis below and a Modal `onDismiss` landing in
+  // any order (or twice) run the chain exactly once. On iOS/web this
+  // is driven by the real Modal `onDismiss` (after the slide-out, so
+  // focus moves and the epoch key reset are safe here); on Android the
+  // `visible` falling-edge effect synthesises it.
+  const hasShownRef = useRef(visible);
+  const dismissConsumedRef = useRef(false);
+  const epochResetPendingRef = useRef(false);
+  const pendingDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const performDismiss = () => {
+    if (!hasShownRef.current || dismissConsumedRef.current) return;
+    dismissConsumedRef.current = true;
+    hasShownRef.current = false;
+    epochResetPendingRef.current = false;
+    if (pendingDismissTimerRef.current != null) {
+      clearTimeout(pendingDismissTimerRef.current);
+      pendingDismissTimerRef.current = null;
+    }
     setSecureEpoch(0);
     setSecureEngaged(false);
     headerFocusedRef.current = false;
     bodyScrollOffsetRef.current = 0;
-    bodyScrollKeyRef.current = resetKey;
+    bodyScrollKeyRef.current = resetKeyRef.current;
     restoreReturnFocus();
-    onDismiss?.();
+    onDismissRef.current?.();
   };
+  const performDismissRef = useRef(performDismiss);
+  useEffect(() => {
+    performDismissRef.current = performDismiss;
+  });
+
+  // Cancel a pending Android completion on unmount: firing it into an
+  // unmounted sheet would set state on a dead instance, and an unmount
+  // that replaces the sheet wholesale has already superseded its
+  // return-focus path.
+  useEffect(
+    () => () => {
+      if (pendingDismissTimerRef.current != null) {
+        clearTimeout(pendingDismissTimerRef.current);
+        pendingDismissTimerRef.current = null;
+      }
+    },
+    []
+  );
+
+  // Android dismissal synthesis (module note): RN's Modal `onDismiss`
+  // is iOS-only, so without this the whole completion chain above is
+  // dead on Android — no TalkBack return, no caller cleanup, no epoch
+  // reset. On the `visible` true→false edge, schedule the completion
+  // for when the slide-out settles: `SHEET_SLIDE_DISMISS_SETTLE_MS`
+  // when the effective `animationType` is `'slide'`, 0 ms when it is
+  // already `'none'` (secure epoch engaged / Reduce Motion — nothing
+  // is animating, and the epoch key change cannot kill a slide-out
+  // that does not exist). A re-show before the timer fires cancels
+  // the completion (focus/announcement must not fire into the reopened
+  // sheet) but applies the deferred epoch reset at that next show, so
+  // the reopened presentation still slides / re-engages fresh. iOS/web
+  // keep the real Modal `onDismiss` (animation-end timing, exactly
+  // once via the same idempotent completion).
+  const prevVisibleRef = useRef(visible);
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current;
+    prevVisibleRef.current = visible;
+    if (visible) {
+      hasShownRef.current = true;
+      if (wasVisible) return;
+      // Rising edge: a new showing. Any completion still pending from
+      // the previous showing is cancelled (see above); its deferred
+      // epoch reset applies now, at this next show.
+      dismissConsumedRef.current = false;
+      if (pendingDismissTimerRef.current != null) {
+        clearTimeout(pendingDismissTimerRef.current);
+        pendingDismissTimerRef.current = null;
+      }
+      if (epochResetPendingRef.current) {
+        epochResetPendingRef.current = false;
+        setSecureEpoch(0);
+      }
+      return;
+    }
+    if (!wasVisible) return;
+    if (!hasShownRef.current || dismissConsumedRef.current) return;
+    if (Platform.OS !== 'android') return;
+    const effectiveAnimationType = reduceMotion || secureEpoch > 0 ? 'none' : 'slide';
+    epochResetPendingRef.current = true;
+    pendingDismissTimerRef.current = setTimeout(
+      () => {
+        pendingDismissTimerRef.current = null;
+        performDismissRef.current();
+      },
+      effectiveAnimationType === 'slide' ? SHEET_SLIDE_DISMISS_SETTLE_MS : 0
+    );
+  }, [visible, secureEpoch, reduceMotion]);
 
   // Blocked dismissal (mutation in flight): announce, throttled, when the
   // caller supplies no handler, so back/Escape/Close never reads as a
@@ -579,7 +739,10 @@ export function Sheet({
       navigationBarTranslucent
       onRequestClose={handleBack}
       onShow={handleShow}
-      onDismiss={handleDismiss}
+      // The idempotent completion: the real dismissal event on iOS/web,
+      // dead (never dispatched) on Android where the `visible`-edge
+      // synthesis above drives the same completion instead.
+      onDismiss={performDismiss}
       testID={testID}
     >
       <View style={styles.root}>
@@ -587,47 +750,55 @@ export function Sheet({
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
           style={styles.host}
         >
-          <View
-            accessibilityViewIsModal
-            // Web-only modal trait; RN's native types do not declare it, and
-            // react-native-web maps it to aria-modal. Spread so the prop is
-            // absent (not false) on native.
-            {...(Platform.OS === 'web' ? { accessibilityModal: true } : null)}
-            style={[
-              styles.sheet,
-              {
-                backgroundColor: theme.colors.surfaceElevated,
-                // `borderElevated`, not the weakest `border`: the sheet sits
-                // above `surface`, and in dark the plain border is 1.03:1
-                // on the elevated fill — effectively no outline at all.
-                borderColor: theme.colors.borderElevated,
-                borderWidth: theme.hairline,
-                borderTopLeftRadius: theme.radius.xl,
-                borderTopRightRadius: theme.radius.xl,
-                paddingTop: theme.spacing.lg,
-                paddingHorizontal: SHEET_PANEL_PADDING_X,
-                paddingBottom: Math.max(insets.bottom, theme.spacing.lg),
-                gap: theme.spacing.md,
-              },
-              elevatedShadow(theme),
-            ]}
-          >
-            <View style={[styles.header, { gap: theme.spacing.md }]}>
-              <View
-                ref={headerRef}
-                accessible
-                accessibilityRole="header"
-                accessibilityLabel={subtitle ? `${title}. ${subtitle}` : title}
-                style={styles.title}
-              >
-                <Text variant="headline">{title}</Text>
-                {subtitle ? (
-                  <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
-                    {subtitle}
-                  </Text>
-                ) : null}
-              </View>
-              {/* While `!dismissible` the X stays *enabled-but-intercepted*
+          {/* Elevated ground for everything inside the panel: the sheet
+              paints `surfaceElevated`, so Button/IconButton/ListRow must
+              read the `elevated` level to engage their elevated resting/
+              pressed fills and borders. Without this provider those fixes
+              are inert in production sheets (the context is null outside
+              a `Surface`). Scoped to the panel only — the scrim and the
+              host stay outside it. */}
+          <SurfaceLevelContext.Provider value="elevated">
+            <View
+              accessibilityViewIsModal
+              // Web-only modal trait; RN's native types do not declare it, and
+              // react-native-web maps it to aria-modal. Spread so the prop is
+              // absent (not false) on native.
+              {...(Platform.OS === 'web' ? { accessibilityModal: true } : null)}
+              style={[
+                styles.sheet,
+                {
+                  backgroundColor: theme.colors.surfaceElevated,
+                  // `borderElevated`, not the weakest `border`: the sheet sits
+                  // above `surface`, and in dark the plain border is 1.03:1
+                  // on the elevated fill — effectively no outline at all.
+                  borderColor: theme.colors.borderElevated,
+                  borderWidth: theme.hairline,
+                  borderTopLeftRadius: theme.radius.xl,
+                  borderTopRightRadius: theme.radius.xl,
+                  paddingTop: theme.spacing.lg,
+                  paddingHorizontal: SHEET_PANEL_PADDING_X,
+                  paddingBottom: Math.max(insets.bottom, theme.spacing.lg),
+                  gap: theme.spacing.md,
+                },
+                elevatedShadow(theme),
+              ]}
+            >
+              <View style={[styles.header, { gap: theme.spacing.md }]}>
+                <View
+                  ref={headerRef}
+                  accessible
+                  accessibilityRole="header"
+                  accessibilityLabel={subtitle ? `${title}. ${subtitle}` : title}
+                  style={styles.title}
+                >
+                  <Text variant="headline">{title}</Text>
+                  {subtitle ? (
+                    <Text variant="caption" tone="tertiary" style={{ marginTop: 2 }}>
+                      {subtitle}
+                    </Text>
+                  ) : null}
+                </View>
+                {/* While `!dismissible` the X stays *enabled-but-intercepted*
                   (routed to the blocked handler, with a hint saying why):
                   a truly disabled button receives no press at all, so the
                   tap would be silent and indistinguishable from a hang.
@@ -638,45 +809,53 @@ export function Sheet({
                   so a font-loaded glyph would pop in late on the first open
                   (worst on low-end Android) — the static stroke paints
                   immediately on every presentation. */}
-              <IconButton
-                label="Close"
-                accessibilityHint={!dismissible ? BLOCKED_BACK_MESSAGE : undefined}
-                onPress={!dismissible ? handleBlockedBack : onRequestClose}
+                <IconButton
+                  label="Close"
+                  accessibilityHint={!dismissible ? BLOCKED_BACK_MESSAGE : undefined}
+                  onPress={!dismissible ? handleBlockedBack : onRequestClose}
+                >
+                  <RowClose size={18} tone="secondary" />
+                </IconButton>
+              </View>
+              <ScrollView
+                key={resetKey}
+                ref={bodyScrollRef}
+                // `onScroll` stream ONLY for secure sheets (the only readers
+                // of the tracked offset), throttled at 16 ms, with an
+                // undefined throttle for non-secure sheets so their scroll
+                // events never bridge to JS for the unread ref; every sheet
+                // records its resting offset on drag/momentum end so a
+                // flip-to-secure reveal can still restore it. Non-secure
+                // bodies pay no per-frame JS scroll events while typing or
+                // flinging (see the tracking note above).
+                onScroll={secure ? handleBodyScroll : undefined}
+                onScrollEndDrag={handleBodyScroll}
+                onMomentumScrollEnd={handleBodyScroll}
+                scrollEventThrottle={secure ? 16 : undefined}
+                style={styles.body}
+                contentContainerStyle={{ paddingBottom: theme.spacing.xs }}
+                keyboardShouldPersistTaps="handled"
+                showsVerticalScrollIndicator={showsVerticalScrollIndicator}
               >
-                <RowClose size={18} tone="secondary" />
-              </IconButton>
-            </View>
-            <ScrollView
-              key={resetKey}
-              ref={bodyScrollRef}
-              // `onScroll` stream ONLY for secure sheets (the only readers
-              // of the tracked offset), throttled at 16 ms, with an
-              // undefined throttle for non-secure sheets so their scroll
-              // events never bridge to JS for the unread ref; every sheet
-              // records its resting offset on drag/momentum end so a
-              // flip-to-secure reveal can still restore it. Non-secure
-              // bodies pay no per-frame JS scroll events while typing or
-              // flinging (see the tracking note above).
-              onScroll={secure ? handleBodyScroll : undefined}
-              onScrollEndDrag={handleBodyScroll}
-              onMomentumScrollEnd={handleBodyScroll}
-              scrollEventThrottle={secure ? 16 : undefined}
-              style={styles.body}
-              contentContainerStyle={{ paddingBottom: theme.spacing.xs }}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-            >
-              {/* Inner measure wrapper: the panel cap bounds the header, this
+                {/* Inner measure wrapper: the panel cap bounds the header, this
                   bounds the body at the same 640 pt (`Screen` parity) without
                   relying on content-container `alignSelf`/`maxWidth`. */}
-              <View style={[styles.bodyInner, { gap: theme.spacing.lg }]}>
-                {/* Secure gate (module note): no revealed children at all
+                <View style={[styles.bodyInner, { gap: theme.spacing.lg }]}>
+                  {/* Secure gate (module note): no revealed children at all
                     until prevent + remount have landed, so no plaintext
                     frame can paint inside the old unprotected dialog. */}
-                {secure && !secureEngaged ? null : children}
-              </View>
-            </ScrollView>
-          </View>
+                  {secure && !secureEngaged ? null : children}
+                </View>
+              </ScrollView>
+              {/* Pinned footer (see `footer` prop): after the body, before
+                the panel's bottom padding, so primary actions stay put
+                while the body scrolls. Gated with the body while a
+                `secure` engagement is pending. */}
+              {footer != null && !(secure && !secureEngaged) ? (
+                <View style={{ gap: theme.spacing.lg }}>{footer}</View>
+              ) : null}
+            </View>
+          </SurfaceLevelContext.Provider>
         </KeyboardAvoidingView>
         {/* Scrim LAST in the tree (module note): RNW's ModalFocusTrap lands
             on the first programmatically-focusable descendant, so the panel

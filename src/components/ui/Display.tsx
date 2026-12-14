@@ -1538,6 +1538,7 @@ export function SectionHeader({
             variant="overline"
             tone="tertiary"
             tabular
+            numberOfLines={1}
             accessibilityElementsHidden
             importantForAccessibility="no-hide-descendants"
             {...(Platform.OS === 'web'
@@ -1584,7 +1585,17 @@ const styles = StyleSheet.create({
     maxWidth: '100%',
   },
   sectionHeader: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  sectionHeaderRight: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  // `flexShrink` + `minWidth: 0`: the scope token (with its `numberOfLines={1}`
+  // above) truncates inside the header at large Dynamic Type instead of
+  // pushing off the edge — defence-in-depth, since call sites pass short
+  // tokens (`30D`).
+  sectionHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexShrink: 1,
+    minWidth: 0,
+  },
   sectionTitle: { flexShrink: 1 },
   moneyFigureRow: { flexDirection: 'row', alignItems: 'center' },
   // Stretched full-width so the hidden measurers wrap at the real

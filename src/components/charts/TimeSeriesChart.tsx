@@ -83,10 +83,11 @@ import {
   formatMoneyAxis,
   formatTickValue,
   formatTokens,
+  saturatedAdd,
 } from '../../lib/format/numbers';
 import { easeOut } from '../../theme/motion';
 import { useTabFocused } from '../../hooks/useTabWarm';
-import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
+import { haptics, useBoldText, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { announce } from '../ui/States';
 import { Text } from '../ui/Text';
 import {
@@ -139,6 +140,13 @@ const MIN_AXIS_WIDTH = 40;
 const MAX_AXIS_WIDTH = 120;
 /** Approximate advance width of one 11pt axis character, in points. */
 const AXIS_CHAR_WIDTH = 6.5;
+/**
+ * Bold-text widening for that estimate: the 700-weight axis glyphs (iOS Bold
+ * Text bumps the x labels via `ui/Text`, and the y labels via `useBoldText`
+ * below) advance wider than the 600-weight estimate assumes, so every
+ * length-derived axis width scales by this factor while bold is on.
+ */
+const BOLD_AXIS_CHAR_WIDTH_SCALE = 1.12;
 /** Dynamic Type multiplier for axis text, capped so the gutter stays sane. */
 const MAX_FONT_SCALE = 1.3;
 /** Handle opacity at rest: parked on the peak, visible but subordinate. */
@@ -601,12 +609,21 @@ export function createHourTickPrecompute(timestamps: readonly number[]): HourTic
 
 /**
  * Thin a candidate tick set so no two neighbouring labels' estimated ink
- * widths collide: while an adjacent pair needs more than the pixel distance
- * between their buckets, drop one tick — preferring an unprotected (not
- * date-stamped), non-endpoint tick, and preserving the first/last ticks and
- * day-boundary markers where possible. Labels are re-derived after each
- * drop (via the callbacks, which close over the *current* set), so a stamp
- * migrates to the next surviving tick of the new day rather than vanishing.
+ * boxes collide: while an adjacent pair's boxes overlap (plus an 8pt
+ * gutter), drop one tick — preferring an unprotected (not date-stamped),
+ * non-endpoint tick, and preserving the first/last ticks and day-boundary
+ * markers where possible. Labels are re-derived after each drop (via the
+ * callbacks, which close over the *current* set), so a stamp migrates to
+ * the next surviving tick of the new day rather than vanishing.
+ *
+ * When `width` (the container width) is given, the boxes are the *actual*
+ * ink boxes `tickLabelBox` renders: the first tick left-aligned
+ * `[x, x+w]`, middles centred `[x−w/2, x+w/2]` clamped into the container,
+ * the last right-aligned ending at its bucket `[x−w, x]`. Pricing every
+ * pair as centred — `(wA+wB)/2 + 8` — understates the edge pairs by half a
+ * label (`wA+wB/2+8` first, `wA/2+wB+8` last), so thinning stopped while
+ * the first/last glyphs still overstrike their neighbour. Without
+ * `width` (the abstract unit tests) the centred estimate is kept.
  * Exported for tests.
  */
 export function thinCollidingTickIndices(args: {
@@ -614,6 +631,8 @@ export function thinCollidingTickIndices(args: {
   xs: readonly number[];
   labelWidthFor: (index: number, indices: readonly number[]) => number;
   isProtected: (index: number, indices: readonly number[]) => boolean;
+  /** Container width; enables real edge-aligned ink-box collision. */
+  width?: number;
 }): number[] {
   const result = [...args.indices];
   for (let iter = 0; iter < args.indices.length; iter++) {
@@ -622,10 +641,33 @@ export function thinCollidingTickIndices(args: {
       const a = result[i];
       const b = result[i + 1];
       if (a === undefined || b === undefined) continue;
-      const needed = (args.labelWidthFor(a, result) + args.labelWidthFor(b, result)) / 2 + 8;
-      if (needed > (args.xs[b] ?? 0) - (args.xs[a] ?? 0)) {
-        collision = i;
-        break;
+      const wA = args.labelWidthFor(a, result);
+      const wB = args.labelWidthFor(b, result);
+      if (args.width !== undefined) {
+        const boxA = tickLabelBox({
+          index: a,
+          tickIndices: result,
+          x: args.xs[a] ?? 0,
+          width: args.width,
+          labelWidth: wA,
+        });
+        const boxB = tickLabelBox({
+          index: b,
+          tickIndices: result,
+          x: args.xs[b] ?? 0,
+          width: args.width,
+          labelWidth: wB,
+        });
+        if (boxB.left < boxA.left + wA + 8) {
+          collision = i;
+          break;
+        }
+      } else {
+        const needed = (wA + wB) / 2 + 8;
+        if (needed > (args.xs[b] ?? 0) - (args.xs[a] ?? 0)) {
+          collision = i;
+          break;
+        }
       }
     }
     if (collision < 0) break;
@@ -733,6 +775,8 @@ interface StaticPlotProps {
   plotWidth: number;
   axisWidth: number;
   axisFontSize: number;
+  /** Y tick label weight: 700 under iOS Bold Text, else 600 (see the root). */
+  axisFontWeight: number;
   formatTickLabel: (value: number) => string;
   line: string;
   area: string;
@@ -770,6 +814,7 @@ const StaticPlot = React.memo(function StaticPlot({
   plotWidth,
   axisWidth,
   axisFontSize,
+  axisFontWeight,
   formatTickLabel,
   line,
   area,
@@ -898,7 +943,7 @@ const StaticPlot = React.memo(function StaticPlot({
                   y={yScale(t) + axisFontSize * 0.36}
                   fill={axisLabelColor}
                   fontSize={axisFontSize}
-                  fontWeight={600}
+                  fontWeight={axisFontWeight}
                   letterSpacing={0.3}
                   textAnchor="end"
                 >
@@ -1210,6 +1255,16 @@ interface TimeSeriesChartInnerProps extends TimeSeriesChartProps {
    * latch below reads only this mount-time value.
    */
   focusedAtMount: boolean;
+  /**
+   * Live tab focus, mirrored by the wrapper into this stable ref object on
+   * every wrapper render (the wrapper already subscribes to `useTabFocused`,
+   * so a flip re-renders only the shell). The tuple-reset effect reads
+   * `.current` at announce time, so a selection clear in a blurred,
+   * always-mounted tab drops silently instead of speaking over the
+   * foreground screen — without the ref, gating on focus would mean passing
+   * the boolean as a prop and re-rendering this memoised inner on each flip.
+   */
+  tabFocusedRef: { current: boolean };
 }
 
 const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
@@ -1227,9 +1282,18 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   accessibilityLabel,
   metricLabel,
   focusedAtMount,
+  tabFocusedRef,
 }: TimeSeriesChartInnerProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
+  // iOS Bold Text: `ui/Text` bumps its weights (600→700) while the OS setting
+  // is on, x tick labels included. The SVG y labels are not `ui/Text`, so
+  // they read the same setting here and resolve their weight once, as a
+  // primitive prop into the memoised plot — a setting flip re-renders this
+  // root (the hook subscribes it past the memo) and the shallow compare on
+  // `axisFontWeight` re-renders the leaf, nothing else.
+  const boldText = useBoldText();
+  const axisFontWeight = boldText ? 700 : 600;
   // Per-instance SVG ids: on web `url(#…)` resolution is document-global, so
   // two mounted charts must never share a gradient/clip id (see the header).
   // `useId`'s colons are stripped like `TextField`'s description id.
@@ -1342,6 +1406,10 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   const windowFontScale = useChartFontScale();
   const fontScale = Math.min(windowFontScale, MAX_FONT_SCALE);
   const axisFontSize = 11 * fontScale;
+  // Per-character advance for every length-derived axis estimate (y gutter,
+  // x thinning widths, tick-box widening), widened while Bold Text is on:
+  // 700-weight glyphs are wider than the 600-weight estimate assumes.
+  const axisCharWidth = AXIS_CHAR_WIDTH * fontScale * (boldText ? BOLD_AXIS_CHAR_WIDTH_SCALE : 1);
   // Base tick-box width; widened below for offset-bearing hour labels.
   const tickLabelWidthBase = TICK_LABEL_WIDTH * fontScale;
 
@@ -1360,9 +1428,18 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
         ? countTicksFor(maxValue)
         : niceTicks(domainMin, domainMax);
     const longest = ticks.reduce((m, t) => Math.max(m, formatTickLabel(t).length), 0);
-    const needed = Math.ceil(longest * AXIS_CHAR_WIDTH * fontScale) + 4;
+    const needed = Math.ceil(longest * axisCharWidth) + 4;
     return Math.min(MAX_AXIS_WIDTH, Math.max(MIN_AXIS_WIDTH, needed));
-  }, [hasData, domainMin, domainMax, formatTickLabel, fontScale, valueKind, formatTick, maxValue]);
+  }, [
+    hasData,
+    domainMin,
+    domainMax,
+    formatTickLabel,
+    axisCharWidth,
+    valueKind,
+    formatTick,
+    maxValue,
+  ]);
 
   const paddingLeft = axisWidth + 4;
   const plotWidth = Math.max(0, width - paddingLeft - PADDING_RIGHT);
@@ -1486,7 +1563,17 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   // series, not even for one frame; the shared values are external state
   // and are reset from the effect below. A same-window refetch keeps the
   // tuple, so a legitimate scrub survives it.
-  const scrubTuple = scrubTupleKey(n, effTimestamps[0], effTimestamps[n - 1]);
+  //
+  // The `hasData` bit rides the same tuple: switching metric on the *same*
+  // timestamps grid to an all-zero/unmeasured series leaves the timestamp
+  // tuple unchanged, and every creation path is gated on `hasData` — so
+  // without this bit a live selection would survive as a frozen readout
+  // (`$0.00` beside "No activity") that no gesture, AT step or key can
+  // change or clear for the window's life. A `hasData` edge is therefore a
+  // tuple change: render-clear, `resolveScrubIndex` gate, and the effect's
+  // shared-value reset (so flipping back to data cannot resurrect the
+  // stale crosshair/handle) all ride the one mechanism.
+  const scrubTuple = `${scrubTupleKey(n, effTimestamps[0], effTimestamps[n - 1])}:${hasData ? 1 : 0}`;
   const [prevScrubTuple, setPrevScrubTuple] = useState(scrubTuple);
   if (prevScrubTuple !== scrubTuple) {
     setPrevScrubTuple(scrubTuple);
@@ -1765,7 +1852,15 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     // `announceForAccessibility` and web through its aria-live region —
     // `announceForAccessibility` itself is an empty stub on web — so it is
     // called unconditionally, with no double-speak on any platform.
-    if (hadSelection) {
+    //
+    // Focus-gated, via the wrapper's live-focus ref mirror: native tabs keep
+    // charts mounted while blurred, and an AT selection lasts the chart's
+    // life, so an un-gated clear would speak over the foreground
+    // screen at the next bucket roll for a chart nobody is looking at. When
+    // blurred the clear stays silent — the selection is already dropped,
+    // and on return the next AT step speaks the peak bucket through the
+    // adjustable value as usual.
+    if (hadSelection && tabFocusedRef.current) {
       announce('Selection cleared, new window loaded');
     }
 
@@ -1917,7 +2012,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   // a focusable control announcing only `—`/`$0` over an empty plot is a trap.
   const adjustable = scrubbable && n > 1 && hasData;
 
-  const hourCandidates = useMemo(
+  const tickCandidates = useMemo(
     () => selectTickIndices(n, Math.max(2, Math.floor(plotWidth / (tickLabelWidthBase + 16)))),
     [n, plotWidth, tickLabelWidthBase]
   );
@@ -1933,25 +2028,50 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
   );
 
   const tickIndices = useMemo(() => {
-    if (!hourPrecompute || hourCandidates.length < 2) return hourCandidates;
-    // Hour labels can widen past the base box — a date stamp on the first
-    // tick of a new local day, or a UTC-offset suffix on a colliding
-    // (fall-back) hour. Budget those *actual* widths against the pixel
-    // distance between neighbouring ticks and thin only where neighbours
-    // would collide, instead of widening the box over a tick set that was
-    // selected as if every label were 48pt.
+    if (tickCandidates.length < 2 || width === 0) return tickCandidates;
+    // Budget the *actual* label widths against the real ink boxes (see
+    // `thinCollidingTickIndices`) and thin only where neighbours would
+    // collide, instead of widening the box over a tick set that was selected
+    // as if every label were 48pt. Runs at every granularity: the fixed
+    // stride otherwise appends the last bucket after a short remainder gap
+    // (30D: stride 8 lands on 24, then 29 is appended 5 buckets on), which
+    // overstrikes the final pair on narrow plots even though the centred
+    // pairs fit. Hour labels additionally widen past the base box — a date
+    // stamp on the first tick of a new local day, or a UTC-offset suffix on
+    // a colliding (fall-back) hour — so their widths (and day-start
+    // protection) come from the set-dependent precompute; every other
+    // granularity, custom `formatBucket` hour labels included, prices its
+    // labels straight off the formatted strings TickAxis will render.
+    if (hourPrecompute) {
+      return thinCollidingTickIndices({
+        indices: tickCandidates,
+        xs: geometry.xs,
+        width,
+        labelWidthFor: (idx, indices) =>
+          Math.ceil(
+            (hourPrecompute.labelsForSet(indices).labels.get(idx) ?? '').length * axisCharWidth
+          ) + 4,
+        isProtected: (idx, indices) =>
+          hourPrecompute.labelsForSet(indices).dayStartIndices.has(idx),
+      });
+    }
     return thinCollidingTickIndices({
-      indices: hourCandidates,
+      indices: tickCandidates,
       xs: geometry.xs,
-      labelWidthFor: (idx, indices) =>
-        Math.ceil(
-          (hourPrecompute.labelsForSet(indices).labels.get(idx) ?? '').length *
-            AXIS_CHAR_WIDTH *
-            fontScale
-        ) + 4,
-      isProtected: (idx, indices) => hourPrecompute.labelsForSet(indices).dayStartIndices.has(idx),
+      width,
+      labelWidthFor: (idx) =>
+        Math.ceil(bucketLabel(effTimestamps[idx] ?? 0).length * axisCharWidth) + 4,
+      isProtected: () => false,
     });
-  }, [hourCandidates, hourPrecompute, geometry.xs, fontScale]);
+  }, [
+    tickCandidates,
+    hourPrecompute,
+    geometry.xs,
+    width,
+    axisCharWidth,
+    bucketLabel,
+    effTimestamps,
+  ]);
 
   // Final labels for the surviving tick set, from the same precompute the
   // thinning consumed — the width estimate and the axis below read these
@@ -1969,23 +2089,24 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
     [tickIndices, effTimestamps]
   );
 
-  // Hour ticks that collide (the fall-back repeated hour) gain a UTC-offset
-  // suffix (`1:00 AM GMT-4`), and the first tick of a new local day gains a
-  // date stamp (`Sep 28, 12:00 AM`) — both far wider than the fixed 48pt
-  // box. Widen the box to the longest *selected* label when (and only when)
-  // the default hour formatter is in play; the tick selection above has
-  // already thinned neighbours that would collide at that width.
+  // The uniform tick box must fit the widest label it will render — hour
+  // ticks that collide (the fall-back repeated hour) gain a UTC-offset
+  // suffix (`1:00 AM GMT-4`), the first tick of a new local day gains a date
+  // stamp (`Sep 28, 12:00 AM`), and a custom `formatBucket` can say anything
+  // at any granularity. Widen the box to the longest *surviving* label; the
+  // tick selection above has already thinned neighbours that would collide
+  // at their real ink widths.
   const tickLabelWidth = useMemo(() => {
     const base = tickLabelWidthBase;
-    if (!hourTickLabels) return base;
-    const longest = [...hourTickLabels.labels.values()].reduce(
-      (m, label) => Math.max(m, label.length),
-      0
-    );
-    return longest > 0
-      ? Math.max(base, Math.ceil(longest * AXIS_CHAR_WIDTH * fontScale) + 4)
-      : base;
-  }, [tickLabelWidthBase, hourTickLabels, fontScale]);
+    // Longest *surviving* label, from the same strings TickAxis renders:
+    // the precompute map for default hour labels, the formatted bucket
+    // labels everywhere else (a custom `formatBucket` can produce strings
+    // far wider than the 48pt base box, which would clip at one line).
+    const longest = hourTickLabels
+      ? [...hourTickLabels.labels.values()].reduce((m, label) => Math.max(m, label.length), 0)
+      : tickIndices.reduce((m, idx) => Math.max(m, bucketLabel(effTimestamps[idx] ?? 0).length), 0);
+    return longest > 0 ? Math.max(base, Math.ceil(longest * axisCharWidth) + 4) : base;
+  }, [tickLabelWidthBase, hourTickLabels, tickIndices, bucketLabel, effTimestamps, axisCharWidth]);
 
   const hourLabelByTimestamp = useMemo(() => {
     const byTimestamp = new Map<number, string>();
@@ -2028,7 +2149,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
         ? 'No activity recorded in this period'
         : 'No measured data in this period';
     const total = effValues.reduce<number>(
-      (s, v) => s + (v !== null && Number.isFinite(v) ? v : 0),
+      (s, v) => saturatedAdd(s, v !== null && Number.isFinite(v) ? v : 0),
       0
     );
     const peakTs = effTimestamps[peakIndex];
@@ -2172,6 +2293,7 @@ const TimeSeriesChartInner = React.memo(function TimeSeriesChartInner({
               plotWidth={plotWidth}
               axisWidth={axisWidth}
               axisFontSize={axisFontSize}
+              axisFontWeight={axisFontWeight}
               formatTickLabel={formatTickLabel}
               line={geometry.line}
               area={geometry.area}
@@ -2228,5 +2350,17 @@ const styles = StyleSheet.create({
 export const TimeSeriesChart = React.memo(function TimeSeriesChart(props: TimeSeriesChartProps) {
   const focusedTab = useTabFocused();
   const [focusedAtMount] = useState(() => focusedTab);
-  return <TimeSeriesChartInner {...props} focusedAtMount={focusedAtMount} />;
+  // Live-focus mirror for the inner's announce gate (see the tuple effect):
+  // updated during this wrapper's render — it already re-renders on every
+  // focus flip — into a stable ref object, so the memoised inner reads the
+  // current value without re-rendering on flips.
+  const tabFocusedRef = useRef(focusedTab);
+  tabFocusedRef.current = focusedTab;
+  return (
+    <TimeSeriesChartInner
+      {...props}
+      focusedAtMount={focusedAtMount}
+      tabFocusedRef={tabFocusedRef}
+    />
+  );
 });

@@ -81,6 +81,49 @@ function flattenStyleFn(
   return flatten({ props: { style: styleFn } } as StyleNode, state);
 }
 
+/**
+ * The composite `Pressable`'s children callback for a host node, walked the
+ * same way as `pressableStyleOf`. `hovered` is web-only at runtime and
+ * cannot be driven through the host node in this env, so the hover label
+ * branch is pinned by driving this callback directly (the existing
+ * style-callback precedent above); the pressed branch is additionally
+ * pinned through a real responder grant below.
+ */
+function pressableChildrenOf(host: unknown): ((state: Record<string, unknown>) => unknown) | null {
+  type Fiber = {
+    type?: unknown;
+    memoizedProps?: Record<string, unknown>;
+    return?: Fiber | null;
+  };
+  let fiber = (host as { unstable_fiber?: Fiber }).unstable_fiber;
+  while (fiber) {
+    if (
+      typeof fiber.type === 'function' &&
+      (fiber.type as { name?: string }).name === 'Pressable' &&
+      typeof fiber.memoizedProps?.children === 'function'
+    ) {
+      return fiber.memoizedProps.children as (state: Record<string, unknown>) => unknown;
+    }
+    fiber = fiber.return ?? undefined;
+  }
+  return null;
+}
+
+/** WCAG contrast for a #RRGGBB pair (the tokens.test.ts helper, locally). */
+function contrast(foreground: string, background: string): number {
+  const luminance = (hex: string): number => {
+    const digits = hex.slice(1);
+    const channels = [0, 2, 4].map((offset) => {
+      const srgb = parseInt(digits.slice(offset, offset + 2), 16) / 255;
+      return srgb <= 0.04045 ? srgb / 12.92 : ((srgb + 0.055) / 1.055) ** 2.4;
+    });
+    return 0.2126 * (channels[0] ?? 0) + 0.7152 * (channels[1] ?? 0) + 0.0722 * (channels[2] ?? 0);
+  };
+  const a = luminance(foreground);
+  const b = luminance(background);
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+}
+
 const eitherAccent = [themes.light.colors.accent, themes.dark.colors.accent];
 const eitherSelected = [themes.light.colors.selectedSubtle, themes.dark.colors.selectedSubtle];
 const eitherDisabledInk = [themes.light.colors.textDisabled, themes.dark.colors.textDisabled];
@@ -91,6 +134,11 @@ const eitherPressedSunkenFill = [
 ];
 const eitherBorderStrong = [themes.light.colors.borderStrong, themes.dark.colors.borderStrong];
 const eitherTertiaryInk = [themes.light.colors.textTertiary, themes.dark.colors.textTertiary];
+const eitherAccentPressedInk = [
+  themes.light.colors.accentPressed,
+  themes.dark.colors.accentPressed,
+];
+const eitherSecondaryInk = [themes.light.colors.textSecondary, themes.dark.colors.textSecondary];
 
 type TreeNode = { props?: Record<string, unknown>; children?: unknown[]; type?: unknown };
 
@@ -311,6 +359,124 @@ describe('Segmented', () => {
     expect(eitherSelected).toContain(
       flattenStyleFn(selectedStyle, { pressed: false, hovered: true }).backgroundColor
     );
+  });
+
+  it('keeps the pressed/hover label inks at AA on the pressed fill in both themes', () => {
+    // The pressed/hover wash is `surfacePressedSunken` (pinned above), and
+    // on web `hovered` holds indefinitely while the user reads the label
+    // before clicking. The resting inks fail AA on that fill in light —
+    // `accent` 3.73:1, `textTertiary` 3.92:1 for the 13px caption — which
+    // is why the label darkens only in those states: `accentPressed`
+    // (selected) and `textSecondary` (unselected) must clear 4.5:1 on
+    // the fill in BOTH themes (light 5.35:1 / 5.50:1, dark 9.36:1 /
+    // 5.55:1). The light resting-failure pin records *why* the darkening
+    // exists, in the accentMuted precedent: if a palette tweak lifts
+    // `surfacePressedSunken` enough that the resting inks pass, this pin
+    // — not a silent drift — is what should be revisited.
+    for (const theme of [themes.light, themes.dark]) {
+      expect(
+        contrast(theme.colors.accentPressed, theme.colors.surfacePressedSunken)
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
+        contrast(theme.colors.textSecondary, theme.colors.surfacePressedSunken)
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(
+      contrast(themes.light.colors.accent, themes.light.colors.surfacePressedSunken)
+    ).toBeLessThan(4.5);
+    expect(
+      contrast(themes.light.colors.textTertiary, themes.light.colors.surfacePressedSunken)
+    ).toBeLessThan(4.5);
+  });
+
+  it('darkens the label while pressed on the sunken fill (real press)', async () => {
+    // Driven through Pressability (the responder-grant precedent above),
+    // not a mocked state: a real press on either segment must repaint
+    // its label in the darkened ink, selected and unselected alike.
+    const onChange = jest.fn();
+    const makeSegmented = () => <Segmented options={options} value="7d" onChange={onChange} />;
+    const { rerender } = await renderInTheme(makeSegmented());
+    const touchEvent = {
+      persist: () => {},
+      stopPropagation: () => {},
+      preventDefault: () => {},
+      nativeEvent: {
+        timestamp: 1,
+        locationX: 10,
+        locationY: 10,
+        pageX: 10,
+        pageY: 10,
+        target: 1,
+        touches: [],
+        changedTouches: [],
+      },
+    };
+    const rerenderSegmented = () => rerender(<ThemeProvider>{makeSegmented()}</ThemeProvider>);
+
+    await fireEvent(screen.getByRole('radio', { name: '7D' }), 'responderGrant', touchEvent);
+    await rerenderSegmented();
+    expect(eitherAccentPressedInk).toContain(textColor('7D'));
+
+    await fireEvent(screen.getByRole('radio', { name: '30D' }), 'responderGrant', touchEvent);
+    await rerenderSegmented();
+    expect(eitherSecondaryInk).toContain(textColor('30D'));
+  });
+
+  it('darkens only the truly-pressed-fill label states on hover', async () => {
+    // Hover is web-only at runtime, so drive the children callback
+    // directly (see `pressableChildrenOf`): hovered-unselected sits on
+    // `surfacePressedSunken`, so its label steps to `secondary`;
+    // hovered-selected keeps `selectedSubtle`, where `accent` already
+    // clears 4.5:1, so its label must NOT darken. Resting labels keep
+    // the resting tones (`tertiary` / `accent` with no colour override).
+    await renderInTheme(<Segmented options={options} value="7d" onChange={jest.fn()} />);
+    const labelOf = (radioName: string, state: Record<string, unknown>) => {
+      const childrenFn = pressableChildrenOf(screen.getByRole('radio', { name: radioName }));
+      if (!childrenFn) throw new Error(`no Pressable children callback for ${radioName}`);
+      const element = childrenFn(state) as {
+        props: { tone?: string; style?: { color?: string; fontWeight?: string } };
+      };
+      return element.props;
+    };
+
+    expect(labelOf('30D', { pressed: false, hovered: true }).tone).toBe('secondary');
+    expect(labelOf('30D', { pressed: false, hovered: false }).tone).toBe('tertiary');
+
+    const pressedSelected = labelOf('7D', { pressed: true, hovered: false });
+    expect(pressedSelected.tone).toBe('accent');
+    expect(eitherAccentPressedInk).toContain(pressedSelected.style?.color);
+    expect(pressedSelected.style?.fontWeight).toBe('700');
+
+    const hoveredSelected = labelOf('7D', { pressed: false, hovered: true });
+    expect(hoveredSelected.tone).toBe('accent');
+    expect(hoveredSelected.style?.color).toBeUndefined();
+    expect(hoveredSelected.style?.fontWeight).toBe('700');
+  });
+
+  it('speaks spokenLabel while showing the terse visible label', async () => {
+    // The time-range segments: visible `7D` must announce its expansion,
+    // not the bare code. The visible text is unchanged and the spoken
+    // name starts with it (label-in-name).
+    await renderInTheme(
+      <Segmented
+        options={[
+          { value: '7d', label: '7D', spokenLabel: '7D — Previous 7 completed days' },
+          { value: '30d', label: '30D', spokenLabel: '30D — Previous 30 completed days' },
+        ]}
+        value="7d"
+        onChange={jest.fn()}
+        accessibilityLabel="Range"
+      />
+    );
+    const selected = screen.getByRole('radio', { name: '7D — Previous 7 completed days' });
+    expect(selected.props.accessibilityLabel).toBe('7D — Previous 7 completed days');
+    expect(selected.props.accessibilityState).toEqual({
+      selected: true,
+      checked: true,
+      disabled: false,
+    });
+    expect(screen.getByText('7D')).toBeTruthy();
+    expect(screen.getByText('30D')).toBeTruthy();
   });
 
   it('selects nothing when the value is not among the options', async () => {

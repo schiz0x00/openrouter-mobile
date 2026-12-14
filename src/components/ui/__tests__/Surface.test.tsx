@@ -106,6 +106,22 @@ describe('Surface borders', () => {
     expect(either((theme) => theme.colors.borderElevated)).toContain(elevated.borderColor);
   });
 
+  it('separates a bordered sunken well with borderStrong, not the plain border', async () => {
+    // Sunken vs the page ground is ~1.02:1 (dark) / ~1.07:1 (light), so the
+    // plain border hairline leaves a bordered sunken card reading as loose
+    // text; every other sunken well (States discs, BYOK wells) pairs
+    // borderStrong with its fill. Surface owns that pairing now, so a
+    // `bordered` sunken site needs no per-site override.
+    const sunken = await surfaceStyle(
+      <Surface level="sunken" bordered testID="surface">
+        <RNText>Content</RNText>
+      </Surface>
+    );
+    expect(sunken.borderWidth).toBe(themes.light.hairline);
+    expect(either((theme) => theme.colors.borderStrong)).toContain(sunken.borderColor);
+    expect(either((theme) => theme.colors.border)).not.toContain(sunken.borderColor);
+  });
+
   it('honours an explicit bordered override in both directions', async () => {
     const borderedSunken = await surfaceStyle(
       <Surface level="sunken" bordered testID="surface">
@@ -113,7 +129,7 @@ describe('Surface borders', () => {
       </Surface>
     );
     expect(borderedSunken.borderWidth).toBe(themes.light.hairline);
-    expect(either((theme) => theme.colors.border)).toContain(borderedSunken.borderColor);
+    expect(either((theme) => theme.colors.borderStrong)).toContain(borderedSunken.borderColor);
 
     const borderlessBase = await surfaceStyle(
       <Surface level="base" bordered={false} testID="surface">

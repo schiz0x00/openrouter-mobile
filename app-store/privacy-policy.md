@@ -1,6 +1,6 @@
 # Privacy Policy — OpenRouter Mobile
 
-**Last updated:** 14 December 2026
+**Last updated:** 15 December 2026
 **Applies to:** OpenRouter Mobile for iOS and Android (bundle id / package `ai.openrouter.mobile`)
 **Contact:** makan.midyaty@gmail.com
 
@@ -15,7 +15,7 @@ it keeps that credential in your device's own keychain. Lab logos also load from
 retrieves them from Google's `t0.gstatic.com` faviconV2 service using only a lab's
 public homepage URL), and public https lab/provider icon URLs from OpenRouter's
 provider list through the same proxy. Only public https icon URLs are proxied —
-literal-IP, localhost and metadata-host targets are rejected by the app before
+literal-IP (including non-canonical spellings a WHATWG fetcher would normalise to one), localhost and metadata-host targets are rejected by the app before
 fetching (syntactic checks only, no DNS resolution); whether the proxy refuses
 targets resolving to private addresses is OpenRouter server behaviour not
 verified by the app. No account data or API key is sent on a logo request.
@@ -106,7 +106,7 @@ OpenRouter's image-proxy (`https://openrouter.ai/api/frontend/v1/image-proxy`), 
 retrieves it from Google's faviconV2 service on `t0.gstatic.com` using only the lab's
 public homepage URL. The same proxy also fetches public https lab/provider icon URLs
 from OpenRouter's provider list, retrieving those images from the provider hosts
-that serve them. Only public https icon URLs are proxied — literal-IP, localhost
+that serve them. Only public https icon URLs are proxied — literal-IP (including non-canonical spellings a WHATWG fetcher would normalise to one), localhost
 and metadata-host targets are rejected by the app before fetching (syntactic
 checks only, no DNS resolution); whether the proxy refuses targets resolving
 to private addresses is OpenRouter server behaviour not verified by the app.
@@ -154,26 +154,29 @@ All local. Account-derived items are the first two rows; the preferences below t
 
 | What | Where | Notes |
 | --- | --- | --- |
-| Your OpenRouter API key | iOS Keychain / Android Keystore, via the system secure store | The only secret. Marked *this device only*, so it is readable only while your device is unlocked and is not carried over by a backup to another device. |
+| Your OpenRouter API key | iOS Keychain / Android Keystore, via the system secure store | The only secret. Marked *this device only*, so it is not carried over by a backup to another device. On iOS it is readable only while your device is unlocked; on Android it is stored in the Android Keystore and readable by the app after first unlock (no biometric prompt is used). |
 | A redacted key label, key type, and your OpenRouter account id | On-device app storage (`AsyncStorage`) | For example `sk-or-v1-au7…890`, whether it is a regular or a Management key, and the account id OpenRouter reports. No secret material. This is the account identifier the app's store listing declares. Native builds only: the web build holds this profile in memory for the browsing session and never writes it to storage (theme and marketplace-visibility preferences are stored on web). |
 | Your light / dark / system theme choice | On-device app storage (`AsyncStorage`, key `or.theme.v1`) | Not account data, and not declared. |
 | Your marketplace-visibility choice (whether newly created apps are hidden from OpenRouter's marketplace) | On-device app storage (`AsyncStorage`, key `or.appVisibility.v1`, storing the literal `hidden` when on) | Not account data. This is the one preference that is ever transmitted: when on, account and public API requests send `X-OpenRouter-App-Visibility: hidden` (see section 3). It is not declared as collected data because the value itself never identifies you, and no third party receives it. |
-| The public model catalog and provider-icon list | On-device app files, plus the image cache for lab logos | Credential-free public data (`GET /api/v1/models` needs no key), kept so the catalog opens instantly on the next launch. Nothing account-derived is written there, and the in-app wipe removes it. |
+| The public model catalog and provider-icon list | On-device app files, plus the image cache for lab logos | Credential-free public data (`GET /api/v1/models` needs no key), kept so the catalog opens instantly on the next launch. Native builds only: the web build holds the public catalog and provider logos in memory for the browsing session and never persists them to disk. Nothing account-derived is written there, and the in-app wipe removes it. |
 | Cross-tab coordination markers (`or.credentialCleared.v1`, `or.credentialWipe.v1`) | Browser `localStorage` (web build only) | Not account data and not secret: a random nonce plus a timestamp, and an epoch-millisecond timestamp, written when the credential is cleared or all local data is wiped so other open tabs of the web build learn of the wipe/disconnect and drop the same session. Neither value contains the key, your account id, or any other account data. |
 
 Account figures you see — balance, spend, activity — are **not** stored to disk. They
 are held in memory for the life of the app process and are gone when the app closes or
 is terminated. Only the credential-free public catalog and provider icons above are
-persisted to disk.
+persisted to disk, and only on native builds: on the web they are held in memory for
+the browsing session (see below).
 
 **No biometric gate.** The app does not use Face ID, Touch ID or any other biometric
 prompt, and asks for no protected-resource permission. The key is protected by the
-platform keychain and by the device lock, nothing more.
+platform keychain/keystore and, on iOS, by the device lock, nothing more.
 
 **The web build is different, on purpose.** If you run the web version in a browser,
 there is no system keychain available, so the app refuses to persist your key at all and
 holds it in memory for that browsing session only. It does not fall back to
-`localStorage`, because any script on the page could read that. The one credential-derived
+`localStorage`, because any script on the page could read that. The public model
+catalog and provider logos are kept in memory only on the web — for the browsing
+session — and are never persisted to disk. The one credential-derived
 item ever written in the web build is not the key: when you copy your key, the app stores a
 one-way SHA-256 hash of it (never the key itself) in sessionStorage, solely so the
 clipboard copy can still be cleared after a page reload once its 60-second deadline passes.
@@ -197,7 +200,7 @@ recipients of anything from this app are reached only through OpenRouter's
 image-proxy, server-side: Google's favicon service (`t0.gstatic.com`), only with a
 lab's public homepage URL, and the provider hosts serving public https lab/provider
 icon URLs from OpenRouter's provider list — only public https icon URLs are proxied,
-and literal-IP, localhost and metadata-host targets are rejected by the app before
+and literal-IP (including non-canonical spellings a WHATWG fetcher would normalise to one), localhost and metadata-host targets are rejected by the app before
 fetching (syntactic checks only, no DNS resolution); whether the proxy refuses
 targets resolving to private addresses is OpenRouter server behaviour not verified
 by the app. No user data is sent to any of them.
@@ -211,7 +214,8 @@ key on the clipboard that this app registered — including, where it captured o
 copy of the connected key — removes the stored key label, key type and account id,
 clears every cached account figure from memory, resets your theme preference and your
 marketplace-visibility preference, removes the credential-free public catalog files held
-on disk and the lab-logo disk cache (expo-image), and then tells you exactly what it
+on disk (native builds — the web build holds the catalog in memory only) and the
+lab-logo disk cache (expo-image), and then tells you exactly what it
 removed. A copy still on your clipboard from elsewhere, which this app cannot
 identify, may remain — clear it from your clipboard app. If any part of that fails,
 the app says so rather than reporting a clean sweep.
@@ -235,10 +239,12 @@ That is an OpenRouter action, not an app action. See
 
 **What stays behind after Disconnect:** two things, none of them the key or any
 account figure. (1) Your theme preference (light / dark / system), changeable at any time
-in **Settings → Appearance**. (2) The credential-free
+in **Settings → Appearance**. (2) On native builds, the credential-free
 public catalog files and lab-logo image cache (see section 4): public model/provider data
 and logos only, kept so the catalog opens instantly, with nothing account-derived in
-them. None of these is account data and none is linked to you. Your
+them. The web build holds the catalog and logos in memory for the browsing session
+instead, so none of it is persisted there to stay behind. None of these is account
+data and none is linked to you. Your
 marketplace-visibility preference (`or.appVisibility.v1`) does not stay behind:
 Disconnect resets it to off, so a hidden choice made under one account is not inherited
 by the next account you connect on this device. The full wipe in
@@ -277,7 +283,7 @@ only for the life of the app process. Every request the app makes goes to `openr
 over HTTPS; favicon images are retrieved by its image-proxy from Google's `t0.gstatic.com`
 faviconV2 service (using only a lab's public homepage URL), and public https
 lab/provider icon URLs from OpenRouter's provider list are proxied the same way —
-only public https icon URLs are proxied, with literal-IP, localhost and
+only public https icon URLs are proxied, with literal-IP (including non-canonical spellings a WHATWG fetcher would normalise to one), localhost and
 metadata-host targets rejected by the app before fetching (syntactic checks
 only, no DNS resolution), and whether the proxy refuses targets resolving to
 private addresses is OpenRouter server behaviour not verified by the app. No

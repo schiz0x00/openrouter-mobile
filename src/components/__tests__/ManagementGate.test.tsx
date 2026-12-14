@@ -453,16 +453,31 @@ describe('ManagementGate', () => {
     // external glyph. On the accent fill it must take the label's
     // `onAccent` ink, not the default secondary tone.
     const tints: unknown[] = [];
+    const strokes: string[] = [];
     const walk = (node: unknown): void => {
       if (!node || typeof node !== 'object') return;
       const props = (node as { props?: Record<string, unknown> }).props;
       if (props && 'tintColor' in props) tints.push(props.tintColor);
+      if (props && 'stroke' in props) strokes.push(JSON.stringify(props.stroke));
       const children = (node as { children?: unknown[] }).children;
       if (Array.isArray(children)) children.forEach(walk);
     };
     walk(result.root);
+    // The unlabelled external glyph is a static SVG stroke now, so the
+    // onAccent ink arrives as an ARGB brush payload on `stroke` rather
+    // than a SymbolView `tintColor`.
+    const argbOf = (hex: string): string[] => {
+      const rgb = Number.parseInt(hex.slice(1), 16);
+      const argb = (0xff000000 | rgb) >>> 0;
+      return [String(argb), String(argb | 0)];
+    };
+    const onAccentCandidates = [
+      ...argbOf(themes.dark.colors.onAccent),
+      ...argbOf(themes.light.colors.onAccent),
+    ];
     expect(
-      tints.some((t) => t === themes.dark.colors.onAccent || t === themes.light.colors.onAccent)
+      tints.some((t) => t === themes.dark.colors.onAccent || t === themes.light.colors.onAccent) ||
+        strokes.some((s) => onAccentCandidates.some((c) => s.includes(c)))
     ).toBe(true);
   });
 

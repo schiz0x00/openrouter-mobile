@@ -49,6 +49,7 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { formatWaitDuration } from '../../lib/format/dates';
 import { useCredentialEpoch } from '../../state/credential';
 import { ThemeGate, useTheme } from '../../theme/ThemeProvider';
 import { RefreshLine } from './States';
@@ -65,17 +66,37 @@ export type ScreenChrome =
 const ScreenChromeContext = createContext<ScreenChrome>({ kind: 'stack' });
 
 /**
- * Whether this screen's refresh controls are currently inside their
- * Retry-After wait — the deadline-retired value `ScreenBody` computes from
- * `refreshDisabled || refreshDisabledUntil > now`, published so a
- * `scroll={false}` screen that owns its own list can gate its *own*
- * `RefreshControl` with the same semantics. Without it the list's pull
- * stayed live (or, gated on a locally computed boolean, stayed disabled
- * past the deadline until an unrelated re-render) while `Screen` rendered
- * no native control of its own and only the web pill honoured the wait.
- * Defaults to `false` outside a `Screen`, so a stray read disables nothing.
+ * This screen's refresh-wait state — the deadline-retired value
+ * `ScreenBody` computes from `refreshDisabled || refreshDisabledUntil > now`,
+ * published so a `scroll={false}` screen that owns its own list can gate
+ * (and *name*) its *own* `RefreshControl` with the same semantics.
+ * Without it the list's pull stayed live (or, gated on a locally computed
+ * boolean, stayed disabled past the deadline until an unrelated re-render)
+ * while `Screen` rendered no native control of its own and only the web
+ * pill honoured the wait. Defaults to enabled outside a `Screen`, so a
+ * stray read disables nothing.
+ *
+ * `remainingMs`/`disabledUntil` ride along so a descendant control can
+ * say *how long* the wait is ("Try again in 2m") instead of silently
+ * not moving — a disabled pull with no reason is a dead end. Both retire
+ * at the deadline by `Screen`'s own adaptive wake (minute boundaries
+ * above a minute, per-second inside the final minute — the `ErrorState`
+ * countdown cadence), so the named wait never freezes at its mount
+ * value. `remainingMs` is `0` for the boolean-only form, where no
+ * deadline is known and no duration may be invented.
  */
-const ScreenRefreshDisabledContext = createContext(false);
+export interface ScreenRefreshWait {
+  /** Whether refresh is currently held by a Retry-After wait. */
+  disabled: boolean;
+  /** Epoch-ms deadline behind the wait, when one was named. */
+  disabledUntil?: number;
+  /** Milliseconds left in the wait; `0` when enabled or duration unknown. */
+  remainingMs: number;
+}
+
+const DEFAULT_SCREEN_REFRESH_WAIT: ScreenRefreshWait = { disabled: false, remainingMs: 0 };
+
+const ScreenRefreshDisabledContext = createContext<ScreenRefreshWait>(DEFAULT_SCREEN_REFRESH_WAIT);
 
 /**
  * The enclosing `Screen`'s refresh-disabled state, retired at
@@ -86,7 +107,86 @@ const ScreenRefreshDisabledContext = createContext(false);
  * Retry-After gate remains the correctness layer.
  */
 export function useScreenRefreshDisabled(): boolean {
+  return useContext(ScreenRefreshDisabledContext).disabled;
+}
+
+/**
+ * The same wait with its deadline and remaining milliseconds, for a
+ * descendant control that must *name* the wait (its pull title) rather
+ * than only honour it. Same descendant-only rule as
+ * {@link useScreenRefreshDisabled}.
+ */
+export function useScreenRefreshWait(): ScreenRefreshWait {
   return useContext(ScreenRefreshDisabledContext);
+}
+
+/**
+ * The spoken form of a refresh wait ("58 seconds", "1 hour 5 minutes"),
+ * mirroring `ErrorState`'s spelled countdown: the compact visual form
+ * ("2m") reads as "two em" to a screen reader, so an accessible name
+ * that carries the wait spells it out. Rounding matches
+ * `formatWaitDuration` (exact seconds under a minute, whole minutes
+ * rounded up above it).
+ */
+export function formatRefreshWaitSpelled(remainingMs: number): string {
+  const waitSeconds = Math.ceil(Math.max(0, remainingMs) / 1000);
+  if (waitSeconds < 60) return `${waitSeconds} second${waitSeconds === 1 ? '' : 's'}`;
+  const totalMinutes = Math.ceil(waitSeconds / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
+  if (minutes > 0 || parts.length === 0) parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
+  return parts.join(' ');
+}
+
+/**
+ * The pull-to-refresh control for a `scroll={false}` screen that owns its
+ * own list — the descendant-reader pattern (Models/Keys) as one shared
+ * component, so a screen adopts the deadline-retired gating *and* the
+ * named wait in one element instead of hand-wiring a wrapper per screen:
+ * `enabled` follows the enclosing `Screen`'s wait, and while held the
+ * pull title names the wait ("Try again in 2m", or "Refresh
+ * unavailable" for the boolean-only form) instead of the data age.
+ * `children` forwards untouched (Android clones the refresh element
+ * with the scroll view as its child). The accent rule: textTertiary
+ * tints, never the brand accent. The caller's in-handler Retry-After
+ * gate remains the correctness layer on iOS, where `enabled` is
+ * stripped.
+ */
+export function ScreenRefreshControl({
+  refreshing,
+  onRefresh,
+  title,
+  children,
+}: {
+  refreshing: boolean;
+  onRefresh: () => void;
+  /** §6.9 data-age title, shown while enabled (see `ScreenProps`). */
+  title?: string;
+  children?: React.ReactNode;
+}) {
+  const wait = useScreenRefreshWait();
+  const theme = useTheme();
+  return (
+    <RefreshControl
+      refreshing={refreshing}
+      onRefresh={onRefresh}
+      enabled={!wait.disabled}
+      tintColor={theme.colors.textTertiary}
+      colors={[theme.colors.textTertiary]}
+      progressBackgroundColor={theme.colors.surfaceElevated}
+      title={
+        wait.disabled
+          ? wait.remainingMs > 0
+            ? `Try again in ${formatWaitDuration(wait.remainingMs)}`
+            : 'Refresh unavailable'
+          : title
+      }
+    >
+      {children}
+    </RefreshControl>
+  );
 }
 
 /** Declares the chrome a layout provides to every route rendered inside it. */
@@ -203,9 +303,13 @@ interface ScreenBaseProps {
    * itself. A bare boolean computed at a parent's render time stays `true`
    * until something else re-renders that parent — possibly long past the
    * deadline — so a caller passing only `refreshDisabled` owns re-rendering
-   * at expiry. Passing the deadline instead lets `Screen` hold the one wake
-   * it needs (a single timeout straight to the deadline, then the controls
-   * re-enable) with no polling and no parent re-render. The two compose:
+   * at expiry. Passing the deadline instead lets `Screen` hold the wakes
+   * it needs (at the named wait's label cadence, retiring at the deadline,
+   * then the controls re-enable) with no polling and no parent re-render.
+   * While the wait runs both controls *name* it — the web pill reads
+   * "Refresh in 2m" (accessible name "Refresh unavailable, try again in
+   * 2 minutes, …") and the native pull title says "Try again in 2m" — so
+   * a disabled refresh is never a silent dead end. The two compose:
    * either one disables. Only meaningful alongside `onRefresh` — without a
    * handler there is no control to disable.
    */
@@ -328,11 +432,13 @@ function ScreenBody({
   // deadline must be able to retire its own disabled state, because the
   // parent that handed it down may not re-render at expiry — the boolean a
   // parent computed from the same error would otherwise stay in force until
-  // an unrelated render. One self-rescheduling timeout straight to the
-  // deadline (the ErrorState countdown's shape, minus its per-second
-  // labelling): zero wakeups while the wait runs, one wake when it ends,
-  // and a deadline pushed out by a fresh 429 simply reschedules. `now` is
-  // mount-seeded state rather than a `Date.now()` read in render, which
+  // an unrelated render. One self-rescheduling timeout at the named wait's
+  // label cadence (the ErrorState countdown's shape): minute-boundary
+  // wakes above a minute, per-second inside the final minute, and a wake
+  // at the deadline itself — so the controls re-enable *and* their named
+  // wait ("try again in …") never freezes at its mount value while it
+  // runs. A deadline pushed out by a fresh 429 simply reschedules. `now`
+  // is mount-seeded state rather than a `Date.now()` read in render, which
   // would make every re-render a fresh clock read.
   const [refreshWaitNow, setRefreshWaitNow] = React.useState(() => Date.now());
   React.useEffect(() => {
@@ -344,10 +450,25 @@ function ScreenBody({
         setRefreshWaitNow(Date.now());
         return;
       }
-      // `setTimeout` overflows past ~24.8 days; cap the sleep and let the
-      // next wake recompute — a server-named wait never legitimately runs
-      // that long, but the cap costs nothing.
-      timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+      // Adaptive cadence (the `ErrorState` countdown's shape): the named
+      // wait is second-precise below a minute and minute-precise at/above
+      // it (`formatWaitDuration` ceils minutes), so wake at the next label
+      // change — the next minute boundary above 60s, every second inside
+      // the final minute, and at the deadline itself to retire. Sleeping
+      // straight to the deadline (the previous shape) left the pill's
+      // "try again in …" name frozen at its mount value for the whole
+      // wait. `setTimeout` overflows past ~24.8 days; cap the sleep and
+      // let the next wake recompute — a server-named wait never
+      // legitimately runs that long, but the cap costs nothing.
+      const untilNextLabel =
+        remaining > 60_000 ? remaining - (Math.ceil(remaining / 60_000) - 1) * 60_000 : 1000;
+      timer = setTimeout(
+        () => {
+          setRefreshWaitNow(Date.now());
+          schedule();
+        },
+        Math.min(untilNextLabel, 2_147_483_647)
+      );
     };
     schedule();
     return () => {
@@ -357,6 +478,22 @@ function ScreenBody({
   const refreshDeadlineDisabled =
     refreshDisabledUntil !== undefined && refreshDisabledUntil > refreshWaitNow;
   const refreshControlsDisabled = refreshDisabled || refreshDeadlineDisabled;
+  const refreshRemainingMs = refreshDeadlineDisabled
+    ? Math.max(0, refreshDisabledUntil - refreshWaitNow)
+    : 0;
+  const refreshWaitLabel = refreshDeadlineDisabled ? formatWaitDuration(refreshRemainingMs) : null;
+  // Memoized on its three scalars: a fresh object per render would force
+  // every context consumer past its memo on each parent render (the
+  // list-owned refresh wrappers are memoized precisely to avoid that
+  // churn), while the values themselves only change at a wait wake.
+  const refreshWaitState = React.useMemo<ScreenRefreshWait>(
+    () => ({
+      disabled: refreshControlsDisabled,
+      ...(refreshDeadlineDisabled ? { disabledUntil: refreshDisabledUntil } : null),
+      remainingMs: refreshRemainingMs,
+    }),
+    [refreshControlsDisabled, refreshDeadlineDisabled, refreshDisabledUntil, refreshRemainingMs]
+  );
 
   // `chart.plane`, not `colors.background`: §6.4 names the plane a chart sits
   // on as its own role. The two are the same value in both themes today, so
@@ -393,7 +530,20 @@ function ScreenBody({
         accessibilityLabel={
           refreshing
             ? `Refreshing${refreshTitle ? `, ${refreshTitle}` : ''}`
-            : `Refresh${refreshTitle ? `, ${refreshTitle}` : ''}`
+            : refreshDeadlineDisabled
+              ? `Refresh unavailable, try again in ${formatRefreshWaitSpelled(refreshRemainingMs)}${refreshTitle ? `, ${refreshTitle}` : ''}`
+              : refreshControlsDisabled
+                ? `Refresh unavailable${refreshTitle ? `, ${refreshTitle}` : ''}`
+                : `Refresh${refreshTitle ? `, ${refreshTitle}` : ''}`
+        }
+        accessibilityHint={
+          refreshing
+            ? undefined
+            : refreshDeadlineDisabled
+              ? 'Refresh is waiting for the server-named cooldown to finish'
+              : refreshControlsDisabled
+                ? 'Refresh is temporarily unavailable'
+                : undefined
         }
         accessibilityState={{ disabled: refreshing || refreshControlsDisabled, busy: refreshing }}
         style={({
@@ -441,7 +591,11 @@ function ScreenBody({
           variant="captionStrong"
           tone={refreshing || refreshControlsDisabled ? 'disabled' : 'accent'}
         >
-          {refreshing ? 'Refreshing…' : 'Refresh'}
+          {refreshing
+            ? 'Refreshing…'
+            : refreshWaitLabel
+              ? `Refresh in ${refreshWaitLabel}`
+              : 'Refresh'}
         </Text>
       </Pressable>
     ) : null;
@@ -468,7 +622,7 @@ function ScreenBody({
 
   if (!scroll) {
     return (
-      <ScreenRefreshDisabledContext.Provider value={refreshControlsDisabled}>
+      <ScreenRefreshDisabledContext.Provider value={refreshWaitState}>
         <View
           testID={testID}
           style={[styles.flex, ground, { paddingTop: insets.top, paddingBottom: insets.bottom }]}
@@ -482,7 +636,7 @@ function ScreenBody({
   }
 
   return (
-    <ScreenRefreshDisabledContext.Provider value={refreshControlsDisabled}>
+    <ScreenRefreshDisabledContext.Provider value={refreshWaitState}>
       <View style={[styles.flex, ground, { paddingTop: insets.opaqueTop }]}>
         {webRefreshRow}
         {/*
@@ -557,7 +711,18 @@ function ScreenBody({
                 tintColor={theme.colors.textTertiary}
                 colors={[theme.colors.textTertiary]}
                 progressBackgroundColor={theme.colors.surfaceElevated}
-                title={refreshTitle}
+                // While held, the pull title names the wait instead of the
+                // data age — a pull that simply does not move, with no
+                // reason anywhere on screen, is the silent-disable this
+                // replaces. The boolean-only form knows no duration, so
+                // it names the unavailability without inventing one.
+                title={
+                  refreshDeadlineDisabled
+                    ? `Try again in ${formatWaitDuration(refreshRemainingMs)}`
+                    : refreshControlsDisabled
+                      ? 'Refresh unavailable'
+                      : refreshTitle
+                }
               />
             ) : undefined
           }

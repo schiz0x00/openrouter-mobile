@@ -312,7 +312,89 @@ function proxiedFavicon(siteUrl: string): string {
  * metadata spellings (`metadata.google`, `instance-data.*`) are denied
  * outright — they are dotted or not, they are never a lab's icon host.
  */
-function isPublicHttpsUrl(parsed: URL): boolean {
+/**
+ * One label's worth of an IP-literal spelling: decimal digits (which also
+ * covers the octal spellings, `0177`) or a `0x…` hex token.
+ */
+function isNumberLikeLabel(label: string): boolean {
+  return /^\d+$/.test(label) || /^0x[0-9a-f]+$/.test(label);
+}
+
+/**
+ * Whether an already-lowercased, trailing-dot-stripped host must be denied
+ * on syntax alone, without trusting any URL parser's normalisation.
+ *
+ * This is parser-independent on purpose. On native there is no WHATWG
+ * parser: React Native's Blob `URL` captures `hostname` with a raw regex
+ * over the string — no IPv4 normalisation, no percent-decoding — so the
+ * spellings a WHATWG fetcher (the server side of our image proxy) reads as
+ * an IP literal arrive here un-normalised: `127.1`, `127.0.1`, `0.0`,
+ * `169.254.43518`, `0x7f.0.0.1`, `0x7f.1`, `0177.1`, `%31%32%37.0.0.1`. The
+ * dotted-quad / single-integer checks elsewhere in `isPublicHttpsUrl` match
+ * none of those whole-host patterns, so they passed and were sent raw to
+ * the proxy, whose fetcher then normalised them to `127.0.0.1` /
+ * `169.254.169.254` — blind SSRF through our own proxy. Jest/Node cannot
+ * see this (its WHATWG parser normalises first), which is why the predicate
+ * is applied to the raw host string as well as to `parsed.hostname`.
+ *
+ * Denied here: any `%` (percent-encoded host bytes are never a lab's icon
+ * host), any character outside `[a-z0-9.-]` (brackets, underscores,
+ * controls and non-ASCII raw spellings — a punycode host, the form a WHATWG
+ * parser produces, is plain ASCII and still passes), any hex label,
+ * every-label-numeric hosts, and — the WHATWG IPv4 trigger — any host whose
+ * *last* label is numeric/hex-like (`127.1`, `169.254.43518`, `0177.1`): no
+ * real TLD is numeric, so this costs no legitimate host.
+ */
+function hasDeniedHostSyntax(host: string): boolean {
+  if (!host || host.includes('%')) return true;
+  if (!/^[a-z0-9.-]+$/.test(host)) return true;
+  const labels = host.split('.');
+  if (labels.some((label) => label === '')) return true;
+  if (labels.some((label) => /^0x[0-9a-f]+$/.test(label))) return true;
+  if (labels.every(isNumberLikeLabel)) return true;
+  return isNumberLikeLabel(labels[labels.length - 1] ?? '');
+}
+
+/**
+ * The host as written in a raw URL string, lowercased with trailing dots
+ * stripped — or `null` when the string carries no authority (a relative
+ * path resolved against a base, or a scheme with no `//`). Userinfo is
+ * dropped at the last `@`; an IPv6 literal keeps its brackets so the syntax
+ * check rejects it on sight. Extracting from the raw string (rather than
+ * trusting `parsed.hostname`) is what covers both native's un-normalised
+ * regex capture and any with-base mangling `new URL(raw, base)` may do:
+ * `isPublicHttpsUrl` checks this spelling *and* the parsed one.
+ */
+function rawHostFromUrlString(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  let rest: string;
+  if (trimmed.startsWith('//')) {
+    rest = trimmed.slice(2);
+  } else {
+    const schemeEnd = trimmed.indexOf('://');
+    if (schemeEnd === -1) return null;
+    rest = trimmed.slice(schemeEnd + 3);
+  }
+  let authorityEnd = rest.length;
+  for (const separator of ['/', '?', '#', '\\']) {
+    const idx = rest.indexOf(separator);
+    if (idx !== -1 && idx < authorityEnd) authorityEnd = idx;
+  }
+  const authority = rest.slice(0, authorityEnd);
+  const at = authority.lastIndexOf('@');
+  const hostPort = at === -1 ? authority : authority.slice(at + 1);
+  if (!hostPort) return null;
+  if (hostPort.startsWith('[')) {
+    const close = hostPort.indexOf(']');
+    const literal = close === -1 ? hostPort : hostPort.slice(0, close + 1);
+    return literal.toLowerCase().replace(/\.+$/, '');
+  }
+  const colon = hostPort.indexOf(':');
+  const host = colon === -1 ? hostPort : hostPort.slice(0, colon);
+  return host ? host.toLowerCase().replace(/\.+$/, '') : null;
+}
+
+function isPublicHttpsUrl(parsed: URL, rawUrl?: string): boolean {
   if (parsed.protocol !== 'https:') return false;
   if (parsed.username || parsed.password) return false;
   if (parsed.port !== '' && parsed.port !== '443') return false;
@@ -323,6 +405,16 @@ function isPublicHttpsUrl(parsed: URL): boolean {
   if (host.includes(':') || host.startsWith('[')) return false;
   if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
   if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/.test(host)) return false;
+  // Parser-independent syntax denial, on the parsed host and — when the
+  // caller still has the raw string (the direct icon URL, and every nested
+  // `url=` layer) — on the host exactly as written there. See
+  // `hasDeniedHostSyntax`: this is the check native's raw hostname regex
+  // cannot bypass with a short/hex/octal/percent-encoded IP spelling.
+  if (hasDeniedHostSyntax(host)) return false;
+  if (rawUrl !== undefined) {
+    const rawHost = rawHostFromUrlString(rawUrl);
+    if (rawHost !== null && hasDeniedHostSyntax(rawHost)) return false;
+  }
   const labels = host.split('.');
   if (labels.length < 2) return false;
   // An empty label (`.metadata.google`, `metadata..google`,
@@ -355,14 +447,20 @@ const MAX_PROXY_NESTING = 3;
  * literal-IP, single-label/metadata host, plaintext, credentials, odd port,
  * unparseable, or nested past the bound — rejects the whole URL.
  */
-function validateIconUrlLayer(parsed: URL, depth: number): boolean {
+function validateIconUrlLayer(parsed: URL, depth: number, rawUrl?: string): boolean {
   if (depth > MAX_PROXY_NESTING) return false;
-  const isFirstParty = parsed.hostname === 'openrouter.ai';
+  // First-party only when the host *as written* agrees: a raw spelling that
+  // normalises (or, on native, is mangled by a with-base parse) to
+  // `openrouter.ai` over a different written authority must go through the
+  // public-URL checks instead of the first-party shortcut.
+  const rawHost = rawUrl !== undefined ? rawHostFromUrlString(rawUrl) : null;
+  const isFirstParty =
+    parsed.hostname === 'openrouter.ai' && (rawHost === null || rawHost === 'openrouter.ai');
   if (isFirstParty) {
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
     if (parsed.port !== '' && parsed.port !== '443') return false;
-  } else if (!isPublicHttpsUrl(parsed)) {
+  } else if (!isPublicHttpsUrl(parsed, rawUrl)) {
     return false;
   }
   const isFavicon = parsed.pathname.includes('faviconV2');
@@ -379,7 +477,7 @@ function validateIconUrlLayer(parsed: URL, depth: number): boolean {
   } catch {
     return false;
   }
-  if (!validateIconUrlLayer(inner, depth + 1)) return false;
+  if (!validateIconUrlLayer(inner, depth + 1, innerRaw)) return false;
   parsed.searchParams.set('url', inner.href);
   return true;
 }
@@ -405,9 +503,29 @@ function candidatesForIconUrl(url: string): string[] {
   } catch {
     return [];
   }
-  if (!validateIconUrlLayer(parsed, 0)) return [];
-  if (parsed.hostname === 'openrouter.ai') return [parsed.href];
-  return [`${IMAGE_PROXY}${encodeURIComponent(parsed.href)}`];
+  // Everything after the parse is inside the try too. On native the parse
+  // succeeding proves nothing about the accesses below: RN's
+  // `URLSearchParams` decodeURIComponent's every pair up front, so a
+  // malformed `%` escape in a proxy/favicon `url=` throws `URIError` the
+  // moment `searchParams` is touched inside `validateIconUrlLayer`, and a
+  // lone surrogate in the URL (the record sanitiser strips controls, not
+  // D800–DFFF) throws in `encodeURIComponent(parsed.href)`. Both used to
+  // propagate out of `VendorLogo`'s render and blank every logo for that
+  // vendor — crash-looping on relaunch while the malformed record is
+  // persisted — instead of falling back to initials/the static table like
+  // every other malformed record. Node's URL never throws either way (it
+  // tolerates bad percents and replaces surrogates with U+FFFD), so this
+  // hole is invisible in Jest without an RN-simulating stub.
+  try {
+    if (!validateIconUrlLayer(parsed, 0, trimmed)) return [];
+    const rawHost = rawHostFromUrlString(trimmed);
+    if (parsed.hostname === 'openrouter.ai' && (rawHost === null || rawHost === 'openrouter.ai')) {
+      return [parsed.href];
+    }
+    return [`${IMAGE_PROXY}${encodeURIComponent(parsed.href)}`];
+  } catch {
+    return [];
+  }
 }
 
 function candidatesForSource(source: LogoSource): string[] {
@@ -492,15 +610,26 @@ export function vendorLogoCandidates(
   }
   const fromTable = Object.hasOwn(STATIC, key) ? STATIC[key] : undefined;
   const fromList = Object.hasOwn(icons, key) ? icons[key] : undefined;
+  // Each source is built behind its own guard: `candidatesForIconUrl`
+  // already swallows native URL throws, but a throw from either side must
+  // degrade to the other source (a malformed live-list URL falls back to
+  // the static table and vice versa), never out of this render-path call.
+  const safeSourceCandidates = (produce: () => string[]): string[] => {
+    try {
+      return produce();
+    } catch {
+      return [];
+    }
+  };
   const ordered =
     kind === 'author'
       ? [
-          fromTable ? candidatesForSource(fromTable) : [],
-          fromList ? candidatesForIconUrl(fromList) : [],
+          fromTable ? safeSourceCandidates(() => candidatesForSource(fromTable)) : [],
+          fromList ? safeSourceCandidates(() => candidatesForIconUrl(fromList)) : [],
         ]
       : [
-          fromList ? candidatesForIconUrl(fromList) : [],
-          fromTable ? candidatesForSource(fromTable) : [],
+          fromList ? safeSourceCandidates(() => candidatesForIconUrl(fromList)) : [],
+          fromTable ? safeSourceCandidates(() => candidatesForSource(fromTable)) : [],
         ];
   const out: string[] = [];
   for (const list of ordered) for (const u of list) if (!out.includes(u)) out.push(u);

@@ -52,6 +52,19 @@ export interface ThemeColors {
    * above 4.5:1 in both themes (pinned in `tokens.test.ts`).
    */
   surfacePressedSunken: string;
+  /**
+   * Pressed/selected state for a control sitting on `surfaceElevated`.
+   * `surfacePressed` is only ~1.19:1 (dark) against the elevated ground,
+   * and reusing `borderStrong` as the fill conflates an outline token
+   * with a fill. This steps one step further from the elevated ground in
+   * each theme (#222F33 at 1.28:1 on the dark elevated fill; #D9D9DE at
+   * 1.41:1 on light white) so the press lands, with primary/secondary/
+   * tertiary ink still above AA on it. It is a press feedback ground,
+   * not a resting text ground — and never a *disabled* fill: `textDisabled`
+   * on the dark value is only ~2.65:1, below the 3:1 floor, so disabled
+   * stays on `surfacePressed` (3.32:1 dark / 3.28:1 light).
+   */
+  surfacePressedElevated: string;
 
   /** Hairlines and card outlines. */
   border: string;
@@ -442,6 +455,11 @@ const darkColors: ThemeColors = {
   // it, vs `surfacePressed`'s 1.19:1): a pressed row inside a sunken well
   // must still read as pressed.
   surfacePressedSunken: '#161F23',
+  // One step beyond `surfacePressed` away from `surfaceElevated`
+  // (1.28:1 on it): a pressed elevated control (a secondary/ghost button
+  // on a sheet ground) must still read as pressed. Never a disabled fill
+  // — `textDisabled` on it is only ~2.65:1 (see the token doc).
+  surfacePressedElevated: '#222F33',
 
   border: '#171C1E',
   borderStrong: '#2A3336',
@@ -498,6 +516,10 @@ const lightColors: ThemeColors = {
   // it, vs `surfacePressed`'s 1.04:1): a pressed row inside a sunken well
   // must still read as pressed.
   surfacePressedSunken: '#D9D9DE',
+  // One step beyond `surfacePressed` away from white `surfaceElevated`
+  // (1.41:1 on it). Same value as light `surfacePressedSunken` — both
+  // step one beyond `surfacePressed` from a near-white ground.
+  surfacePressedElevated: '#D9D9DE',
 
   border: '#E4E4E7',
   borderStrong: '#C9C9CE',

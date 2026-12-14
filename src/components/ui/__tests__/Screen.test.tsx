@@ -14,9 +14,9 @@
 
 import { act, fireEvent } from '@testing-library/react-native';
 import React from 'react';
-import { Platform, StyleSheet, Text as RNText } from 'react-native';
+import { Platform, RefreshControl, StyleSheet, Text as RNText, View } from 'react-native';
 
-import { useScreenRefreshDisabled } from '../Screen';
+import { ScreenRefreshControl, useScreenRefreshDisabled, useScreenRefreshWait } from '../Screen';
 
 import { Screen, ScreenChromeProvider, ScreenTitle } from '@/components/ui';
 import { useCredentialStore } from '@/state/credential';
@@ -280,7 +280,13 @@ describe('Screen scroll chrome', () => {
     const button = result.getByTestId('screen-web-refresh');
     expect(pressablePropsOf(button)?.disabled).toBe(true);
     expect(button.props.accessibilityState).toEqual({ disabled: true, busy: false });
-    expect(button.props.accessibilityLabel).toBe('Refresh, Updated 3m ago');
+    // The boolean form knows no duration, so the pill names the wait
+    // without inventing one — a bare "Refresh" accessible name over a
+    // disabled control, with the data age as its only suffix, never said
+    // why the pull would be refused. The visible caption stays "Refresh"
+    // (there is no honest countdown to show for a duration-less hold).
+    expect(button.props.accessibilityLabel).toBe('Refresh unavailable, Updated 3m ago');
+    expect(result.getByText('Refresh', { exact: true })).toBeTruthy();
     await fireEvent.press(button);
     expect(onRefresh).not.toHaveBeenCalled();
   });
@@ -390,6 +396,112 @@ describe('Screen scroll chrome', () => {
     expect(pastControl?.enabled).toBe(true);
   });
 
+  it('names the wait on the web pill while deadline-disabled (visible and accessible)', async () => {
+    // A disabled pill whose name is still just "Refresh, Updated …" and
+    // whose caption invites a tap it would refuse is a silent dead end:
+    // sighted users see the countdown caption, screen-reader users hear
+    // the spelled wait in the accessible name.
+    setPlatformOS('web');
+    const result = await renderScreen(
+      <Screen
+        onRefresh={() => {}}
+        refreshing={false}
+        refreshDisabledUntil={Date.now() + 90_000}
+        refreshTitle="Updated 3m ago"
+      >
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const pill = result.getByTestId('screen-web-refresh');
+    expect(pressablePropsOf(pill)?.disabled).toBe(true);
+    expect(pill.props.accessibilityLabel).toBe(
+      'Refresh unavailable, try again in 2 minutes, Updated 3m ago'
+    );
+    expect(result.getByText('Refresh in 2m')).toBeTruthy();
+  });
+
+  it('keeps the named wait current at minute boundaries, then retires it at the deadline', async () => {
+    // The wake must follow the label's cadence (minute boundaries above a
+    // minute), not sleep straight to the deadline: otherwise the pill
+    // still says "3 minutes" when 2 remain, and "30 seconds" when 3 are
+    // left — and says it until an unrelated render fixes it.
+    jest.useFakeTimers();
+    try {
+      setPlatformOS('web');
+      const onRefresh = jest.fn();
+      const result = await renderScreen(
+        <Screen
+          onRefresh={onRefresh}
+          refreshing={false}
+          refreshDisabledUntil={Date.now() + 150_000}
+          refreshTitle="Updated 3m ago"
+        >
+          <ScreenTitle title="Overview" />
+        </Screen>
+      );
+      const labelOfPill = () =>
+        result.getByTestId('screen-web-refresh').props.accessibilityLabel as string;
+      expect(labelOfPill()).toBe('Refresh unavailable, try again in 3 minutes, Updated 3m ago');
+      expect(result.getByText('Refresh in 3m')).toBeTruthy();
+
+      await act(async () => {
+        jest.advanceTimersByTime(30_000);
+      });
+      expect(labelOfPill()).toBe('Refresh unavailable, try again in 2 minutes, Updated 3m ago');
+      expect(result.getByText('Refresh in 2m')).toBeTruthy();
+      expect(pressablePropsOf(result.getByTestId('screen-web-refresh'))?.disabled).toBe(true);
+
+      await act(async () => {
+        jest.advanceTimersByTime(120_000);
+      });
+      const pill = result.getByTestId('screen-web-refresh');
+      expect(pressablePropsOf(pill)?.disabled).toBe(false);
+      expect(pill.props.accessibilityLabel).toBe('Refresh, Updated 3m ago');
+      await fireEvent.press(pill);
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('names the wait in the native pull title while deadline-disabled', async () => {
+    const result = await renderScreen(
+      <Screen
+        testID="the-screen"
+        onRefresh={() => {}}
+        refreshing={false}
+        refreshDisabledUntil={Date.now() + 90_000}
+        refreshTitle="Updated 3m ago"
+      >
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const control = (
+      result.getByTestId('the-screen').props.refreshControl as
+        { props: { title?: string; enabled?: boolean } } | undefined
+    )?.props;
+    expect(control?.enabled).toBe(false);
+    expect(control?.title).toBe('Try again in 2m');
+
+    const booleanOnly = await renderScreen(
+      <Screen
+        testID="the-screen"
+        onRefresh={() => {}}
+        refreshing={false}
+        refreshDisabled
+        refreshTitle="Updated 3m ago"
+      >
+        <ScreenTitle title="Overview" />
+      </Screen>
+    );
+    const booleanControl = (
+      booleanOnly.getByTestId('the-screen').props.refreshControl as
+        { props: { title?: string; enabled?: boolean } } | undefined
+    )?.props;
+    expect(booleanControl?.enabled).toBe(false);
+    expect(booleanControl?.title).toBe('Refresh unavailable');
+  });
+
   it('colours the pull spinner textTertiary on Android too, never the accent', async () => {
     // `colors` is Android-only while `tintColor` is iOS-only: pinning only
     // `tintColor` left the Android spinner brand-bright accent, against the
@@ -462,6 +574,100 @@ describe('Screen scroll chrome', () => {
 
     const outside = await renderScreen(<RefreshDisabledProbe />);
     expect(outside.getByTestId('refresh-disabled-probe').props.children).toBe('enabled');
+  });
+
+  function RefreshWaitProbe() {
+    const wait = useScreenRefreshWait();
+    return (
+      <RNText testID="refresh-wait-probe">
+        {wait.disabled ? `disabled:${Math.round(wait.remainingMs / 1000)}` : 'enabled'}
+      </RNText>
+    );
+  }
+
+  it('publishes the remaining wait to descendants and retires it at the deadline', async () => {
+    jest.useFakeTimers();
+    try {
+      const result = await renderScreen(
+        <Screen
+          scroll={false}
+          onRefresh={() => {}}
+          refreshing={false}
+          refreshDisabledUntil={Date.now() + 90_000}
+          refreshTitle={undefined}
+        >
+          <RefreshWaitProbe />
+        </Screen>
+      );
+      expect(result.getByTestId('refresh-wait-probe').props.children).toBe('disabled:90');
+
+      await act(async () => {
+        jest.advanceTimersByTime(30_000);
+      });
+      expect(result.getByTestId('refresh-wait-probe').props.children).toBe('disabled:60');
+
+      await act(async () => {
+        jest.advanceTimersByTime(60_000);
+      });
+      expect(result.getByTestId('refresh-wait-probe').props.children).toBe('enabled');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('ScreenRefreshControl gates and names the wait as a Screen descendant', async () => {
+    // The shared descendant wrapper the list-owning screens adopt: it
+    // reads the wait *inside* Screen (its parent cannot), disables the
+    // native control while held, and titles the pull with the wait
+    // instead of the data age; enabled, it shows the age and is enabled.
+    const propsOfControl = (result: Awaited<ReturnType<typeof renderScreen>>) => {
+      type FiberLike = {
+        type?: unknown;
+        child?: FiberLike | null;
+        sibling?: FiberLike | null;
+        memoizedProps?: Record<string, unknown> | null;
+      };
+      const stack: FiberLike[] = [
+        result.getByTestId('refresh-control-wrap').unstable_fiber as unknown as FiberLike,
+      ];
+      while (stack.length > 0) {
+        const fiber = stack.pop() as FiberLike;
+        if (fiber.type === RefreshControl) return fiber.memoizedProps ?? undefined;
+        if (fiber.sibling) stack.push(fiber.sibling);
+        if (fiber.child) stack.push(fiber.child);
+      }
+      return undefined;
+    };
+
+    const held = await renderScreen(
+      <Screen
+        scroll={false}
+        onRefresh={() => {}}
+        refreshing={false}
+        refreshDisabledUntil={Date.now() + 90_000}
+        refreshTitle={undefined}
+      >
+        <View testID="refresh-control-wrap">
+          <ScreenRefreshControl refreshing={false} onRefresh={() => {}} title="Updated 3m ago">
+            <RNText>list</RNText>
+          </ScreenRefreshControl>
+        </View>
+      </Screen>
+    );
+    expect(propsOfControl(held)?.enabled).toBe(false);
+    expect(propsOfControl(held)?.title).toBe('Try again in 2m');
+
+    const free = await renderScreen(
+      <Screen scroll={false} onRefresh={() => {}} refreshing={false} refreshTitle={undefined}>
+        <View testID="refresh-control-wrap">
+          <ScreenRefreshControl refreshing={false} onRefresh={() => {}} title="Updated 3m ago">
+            <RNText>list</RNText>
+          </ScreenRefreshControl>
+        </View>
+      </Screen>
+    );
+    expect(propsOfControl(free)?.enabled).toBe(true);
+    expect(propsOfControl(free)?.title).toBe('Updated 3m ago');
   });
 
   // react-native-web supplies `hovered` to the style callback at runtime;

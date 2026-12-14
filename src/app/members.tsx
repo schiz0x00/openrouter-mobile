@@ -62,12 +62,12 @@ import React, {
 } from 'react';
 import {
   AccessibilityInfo,
+  Dimensions,
   findNodeHandle,
   FlatList,
   Platform,
   RefreshControl,
   StyleSheet,
-  useWindowDimensions,
   View,
   type ListRenderItem,
   type TextInput,
@@ -97,13 +97,16 @@ import {
   TextField,
   useScaledLineHeight,
   useScreenInsets,
+  useScreenRefreshDisabled,
 } from '../components/ui';
 import { NO_KEY_HEADLINES } from '../components/ui/States';
-import { ApiError, toApiError } from '../lib/api/errors';
+import { useDisplayFontScale } from '../components/ui/useDisplayFontScale';
+import { ApiError, retryAfterRemainingMs, toApiError } from '../lib/api/errors';
 import type { OrganizationMember } from '../lib/api/schemas';
 import { formatInteger } from '../lib/format/numbers';
 import { formatLastUpdated } from '../lib/format/dates';
 import { credentialWriteGuard, settleOrPaused, useOrganizationMembers } from '../hooks/queries';
+import { queryKeys } from '../hooks/queryKeys';
 import { fetchOrganizationMembers } from '../lib/api/openrouter';
 import { currentWipeGeneration, isWipeGenerationCurrent } from '../lib/storage/clearAll';
 import { useIsOnline } from '../hooks/useTabWarm';
@@ -141,6 +144,35 @@ const ANNOUNCE_DEBOUNCE_MS = 500;
 const MATCH_LINE_CHAR_WIDTH_FACTOR = 0.62;
 /** The pinned search block's 640dp content cap (`styles.pinned`). */
 const PINNED_MAX_WIDTH = 640;
+
+/**
+ * The window width alone, without `useWindowDimensions`' whole-screen
+ * re-render on every dimension change. That hook setStates a fresh object
+ * when *any* field changes — height included — and Android's
+ * `windowSoftInputMode=adjustResize` streams height-only events for every
+ * keyboard frame, so tapping the pinned search field re-rendered this
+ * entire screen per frame while the IME slid (the ManagementGate fix).
+ * This hook seeds from a one-time `Dimensions.get` and updates state only
+ * when the width itself actually changes; height-only resizes (keyboard,
+ * split-drag vertical) never reach a render. Font scale rides the shared
+ * `useDisplayFontScale` store for the same reason. Exported for the
+ * height-only-resize pin in the suite.
+ */
+export function useMembersWindowWidth(): number {
+  const [width, setWidth] = useState<number>(() => {
+    const initial = Dimensions.get('window').width;
+    return Number.isFinite(initial) && initial > 0 ? initial : 0;
+  });
+  useEffect(() => {
+    const subscription = Dimensions.addEventListener('change', ({ window }) => {
+      const next = window.width;
+      if (!Number.isFinite(next)) return;
+      setWidth((prev) => (Object.is(prev, next) ? prev : next));
+    });
+    return () => subscription.remove();
+  }, []);
+  return width;
+}
 
 /**
  * How many lines the reserved match-count slot must hold so the settled
@@ -432,12 +464,21 @@ function buildRosterItems(groups: RoleGroup[], grouped: boolean): RosterItem[] {
       const identity = memberIdentityKey(member);
       const occurrence = occurrences.get(identity) ?? 0;
       occurrences.set(identity, occurrence + 1);
+      // Namespaced member keys: the FlatList shares one key space with the
+      // `header-…` role headers, and the schema admits arbitrary string ids,
+      // so a raw id of `header-admin` (or one equal to another member's
+      // `name:email:role#0` identity key) would duplicate a header/identity
+      // key and hand FlatList the wrong cell to reuse. The `member-id:` /
+      // `member-identity:` prefixes are disjoint by construction (the char
+      // after `member-id` is `:` in one and `e` in the other), so no id —
+      // however crafted — can collide with an identity key either.
+      // Trimmed-truthy id (see `trimmedMemberId`): an `''`/whitespace id
+      // must take the occurrence path like every other id-less row, never
+      // collapse onto the shared empty-string FlatList key.
+      const memberId = trimmedMemberId(member);
       items.push({
         type: 'member',
-        // Trimmed-truthy id (see `trimmedMemberId`): an `''`/whitespace id
-        // must take the occurrence path like every other id-less row, never
-        // collapse onto the shared empty-string FlatList key.
-        key: trimmedMemberId(member) ?? `${identity}#${occurrence}`,
+        key: memberId ? `member-id:${memberId}` : `member-identity:${identity}#${occurrence}`,
         member,
         grouped,
       });
@@ -573,6 +614,69 @@ function MembersSkeleton({ rows = 6 }: { rows?: number }) {
   );
 }
 
+/* ------------------------------------------- refresh control (in-Screen) -- */
+
+/**
+ * The roster list's pull-to-refresh control, as a descendant of `Screen`
+ * (the Models/Keys precedent). The screen component that returns `<Screen>`
+ * sits *outside* `ScreenRefreshDisabledContext`, so it cannot read the
+ * deadline-retired disabled state itself — this wrapper is that reader: it
+ * gates the native control with the same Retry-After wait `Screen`'s web
+ * pill honours via `refreshDisabledUntil`, retiring at the deadline by
+ * `Screen`'s own wake rather than freezing on a parent-computed boolean.
+ * `children` forwards untouched (Android clones the refresh element with
+ * the scroll view as its child). Props keep the `refreshing`/`onRefresh`
+ * names the list memo passes, so existing callers/tests are unchanged.
+ */
+const MembersRefreshControl = memo(function MembersRefreshControl({
+  refreshing,
+  onRefresh,
+  children,
+}: {
+  refreshing: boolean;
+  onRefresh: () => void;
+  children?: React.ReactNode;
+}) {
+  const refreshDisabled = useScreenRefreshDisabled();
+  const theme = useTheme();
+  return (
+    <RefreshControl
+      refreshing={refreshing}
+      onRefresh={onRefresh}
+      enabled={!refreshDisabled}
+      tintColor={theme.colors.textTertiary}
+      colors={[theme.colors.accent]}
+      progressBackgroundColor={theme.colors.surfaceElevated}
+    >
+      {children}
+    </RefreshControl>
+  );
+});
+
+/**
+ * The settled `checking` + retained-error state, as a leaf that subscribes
+ * to `isRevalidating` itself. The screen root kept that slice only for
+ * this branch's `busy` flag, so every foreground probe's
+ * `isRevalidating` true→false flip re-rendered the whole connected
+ * screen twice during the foreground verify+refetch burst. The root now
+ * keeps only the slices that decide its branch (`status`/`error`/
+ * `pending`); this leaf alone pays for probe flips, and only while it is
+ * the branch actually on screen.
+ */
+function CredentialCheckingError() {
+  const credentialError = useCredentialStore((s) => s.error);
+  const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
+  const verifyCredential = useCredentialStore((s) => s.verify);
+  if (!credentialError) return null;
+  return (
+    <ErrorState
+      error={credentialError}
+      onRetry={() => void verifyCredential()}
+      busy={credentialVerifying}
+    />
+  );
+}
+
 /* --------------------------------------------------------------- screen -- */
 
 export default function MembersScreen() {
@@ -593,9 +697,15 @@ function MembersScreenInner() {
   // precedent): RN scales a `Text`'s line box with `fontScale` but not a dp
   // style value, so the slot scales the caption token the same way. How
   // many lines it reserves is computed once the roster and its longest
-  // possible match line are known (see `reservedMatchCountLines` below) —
-  // from this same dimensions call, no second subscription.
-  const { fontScale, width: windowWidth } = useWindowDimensions();
+  // possible match line are known (see `reservedMatchCountLines` below).
+  // Neither input may ride `useWindowDimensions`: it setStates on height
+  // changes too, and Android's keyboard-resize stream (adjustResize) would
+  // re-render this whole screen per IME frame for a slot that reads only
+  // fontScale + width. Font scale rides the shared refcounted store
+  // (bails unless the scale itself moves); width updates only when the
+  // width itself changes (`useMembersWindowWidth`).
+  const fontScale = useDisplayFontScale();
+  const windowWidth = useMembersWindowWidth();
   const fontScaleSafe = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
   const router = useRouter();
   // Single-entry Connect: the first press arms the ref, further presses are
@@ -633,8 +743,10 @@ function MembersScreenInner() {
   const credentialPending = useCredentialPending();
   const credentialStatus = useCredentialStore((s) => s.status);
   const credentialError = useCredentialStore((s) => s.error);
-  const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
-  const verifyCredential = useCredentialStore((s) => s.verify);
+  // No `isRevalidating` subscription at the root: its only consumer is the
+  // checking+error branch's retry `busy` flag, now the
+  // `CredentialCheckingError` leaf below — a root subscription re-rendered
+  // the whole connected screen twice per foreground probe.
 
   const [search, setSearch] = useState('');
   const [extraMembers, setExtraMembers] = useState<OrganizationMember[]>([]);
@@ -741,8 +853,15 @@ function MembersScreenInner() {
   // personal account: telling the user "nothing is broken" while the server
   // total says otherwise, with no Load-more escape from the empty page,
   // stranded the roster. It renders the shortfall treatment in `listEmpty`.
+  // The not-visible term is gated on an empty retained roster exactly like
+  // `retainedRefreshFailed` below: over a loaded roster a later not-visible
+  // refetch (org dissolved, key re-scoped — no epoch change) must not swap
+  // the retained members for the personal-account empty state — and under a
+  // zero-match search it must not hijack the zero-match state either (the
+  // personal branch precedes it in `listEmpty`, and its own notice requires
+  // `!isNotVisible`, so it added no retry there).
   const isPersonalAccount =
-    isNotVisible ||
+    (isNotVisible && members.length === 0) ||
     (query.data !== undefined && members.length === 0 && (totalCount === null || totalCount === 0));
 
   // The page held against the total the route reported. Derived from the
@@ -868,16 +987,34 @@ function MembersScreenInner() {
   const listRefreshing = refreshing || queryIsRefetching;
 
   const refreshMembers = useCallback(async () => {
+    // In-handler Retry-After gate (the Models precedent): the disabled
+    // controls stop the invitation, but iOS strips `enabled` from the
+    // native RefreshControl and every ErrorState/PartialNotice retry on
+    // this screen funnels through here — so the handler itself refuses
+    // while the server-named wait on the current read still runs, instead
+    // of re-firing and earning a fresh full deadline.
+    if (apiError && retryAfterRemainingMs(apiError) > 0) return;
+    // Snapshot the load-more latches + the read's `dataUpdatedAt` before
+    // awaiting. `settleOrPaused` resolves identically on success, on
+    // failure, and on an offline-paused refetch that never ran, so the
+    // settled reconciliation below keys off whether this refresh actually
+    // landed fresh page-1 data — not off settle alone. Clearing the
+    // latches unconditionally on settle resurrected a futile Load-more
+    // after a failed/paused pull (the stall explanation vanished before
+    // the remedy did anything); never clearing them stranded a
+    // deep-identical successful refresh (structural sharing preserves the
+    // page-1 identity, so the anchoredPage reset never fires) behind the
+    // stale latch and its Load-more error forever.
+    const snapshotStalled = loadMoreStalled;
+    const snapshotExhausted = loadMoreExhausted;
+    const membersQueryKey = queryKeys.organizationMembers(
+      tier,
+      useCredentialStore.getState().epoch
+    );
+    const beforeUpdatedAt = queryClient.getQueryState(membersQueryKey)?.dataUpdatedAt ?? 0;
     loadMoreGenRef.current += 1;
     loadingMoreRef.current = false;
     setLoadingMore(false);
-    // Clear the stall latch up front, not only once the refetch settles:
-    // the Refresh-list remedy buttons live in the stall branches, so the
-    // latch must not still be set while that remedy's own refetch is in
-    // flight — and a refetch that pauses offline must not leave the
-    // remedy having apparently done nothing. The settled clear below
-    // covers the deep-identical page-1 case as well.
-    setLoadMoreStalled(false);
     // Loaded pages 2+ stay on screen for the whole refresh: clearing them at
     // the start blanked the tail (counts dropped, scroll collapsed, an empty
     // page 1 flashed the full empty state and unmounted the pinned search)
@@ -886,26 +1023,59 @@ function MembersScreenInner() {
     // never advanced, so the extras are still anchored to it; if it
     // genuinely lands a new page 1, the anchoredPage identity reset above
     // discards them exactly then. Bumping the generation also invalidates
-    // any in-flight Load-more page.
+    // any in-flight Load-more page. The stall/exhaust latches likewise
+    // stay put for the flight (their Refresh remedies show the in-flight
+    // spinner) and are reconciled only once the outcome is known.
     setRefreshing(true);
     try {
+      // Capture the refetch's own outcome alongside the settle race: on a
+      // paused-offline refetch this promise never settles (only
+      // `settleOrPaused`'s pausedPromise resolves the await), while a run
+      // refetch reports `status: 'success'` even when its `dataUpdatedAt`
+      // lands in the same millisecond as the snapshot's.
+      let refetchStatus: string | undefined;
+      let refetchUpdatedAt: number | undefined;
+      const trackedRefetch = refetchQuery().then(
+        (result) => {
+          refetchStatus = result.status;
+          refetchUpdatedAt = result.dataUpdatedAt;
+          return result;
+        },
+        () => {
+          refetchStatus = 'error';
+          return undefined;
+        }
+      );
       // `settleOrPaused` keeps the latch from hanging forever on a
       // paused-offline refetch, whose promise never settles until
       // reconnect.
-      await settleOrPaused(queryClient, [refetchQuery()]);
-      // The stall/exhaust latches prescribe exactly this remedy ("Pull to
-      // refresh to reconcile"), so a settled refresh must clear them —
-      // otherwise the footer kept rendering the terminal text instead of
-      // Load more, and a deep-identical page 1 (whose query.data identity
-      // structural sharing preserves, so the anchoredPage reset never
-      // fires) stranded the screen with no way forward short of unmount.
-      // The next empty page simply re-latches.
-      setLoadMoreStalled(false);
-      setLoadMoreExhausted(false);
+      await settleOrPaused(queryClient, [trackedRefetch]);
+      const afterUpdatedAt =
+        queryClient.getQueryState(membersQueryKey)?.dataUpdatedAt ??
+        refetchUpdatedAt ??
+        beforeUpdatedAt;
+      const landedFreshData = afterUpdatedAt > beforeUpdatedAt || refetchStatus === 'success';
+      if (landedFreshData) {
+        // The stall/exhaust latches prescribe exactly this remedy ("Pull to
+        // refresh to reconcile"), so a refresh that landed fresh page-1
+        // data must clear them — plus any stale Load-more error, whose
+        // anchoredPage reset (identity-gated) a deep-identical success
+        // never triggers. The next empty page simply re-latches.
+        setLoadMoreStalled(false);
+        setLoadMoreExhausted(false);
+        setLoadMoreError(null);
+      } else {
+        // Failed or paused-offline: the refresh changed nothing, so the
+        // honest terminal/stall state it was meant to reconcile stands —
+        // restoring the snapshots keeps the footer from resurrecting a
+        // Load-more whose next tap re-fetches the exhausted/stalled offset.
+        setLoadMoreStalled(snapshotStalled);
+        setLoadMoreExhausted(snapshotExhausted);
+      }
     } finally {
       setRefreshing(false);
     }
-  }, [queryClient, refetchQuery]);
+  }, [queryClient, refetchQuery, apiError, tier, loadMoreStalled, loadMoreExhausted]);
 
   const loadMoreMembers = useCallback(async () => {
     if (loadingMoreRef.current) return;
@@ -1108,6 +1278,7 @@ function MembersScreenInner() {
     queryHasData && apiError && !(isNotVisible && members.length === 0)
   );
   const showRetainedRefreshNotice = retainedRefreshFailed || isPausedOfflineRefresh;
+  const refreshRetryAfterUntil = apiError?.retryAfterUntil;
 
   const listHeader = useMemo(
     () => (
@@ -1162,6 +1333,17 @@ function MembersScreenInner() {
                 retryAccessibilityLabel="Retry member list"
                 busy={queryIsFetching}
                 paused={queryFetchStatus === 'paused' || !online}
+                // The server-named wait gates this retry itself (counted
+                // down by the notice, retiring without a parent re-render)
+                // and the pull/web refresh below via `refreshDisabledUntil`.
+                disabledUntil={retainedRefreshFailed ? refreshRetryAfterUntil : undefined}
+                // `alert={false}` (the Usage precedent): the FreshnessNote
+                // directly above flips to its danger/offline line in the
+                // same commit and announces politely (with the timestamp);
+                // an assertive alert here double-spoke the same failure —
+                // on web as a second live region, natively as a second
+                // transition announcement that could cut the first off.
+                alert={false}
               />
             ) : null}
 
@@ -1210,6 +1392,7 @@ function MembersScreenInner() {
       queryIsFetching,
       queryFetchStatus,
       online,
+      refreshRetryAfterUntil,
     ]
   );
 
@@ -1257,6 +1440,8 @@ function MembersScreenInner() {
               retryAccessibilityLabel="Retry member list"
               busy={queryIsFetching}
               paused={queryFetchStatus === 'paused' || !online}
+              disabledUntil={apiError.retryAfterUntil}
+              announceOnMount
             />
           ) : null}
           <EmptyState
@@ -1286,8 +1471,42 @@ function MembersScreenInner() {
       // by the honest terminal line instead of a press that cannot help.
       return (
         <View style={{ gap: theme.spacing.md }}>
+          {/* Mirror of the personal branch's retained notices above: this
+              branch has no header (an empty retained roster shows no stats,
+              so the header PartialNotice never renders), and without its
+              own notice a failed/paused page-1 refetch left the shortfall
+              copy asserting stale emptiness as current server truth with
+              no page-1 retry — only Load-more (offset 0, first page again)
+              implicitly retried. */}
+          {isPausedOfflineRefresh ? (
+            <PartialNotice
+              failedCount={1}
+              phrase="You're offline — showing the last member list we loaded. It may be out of date."
+              onRetry={refreshMembers}
+              retryAccessibilityLabel="Retry member list"
+              busy={queryIsFetching}
+              paused={queryFetchStatus === 'paused' || !online}
+            />
+          ) : queryHasData && apiError && !isNotVisible ? (
+            <PartialNotice
+              failedCount={1}
+              phrase="Couldn't refresh the member list"
+              onRetry={refreshMembers}
+              retryAccessibilityLabel="Retry member list"
+              busy={queryIsFetching}
+              paused={queryFetchStatus === 'paused' || !online}
+              disabledUntil={apiError.retryAfterUntil}
+              announceOnMount
+            />
+          ) : null}
           {loadMoreError ? (
-            <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreMembers()} />
+            <ErrorState
+              error={loadMoreError}
+              compact
+              onRetry={() => void loadMoreMembers()}
+              busy={loadingMore}
+              paused={queryFetchStatus === 'paused' || !online}
+            />
           ) : null}
           <EmptyState
             title="No members listed yet"
@@ -1322,9 +1541,13 @@ function MembersScreenInner() {
                   label="Load more members"
                   variant="secondary"
                   loading={loadingMore}
-                  disabled={loadingMore}
+                  disabled={loadingMore || !online}
                   onPress={() => void loadMoreMembers()}
-                  accessibilityHint="Fetches the next page of members from OpenRouter"
+                  accessibilityHint={
+                    !online
+                      ? 'Unavailable while offline'
+                      : 'Fetches the next page of members from OpenRouter'
+                  }
                 />
               )
             }
@@ -1339,21 +1562,40 @@ function MembersScreenInner() {
               it (the empty page above): in the footer it sat below the fold,
               unannounced, while this button silently returned to idle. */}
           {loadMoreError ? (
-            <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreMembers()} />
+            <ErrorState
+              error={loadMoreError}
+              compact
+              onRetry={() => void loadMoreMembers()}
+              busy={loadingMore}
+              paused={queryFetchStatus === 'paused' || !online}
+            />
           ) : null}
           <EmptyState
             compact
             title={`No members match “${deferredSearch.trim()}”`}
             body={
-              hasShortfall
+              // Stalled: the action area below drops Load more for the
+              // Refresh remedy, so the body must not still prescribe the
+              // load-more that would stall again (the empty-page branch
+              // above already branches this way). Prescribe the refresh
+              // that is actually on screen.
+              loadMoreStalled
                 ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} ${
                     members.length === 1 ? 'member' : 'members'
-                  } shown here. ${formatInteger(shortfall)} more ${shortfall === 1 ? 'is' : 'are'} not loaded yet — load more members to search the rest of the roster.`
-                : totalUnproven
+                  } ${hasShortfall ? 'shown' : 'loaded'} here.${
+                    hasShortfall
+                      ? ` ${formatInteger(shortfall)} more ${shortfall === 1 ? 'is' : 'are'} not loaded yet.`
+                      : ''
+                  } Pull to refresh to reconcile the list.`
+                : hasShortfall
                   ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} ${
                       members.length === 1 ? 'member' : 'members'
-                    } loaded here. Load more members to search any beyond those loaded.`
-                  : 'Search checks the name each member is listed under and their email address.'
+                    } shown here. ${formatInteger(shortfall)} more ${shortfall === 1 ? 'is' : 'are'} not loaded yet — load more members to search the rest of the roster.`
+                  : totalUnproven
+                    ? `Search checks the name each member is listed under and their email address, among the ${formatInteger(members.length)} ${
+                        members.length === 1 ? 'member' : 'members'
+                      } loaded here. Load more members to search any beyond those loaded.`
+                    : 'Search checks the name each member is listed under and their email address.'
             }
             action={
               <View style={styles.emptyActions}>
@@ -1376,9 +1618,13 @@ function MembersScreenInner() {
                     label="Load more members"
                     variant="secondary"
                     loading={loadingMore}
-                    disabled={loadingMore}
+                    disabled={loadingMore || !online}
                     onPress={() => void loadMoreMembers()}
-                    accessibilityHint="Fetches the next page of members from OpenRouter"
+                    accessibilityHint={
+                      !online
+                        ? 'Unavailable while offline'
+                        : 'Fetches the next page of members from OpenRouter'
+                    }
                   />
                 ) : null}
                 <Button label="Clear search" variant="secondary" onPress={clearSearch} />
@@ -1430,7 +1676,13 @@ function MembersScreenInner() {
                   state beside its button (mirroring that button's
                   suppression below), not down here below the fold. */}
               {loadMoreError && !zeroMatch ? (
-                <ErrorState error={loadMoreError} compact onRetry={() => void loadMoreMembers()} />
+                <ErrorState
+                  error={loadMoreError}
+                  compact
+                  onRetry={() => void loadMoreMembers()}
+                  busy={loadingMore}
+                  paused={queryFetchStatus === 'paused' || !online}
+                />
               ) : null}
               {/* The stall branch is suppressed under a zero-match search
                   for the same reason Load more is below: the empty state
@@ -1461,9 +1713,13 @@ function MembersScreenInner() {
                     variant="secondary"
                     block
                     loading={loadingMore}
-                    disabled={loadingMore}
+                    disabled={loadingMore || !online}
                     onPress={() => void loadMoreMembers()}
-                    accessibilityHint="Fetches the next page of members from OpenRouter"
+                    accessibilityHint={
+                      !online
+                        ? 'Unavailable while offline'
+                        : 'Fetches the next page of members from OpenRouter'
+                    }
                   />
                 )
               ) : (
@@ -1489,22 +1745,14 @@ function MembersScreenInner() {
       loadMoreMembers,
       refreshMembers,
       queryIsFetching,
+      queryFetchStatus,
+      online,
     ]
   );
 
   const refreshControl = useMemo(
-    () => (
-      <RefreshControl
-        refreshing={listRefreshing}
-        onRefresh={refreshMembers}
-        // `textTertiary`, never the accent: a brand-bright spinner on a
-        // refresh the user already triggered reads as an error state.
-        tintColor={theme.colors.textTertiary}
-        colors={[theme.colors.accent]}
-        progressBackgroundColor={theme.colors.surfaceElevated}
-      />
-    ),
-    [listRefreshing, refreshMembers, theme]
+    () => <MembersRefreshControl refreshing={listRefreshing} onRefresh={refreshMembers} />,
+    [listRefreshing, refreshMembers]
   );
 
   // Credential gates. A settled `checking` + retained error (first probe
@@ -1520,11 +1768,7 @@ function MembersScreenInner() {
     return (
       <Screen testID="members-screen">
         <Stack.Screen options={MEMBERS_SCREEN_OPTIONS} />
-        <ErrorState
-          error={credentialError}
-          onRetry={() => void verifyCredential()}
-          busy={credentialVerifying}
-        />
+        <CredentialCheckingError />
       </Screen>
     );
   }
@@ -1573,6 +1817,7 @@ function MembersScreenInner() {
       onRefresh={refreshMembers}
       refreshTitle={queryDataUpdatedAt > 0 ? formatLastUpdated(queryDataUpdatedAt) : undefined}
       refreshing={listRefreshing}
+      refreshDisabledUntil={apiError?.retryAfterUntil}
     >
       <Stack.Screen options={MEMBERS_SCREEN_OPTIONS} />
       {/* Search is pinned above the list, outside it (keys.tsx precedent:
@@ -1599,6 +1844,11 @@ function MembersScreenInner() {
             value={search}
             onChangeText={setSearch}
             placeholder="Search by name or email"
+            // Fragments of other people's email addresses are the most
+            // PII-dense typing in the app: `autoComplete="off"` keeps the
+            // OS/browser from offering them back as autofill/form-history
+            // (the connect key field's load-bearing precedent).
+            autoComplete="off"
             returnKeyType="search"
             onSubmitEditing={scrollToTop}
             onClear={clearSearch}

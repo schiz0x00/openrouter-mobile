@@ -61,6 +61,7 @@ import { ScreenChromeProvider, Text, announce, type ScreenChrome } from '../../c
 import { useTheme } from '../../theme/ThemeProvider';
 import { Radius, Spacing } from '../../theme/tokens';
 import { scrollActivePillIntoView, type TabBarDocumentLike } from './webTabBarScroll';
+import { ensureWebTabBarScrollbarStyle, type TabBarStyleDocumentLike } from './webTabBarScrollbar';
 
 /**
  * The bar's geometry, in one place. `position: fixed` means it reserves no
@@ -254,6 +255,17 @@ export default function WebTabsLayout() {
    * This runs after hydration, so it cannot affect the static markup or the
    * hydration comparison.
    */
+  // Hide the bar's classic scrollbar (see `webTabBarScrollbar`): the pill is
+  // this app's only horizontally scrolling chrome, its 52px box has no room
+  // for a ~17px desktop scrollbar, and RNW cannot express the WebKit
+  // pseudo-element rule through `StyleSheet.create`. Mount-only and
+  // idempotent; no-ops under test where there is no `document`.
+  useEffect(() => {
+    ensureWebTabBarScrollbarStyle(
+      typeof document === 'undefined' ? undefined : (document as unknown as TabBarStyleDocumentLike)
+    );
+  }, []);
+
   useEffect(() => {
     // The DOM lookup lives in `webTabBarScroll` behind a document-like
     // interface so it is unit-tested with a fake DOM (the RNTL environment
@@ -327,6 +339,11 @@ export default function WebTabsLayout() {
 const webBar = {
   position: 'fixed',
   overflowX: 'auto',
+  // Belt-and-braces for engines whose RNW build forwards `scrollbarWidth`
+  // (not a `ViewStyle` property, hence the cast above): the production
+  // suppression is the injected stylesheet in `webTabBarScrollbar`, which
+  // also carries the `::-webkit-scrollbar` rule this object cannot express.
+  scrollbarWidth: 'none',
 } as unknown as ViewStyle;
 
 const styles = StyleSheet.create({

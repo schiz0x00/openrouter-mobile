@@ -31,7 +31,7 @@ import { Image } from 'expo-image';
 import { memo, useEffect, useRef, useState } from 'react';
 import { Platform, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
-import { useProviderIcons, useProviderIconsUpdatedAt } from '../hooks/queries';
+import { useProviderIconsWithMeta } from '../hooks/queries';
 import { useIsOnline, useTabFocused } from '../hooks/useTabWarm';
 import {
   LOADED_URIS,
@@ -115,19 +115,17 @@ export function VendorLogo(props: VendorLogoProps) {
 type ResolvedVendorLogoProps = VendorLogoProps & { icons: ProviderIconMap };
 
 function VendorLogoSubscribed(props: Omit<VendorLogoProps, 'icons'>) {
-  const icons = useProviderIcons();
-  // The subscribing fallback carries its own retry stamp, exactly like the
-  // hoisted list callers do: without it a non-list tile whose mark
-  // transiently failed (captive portal, proxy 500) stayed on its
-  // initials/next candidate until a reconnect or relaunch, even after a
-  // successful provider-icons refetch returned the same URLs — the
+  // One subscription for tile and stamp: subscribing twice registered two
+  // focus/reconnect observers whose tab-return refetches raced each other.
+  // The stamp is `dataUpdatedAt` from that same read — without it a
+  // non-list tile whose mark transiently failed (captive portal, proxy
+  // 500) stayed on its initials/next candidate until a reconnect or
+  // relaunch, even after a successful refetch returned the same URLs: the
   // candidate list and map identity cannot say "the read worked this
-  // time" under structural sharing, but `dataUpdatedAt` can. Same query
-  // key/options as `useProviderIcons`, so this observer dedupes onto the
-  // same read. The subscribing stamp wins over any caller-supplied
-  // `retryKey`: this path has no hoisted map, so its own read is the
-  // stamp's only honest source.
-  const iconsUpdatedAt = useProviderIconsUpdatedAt();
+  // time" under structural sharing, but the stamp can. The subscribing
+  // stamp wins over any caller-supplied `retryKey`: this path has no
+  // hoisted map, so its own read is the stamp's only honest source.
+  const { icons, dataUpdatedAt: iconsUpdatedAt } = useProviderIconsWithMeta();
   return <VendorLogoWithIcons {...props} icons={icons} retryKey={iconsUpdatedAt} />;
 }
 

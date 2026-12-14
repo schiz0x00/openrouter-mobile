@@ -189,6 +189,45 @@ describe('ToggleRow', () => {
     ).toBe('transparent');
   });
 
+  it('insets the web focus outline (outlineOffset -2) so a RowGroup card cannot clip it', async () => {
+    // `RowGroup`'s inner surface is `overflow: 'hidden'` (GroupedList.tsx),
+    // which clips pressed fills to the card radius. A default outside
+    // outline on a full-width row inside that surface loses its side bars
+    // entirely and its outer bar on the first/last rows — a degraded
+    // two-bars ring for web keyboard users. `ListRow` fixed this exact bug
+    // with `outlineOffset: -2`; the switch row must match it (mirrors the
+    // ListRow pin in Controls.test.tsx).
+    await renderInTheme(
+      <RowGroup>
+        <ToggleRow label="Grouped" value={false} onToggle={jest.fn()} testID="grouped-toggle" />
+      </RowGroup>
+    );
+    const focused = flatPressableStyle(screen.getByTestId('grouped-toggle'), {
+      pressed: false,
+      focused: true,
+    });
+    expect(eitherAccent).toContain(focused.outlineColor);
+    expect(focused.outlineWidth).toBe(2);
+    expect(focused.outlineOffset).toBe(-2);
+    expect(focused.outlineStyle).toBe('solid');
+    // Resting rows draw no outline at all.
+    const resting = flatPressableStyle(screen.getByTestId('grouped-toggle'), { pressed: false });
+    expect(resting.outlineColor).toBeUndefined();
+    expect(resting.outlineOffset).toBeUndefined();
+  });
+
+  it('draws no focus outline on a disabled row even when focused', async () => {
+    await renderInTheme(
+      <ToggleRow label="Flag" value={false} disabled onToggle={jest.fn()} testID="toggle" />
+    );
+    const focused = flatPressableStyle(screen.getByTestId('toggle'), {
+      pressed: false,
+      focused: true,
+    });
+    expect(focused.outlineColor).toBeUndefined();
+    expect(focused.outlineOffset).toBeUndefined();
+  });
+
   it('toggles with a selection haptic fired inside the primitive', async () => {
     const onToggle = jest.fn();
     await renderInTheme(

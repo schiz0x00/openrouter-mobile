@@ -22,7 +22,7 @@ import { useIsFocused } from 'expo-router';
 import React, { useEffect, useState } from 'react';
 import { type StyleProp, type TextStyle } from 'react-native';
 
-import { formatCountdown, nextLimitReset } from '../lib/format/dates';
+import { formatCountdown, formatCountdownSpelled, nextLimitReset } from '../lib/format/dates';
 import { Text } from './ui';
 import { useIsAppActive } from '../hooks/useTabWarm';
 
@@ -87,7 +87,14 @@ export function ResetCountdown({
   }
 
   return (
-    <Text variant="caption" tone="tertiary" style={style}>
+    <Text
+      variant="caption"
+      tone="tertiary"
+      style={style}
+      // Spelled-out spoken form: the visual "1h 05m" is announced as
+      // "one h zero five em" with no override (spill #3).
+      accessibilityLabel={`Resets ${formatCountdownSpelled(at - now)}`}
+    >
       {`Resets ${formatCountdown(at - now)}`}
     </Text>
   );

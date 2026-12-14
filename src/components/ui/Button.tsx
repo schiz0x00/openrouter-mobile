@@ -44,6 +44,12 @@ export interface ButtonProps {
    * neutral Cancel beside it, unlike the outline-only `destructive` variant.
    */
   filledDanger?: boolean;
+  /**
+   * Renders the label with tabular figures, for labels whose figures tick
+   * (e.g. a Retry-After countdown): the digits stop changing width every
+   * second. Off by default, so ordinary labels keep proportional figures.
+   */
+  labelTabular?: boolean;
   /** Full-width. The default for the single primary action on a screen. */
   block?: boolean;
   /** Leading glyph. Use an icon component, not an emoji. */
@@ -109,6 +115,9 @@ type ButtonPressState = PressableStateCallbackType & {
 export const Button = forwardRef<View, ButtonProps>(function Button(props, ref) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
+  // Read here (not in the hook-free `ButtonSurface`) so the sheet/elevated
+  // fill step below stays a palette decision from props.
+  const surfaceLevel = useContext(SurfaceLevelContext);
   const isDisabled = (props.disabled ?? false) || (props.loading ?? false);
   // The press scale may only move while a press can actually animate.
   // Gating the handlers (rather than the branch) is what keeps the host
@@ -173,6 +182,7 @@ export const Button = forwardRef<View, ButtonProps>(function Button(props, ref) 
       {...props}
       hostRef={ref}
       theme={theme}
+      surfaceLevel={surfaceLevel}
       pressScaleStyle={pressScaleStyle}
       onPressIn={handlePressIn}
       onPressOut={handlePressOut}
@@ -196,6 +206,7 @@ function ButtonSurface({
   loading = false,
   expanded,
   filledDanger = false,
+  labelTabular = false,
   block = false,
   leading,
   style,
@@ -204,6 +215,7 @@ function ButtonSurface({
   testID,
   hostRef,
   theme,
+  surfaceLevel,
   pressScaleStyle,
   onPressIn,
   onPressOut,
@@ -211,6 +223,7 @@ function ButtonSurface({
   /** Forwarded ref for the host `Pressable` (Sheet `returnFocus` target). */
   hostRef?: React.Ref<View>;
   theme: ReturnType<typeof useTheme>;
+  surfaceLevel: React.ContextType<typeof SurfaceLevelContext>;
   /** The animated wrapper's style — always present (stable host tree). */
   pressScaleStyle: React.ComponentProps<typeof Animated.View>['style'];
   onPressIn?: () => void;
@@ -218,23 +231,49 @@ function ButtonSurface({
 }) {
   const isDisabled = disabled || loading;
 
+  // Elevated ground (a sheet panel, an `elevated` Surface): the resting
+  // secondary fill `surfacePressed` is 1.02:1 (dark) / 1.15:1 (light)
+  // against `surfaceElevated` — the full-width Cancel block was
+  // fill-identical to the panel and read as plain text, and secondary
+  // carries no border at any level to save it. On elevated ground only:
+  // secondary rests one step further out (`track`: 1.11:1 dark / 1.27:1
+  // light vs elevated) and gains a `borderStrong` hairline (1.37:1 dark /
+  // 1.65:1 light vs elevated), so the boundary reads even where the fill
+  // step is subtle. Disabled keeps the `surfacePressed` fill on purpose:
+  // `textDisabled` clears 3:1 on it in both themes (3.32 dark / 3.28
+  // light) but falls to 2.57:1 on the lighter elevated step a pressed
+  // fill wants — so disabled gets the border, not the lighter fill.
+  const onElevated = surfaceLevel === 'elevated';
+
   const palette: Record<ButtonVariant, { bg: string; fg: string; border?: string }> = {
     primary: { bg: theme.colors.accent, fg: theme.colors.onAccent },
-    secondary: { bg: theme.colors.surfacePressed, fg: theme.colors.text },
+    secondary: {
+      bg: onElevated ? theme.colors.track : theme.colors.surfacePressed,
+      fg: theme.colors.text,
+    },
     ghost: { bg: 'transparent', fg: theme.colors.accent },
     destructive: { bg: 'transparent', fg: theme.colors.danger, border: theme.colors.danger },
   };
   const baseColors = palette[variant];
+
+  const elevatedBorder =
+    onElevated && !filledDanger && (variant === 'secondary' || isDisabled)
+      ? theme.colors.borderStrong
+      : undefined;
 
   // Disabled must never read as the accent at 45% opacity (the old paint):
   // it renders exactly like a disabled secondary — sunken fill, disabled ink.
   // `filledDanger` inverts `surface` under the danger fill, which clears
   // contrast in both themes (#fff on light danger, near-black on dark danger).
   const colors = isDisabled
-    ? { bg: theme.colors.surfacePressed, fg: theme.colors.textDisabled, border: undefined }
+    ? {
+        bg: theme.colors.surfacePressed,
+        fg: theme.colors.textDisabled,
+        border: elevatedBorder,
+      }
     : filledDanger
       ? { bg: theme.colors.danger, fg: theme.colors.surface, border: undefined }
-      : baseColors;
+      : { ...baseColors, border: baseColors.border ?? elevatedBorder };
 
   // A leading `Icon` with neither an explicit `color` nor an explicit
   // non-default `tone` inherits `Icon`'s default `tone="secondary"`
@@ -300,14 +339,31 @@ function ButtonSurface({
   // transparent, so `surfacePressed` *is* a visible wash for them and
   // stays. Disabled gets no wash (guarded here so the token choice stays
   // honest if that ever changes).
+  // On elevated ground the wash must step beyond the elevated resting
+  // fills above, not back to `surfacePressed` (1.02:1 dark vs the panel —
+  // the press vanished). Enabled inks clear AA on both steps chosen here:
+  // dark `borderStrong` carries `text` at 9.85:1, `accent` at 10.93:1 and
+  // `danger` at 4.66:1; light `surfacePressedSunken` carries `text` at
+  // 14.14:1. Light ghost/destructive keep `surfacePressed` — it is the
+  // only existing light step where `accent` still clears 4.5:1 (4.58;
+  // `track` measures 4.14), so its wash stays subtle rather than failing
+  // text contrast for the duration of a hover/press.
   const pressedFill =
     filledDanger && !isDisabled
       ? theme.colors.dangerPressed
       : variant === 'primary' && !isDisabled
         ? theme.colors.accentPressed
         : variant === 'secondary' && !isDisabled
-          ? theme.colors.track
-          : theme.colors.surfacePressed;
+          ? onElevated
+            ? theme.name === 'dark'
+              ? theme.colors.borderStrong
+              : theme.colors.surfacePressedSunken
+            : theme.colors.track
+          : onElevated && !isDisabled && (variant === 'ghost' || variant === 'destructive')
+            ? theme.name === 'dark'
+              ? theme.colors.borderStrong
+              : theme.colors.surfacePressed
+            : theme.colors.surfacePressed;
 
   const pressable = (
     <Pressable
@@ -373,7 +429,22 @@ function ButtonSurface({
               'Try again') cannot collapse to spinner width when loading
               flips, and the leading→spinner swap keeps the same slot. */}
         {loading ? (
-          <View style={styles.leadingSlot}>
+          // Hidden from assistive tech (the `States` silent-pulse house
+          // pattern): on web RNW's ActivityIndicator is an unnamed
+          // `role="progressbar"` — a stray nameless stop nested inside
+          // this button, on top of the busy state the Pressable already
+          // conveys (`accessibilityState.busy` / `aria-busy` above). The
+          // wrapper hides the subtree natively; RNW does not map
+          // `accessibilityElementsHidden` to the DOM, so `aria-hidden`
+          // rides along on web.
+          <View
+            style={styles.leadingSlot}
+            accessibilityElementsHidden
+            importantForAccessibility="no-hide-descendants"
+            {...(Platform.OS === 'web'
+              ? ({ 'aria-hidden': true } as Record<string, unknown>)
+              : null)}
+          >
             <ActivityIndicator size="small" color={colors.fg} />
           </View>
         ) : leading ? (
@@ -381,6 +452,7 @@ function ButtonSurface({
         ) : null}
         <Text
           variant={size === 'sm' ? 'caption' : 'bodyStrong'}
+          tabular={labelTabular}
           style={[styles.label, { color: colors.fg }]}
           numberOfLines={undefined}
         >
@@ -465,8 +537,20 @@ export const IconButton = forwardRef<View, IconButtonProps>(function IconButton(
   // resulting reveal/clear proved the tap had landed. On sunken ground it
   // steps to `surfacePressedSunken` instead.
   const surfaceLevel = useContext(SurfaceLevelContext);
+  // Elevated ground (sheet Close buttons): `surfacePressed` is 1.02:1
+  // (dark) / 1.15:1 (light) against `surfaceElevated`, so the press/hover
+  // wash vanished on the panel. Step out the same way elevated secondary
+  // Buttons do — dark `borderStrong` (1.37:1 vs elevated; the secondary
+  // glyph ink on it measures 4.29:1), light `surfacePressedSunken`
+  // (1.41:1 vs white; glyph 5.50:1).
   const pressedFill =
-    surfaceLevel === 'sunken' ? theme.colors.surfacePressedSunken : theme.colors.surfacePressed;
+    surfaceLevel === 'sunken'
+      ? theme.colors.surfacePressedSunken
+      : surfaceLevel === 'elevated'
+        ? theme.name === 'dark'
+          ? theme.colors.borderStrong
+          : theme.colors.surfacePressedSunken
+        : theme.colors.surfacePressed;
   // Disabled glyphs re-tone to `textDisabled` instead of the old blanket
   // 0.4 container opacity (which blended the glyph to ~1.9:1, under the
   // non-text floor the tokens pin). `Icon` children take the disabled tone

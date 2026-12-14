@@ -36,12 +36,22 @@ import {
   StyleSheet,
 } from 'react-native';
 
-import ModelsScreen, { priceColumnWidthForFontScale, truncatedSearchEcho } from '../models';
+import ModelsScreen, {
+  pillStyle,
+  priceColumnWidthForFontScale,
+  resolveIconsRetryEpoch,
+  truncatedSearchEcho,
+  vendorOf,
+} from '../models';
 import { ScreenChromeProvider } from '../../../components/ui';
 import { ApiError } from '../../../lib/api/errors';
 import { useProviderIconsWithMeta } from '../../../hooks/queries';
 import { clearAllLocalData } from '../../../lib/storage/clearAll';
-import { darkTheme, lightTheme } from '../../../theme/tokens';
+import {
+  markPublicRestoreSettled,
+  markPublicRestoreStarted,
+} from '../../../lib/storage/restoreSettled';
+import { Spacing, darkTheme, lightTheme } from '../../../theme/tokens';
 import {
   givenApi,
   givenApiFailure,
@@ -142,6 +152,9 @@ describe('a catalog that was never read', () => {
     expect(result.getByText('Loading the public catalog')).toBeTruthy();
     expect(result.queryByText(/Per 1M tokens/)).toBeNull();
     expect(result.getByLabelText('Loading the public catalog')).toBeTruthy();
+    // Every skeleton row reserves the real row's chevron lane (#2), so
+    // the price block does not jump 28dp left when the data lands.
+    expect(result.getAllByTestId('skeleton-chevron-placeholder')).toHaveLength(6);
   });
 });
 
@@ -199,6 +212,33 @@ describe('a catalog that answered with nothing', () => {
     }
     await act(async () => {});
   });
+
+  it('disables its Try again button during a Retry-After cooldown, not only while paused', async () => {
+    givenApi({ fetchModels: [] });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('The catalog came back empty')).toBeTruthy());
+
+    // The retained empty answer refetches into a 429 naming a wait:
+    // `handleRefresh` refuses silently for the duration, so the button
+    // must read disabled rather than live-looking-but-dead (#5).
+    (mockedOpenrouter.fetchModels as jest.Mock).mockRejectedValue(
+      new ApiError({
+        kind: 'server',
+        message: 'OpenRouter is busy.',
+        retryAfterUntil: Date.now() + 60_000,
+      })
+    );
+    await act(async () => {
+      fireEvent.press(result.getByLabelText('Try again'));
+    });
+    await waitFor(() =>
+      expect(result.getByLabelText('Try again').props.accessibilityState).toMatchObject({
+        disabled: true,
+        busy: false,
+      })
+    );
+    expect(result.getByText('The catalog came back empty')).toBeTruthy();
+  });
 });
 
 describe('a search that matched nothing', () => {
@@ -240,6 +280,31 @@ describe('catalog search', () => {
     expect(result.queryByText('Text One')).toBeNull();
     expect(result.queryByText('GPT-4o')).toBeNull();
     expect(result.getByText(/2 of 4 models match/)).toBeTruthy();
+  });
+
+  it('applies every token of a 9-token search instead of silently dropping the ninth', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          ...MODEL,
+          id: 'acme/alphabet',
+          canonical_slug: 'acme/alphabet',
+          name: 'Alpha Bravo Charlie Delta Echo Foxtrot Golf Hotel India',
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/1 model in the catalog/)).toBeTruthy());
+
+    // The first eight tokens all match this model; the ninth ("zzz")
+    // must exclude it. The old `.slice(0, 8)` dropped the ninth and
+    // showed the model under a count line claiming a full match (#13).
+    await userEvent.type(
+      await result.findByTestId('models-search'),
+      'alpha bravo charlie delta echo foxtrot golf hotel zzz'
+    );
+    await waitFor(() => expect(result.getByText(/No models match/)).toBeTruthy());
+    expect(result.queryByText(/Alpha Bravo/)).toBeNull();
   });
 
   it('survives non-array modalities/parameters from a seed instead of throwing while searching', async () => {
@@ -430,6 +495,24 @@ describe('rows', () => {
     expect(result.getByText(/128K context/)).toBeTruthy();
   });
 
+  it('strips the tilde from ~-prefixed vendors in subtitles, keeping the ~/ edge intact', async () => {
+    // `vendorOf` is shared with the detail screen's nav titles; the logo
+    // lookup already strips `~`, and this was the one consumer that did
+    // not, rendering a raw `~/…` (#7).
+    expect(vendorOf('~openai/gpt-4o')).toBe('openai');
+    expect(vendorOf('~anthropic/claude')).toBe('anthropic');
+    expect(vendorOf('openai/gpt-4o')).toBe('openai');
+    expect(vendorOf('~/latest')).toBe('~/latest');
+
+    givenApi({
+      fetchModels: [{ ...MODEL, id: '~openai/gpt-4o', canonical_slug: '~openai/gpt-4o' }],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+    expect(result.getByText(/openai · 128K context/)).toBeTruthy();
+    expect(result.queryByText(/~openai/)).toBeNull();
+  });
+
   it('shows the real pair for a :free id that is actually priced', async () => {
     givenApi({
       fetchModels: [
@@ -531,7 +614,9 @@ describe('rows', () => {
             prompt: 0,
             completion: 0,
             web_search: 0.01,
-            overrides: [{ prompt: 0.00000012, completion: 0.00000048 }],
+            // Conditional (a token threshold), so some requests really do
+            // pay the $0 base rate and both qualifiers are true (#9).
+            overrides: [{ prompt: 0.00000012, completion: 0.00000048, min_prompt_tokens: 272000 }],
           },
         },
       ],
@@ -544,6 +629,36 @@ describe('rows', () => {
     expect(result.getByText('per token')).toBeTruthy();
     expect(result.getByText('at base rate')).toBeTruthy();
     expect(result.getByLabelText(/free per token at base rate/)).toBeTruthy();
+  });
+
+  it('drops the Free claim when the only priced override is unconditional', async () => {
+    givenApi({
+      fetchModels: [
+        {
+          ...TEXT_ONLY,
+          id: 'acme/unconditional:free',
+          canonical_slug: 'acme/unconditional:free',
+          name: 'Unconditional Override',
+          pricing: {
+            prompt: 0,
+            completion: 0,
+            // No condition at all: this reprices *every* request, so no
+            // request pays the $0 base rate and "Free at base rate" would
+            // advertise a free tier that never occurs (#9).
+            overrides: [{ prompt: 0.00000012, completion: 0.00000048 }],
+          },
+        },
+      ],
+    });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('Unconditional Override')).toBeTruthy());
+
+    expect(result.getByText('Base rate $0')).toBeTruthy();
+    expect(result.getByText('Priced override applies to all requests')).toBeTruthy();
+    expect(result.queryByText('Free')).toBeNull();
+    expect(result.queryByText('at base rate')).toBeNull();
+    const row = result.getByLabelText(/base rate \$0 per 1M tokens, priced override applies/);
+    expect(row.props.accessibilityLabel).not.toMatch(/free/i);
   });
 
   it('does not qualify Free for condition-only or negative-sentinel overrides', async () => {
@@ -665,7 +780,16 @@ describe('filtered-empty copy with both filters active', () => {
     await userEvent.type(await result.findByTestId('models-search'), 'gpt');
 
     await waitFor(() => expect(result.getByText('No free models match “gpt”')).toBeTruthy());
-    expect(result.getByText(/Turning Free only off/)).toBeTruthy();
+    // Neither remedy alone suffices when the term matches nothing in the
+    // full catalog, so the copy must name clearing both (#8).
+    expect(
+      result.getByText(
+        /Clearing both search and Free only \(button below\) shows the full catalog again/
+      )
+    ).toBeTruthy();
+    expect(
+      result.queryByText(/Turning Free only off or clearing search shows matches again/)
+    ).toBeNull();
   });
 });
 
@@ -721,6 +845,32 @@ function flatStyleOf(
   if (!node) return {};
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
 }
+
+describe('provider-icons retry epoch (#1)', () => {
+  it('holds the epoch on an identical-map success and advances it on a map change or error recovery', () => {
+    const icons = { openai: 'https://example/openai.svg' };
+    const changedIcons = { openai: 'https://example/openai-v2.svg' };
+    const prev = { icons, hasError: false, epoch: 100 };
+
+    // Steady-state pull: same map identity, newer stamp — the rows must
+    // not see a new retryKey, or every cell re-renders on every pull.
+    expect(resolveIconsRetryEpoch(prev, { icons, hasError: false, epoch: 200 })).toBe(100);
+    // A changed map can resolve different candidates: advance.
+    expect(resolveIconsRetryEpoch(prev, { icons: changedIcons, hasError: false, epoch: 200 })).toBe(
+      200
+    );
+    // Error → success with the same map re-enables transiently failed
+    // URIs: advance.
+    expect(
+      resolveIconsRetryEpoch(
+        { icons, hasError: true, epoch: 100 },
+        { icons, hasError: false, epoch: 200 }
+      )
+    ).toBe(200);
+    // Success → error is not a recovery: hold.
+    expect(resolveIconsRetryEpoch(prev, { icons, hasError: true, epoch: 200 })).toBe(100);
+  });
+});
 
 describe('result-count announcement', () => {
   it('announces the settled count after a typing pause', async () => {
@@ -1162,6 +1312,35 @@ describe('offline first load', () => {
   });
 });
 
+describe('cold launch while the persisted restore is in flight (#4)', () => {
+  it('shows the skeleton instead of flashing offline until the restore settles', async () => {
+    givenApi({ fetchModels: CATALOG });
+    // The boot restore is in flight (its fire-and-forget promise has not
+    // landed): pending + offline + no data must not yet read as "nothing
+    // was ever stored".
+    markPublicRestoreStarted();
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(<ModelsScreen />);
+
+      await waitFor(() => expect(result.getByLabelText('Loading the public catalog')).toBeTruthy());
+      expect(result.queryByText('You are offline.')).toBeNull();
+      expect(result.queryByText('Offline — the catalog has not loaded')).toBeNull();
+
+      // Restore settles having found nothing stored: now the offline
+      // error is the honest state.
+      await act(async () => {
+        markPublicRestoreSettled();
+      });
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+    } finally {
+      onlineManager.setOnline(true);
+      markPublicRestoreSettled();
+    }
+    await act(async () => {});
+  });
+});
+
 describe('offline-safe pull-to-refresh', () => {
   function refreshControlOf(result: Awaited<ReturnType<typeof renderScreen>>) {
     return (
@@ -1392,6 +1571,11 @@ describe('sort hints state the real treatment of unpriced rows', () => {
     expect(result.getByLabelText('Price').props.accessibilityHint).toContain(
       'without a complete price last'
     );
+    // The sort metric is the blended 1M-in + 1M-out sum the comparator
+    // actually uses — neither column alone is monotonic (#10).
+    expect(result.getByLabelText('Price').props.accessibilityHint).toContain(
+      'blended price per million tokens (1M in + 1M out), cheapest first'
+    );
     expect(result.getByLabelText('Newest').props.accessibilityHint).toContain(
       'without a date last'
     );
@@ -1402,6 +1586,31 @@ describe('sort hints state the real treatment of unpriced rows', () => {
 });
 
 describe('pill treatment and wrapping', () => {
+  it('presses unselected pills to the sunken-level wash and darkens a selected pill on press/hover (#3)', () => {
+    // Light theme is where the old pairing failed: `surfacePressed` on a
+    // `surfaceSunken` rest is 1.04:1 — invisible. The pressed-on-sunken
+    // token is the visible step, mirroring the shared Segmented.
+    const flat = (style: ReturnType<typeof pillStyle>) =>
+      StyleSheet.flatten(style as never) as Record<string, unknown>;
+
+    const unselectedPressed = flat(pillStyle(lightTheme, false, true));
+    expect(unselectedPressed.backgroundColor).toBe(lightTheme.colors.surfacePressedSunken);
+    const unselectedHovered = flat(pillStyle(lightTheme, false, false, true));
+    expect(unselectedHovered.backgroundColor).toBe(lightTheme.colors.surfacePressedSunken);
+
+    // Selected: the fill stays `selectedSubtle` and the border darkens to
+    // `accentPressed` on press *and* hover — the old `!selected` gate made
+    // hovering the active pill change nothing on web.
+    const selectedHovered = flat(pillStyle(lightTheme, true, false, true));
+    expect(selectedHovered.backgroundColor).toBe(lightTheme.colors.selectedSubtle);
+    expect(selectedHovered.borderColor).toBe(lightTheme.colors.accentPressed);
+    const selectedPressed = flat(pillStyle(lightTheme, true, true));
+    expect(selectedPressed.backgroundColor).toBe(lightTheme.colors.selectedSubtle);
+    expect(selectedPressed.borderColor).toBe(lightTheme.colors.accentPressed);
+    // At rest the selected border is the accent, untouched.
+    expect(flat(pillStyle(lightTheme, true, false)).borderColor).toBe(lightTheme.colors.accent);
+  });
+
   it('reserves a visible 1.5pt border on every pill, selected or not', async () => {
     givenApi({ fetchModels: CATALOG });
     const result = await renderScreen(<ModelsScreen />);
@@ -1507,6 +1716,10 @@ describe('column header', () => {
     expect(flatStyleOf(priceHeader).width).toBe(
       priceColumnWidthForFontScale(PixelRatio.getFontScale())
     );
+    // The label's right edge aligns over the figures, not the gutter:
+    // it compensates for the chevron lane (16dp chevron + `md` row gap)
+    // the rows' figures stop short of the gutter by (#2).
+    expect(flatStyleOf(priceHeader).marginEnd).toBe(Spacing.lg + Spacing.md);
   });
 });
 
@@ -1656,6 +1869,192 @@ describe('returning from the detail screen', () => {
   });
 });
 
+describe('web catalog row keyboard navigation (#0/#14)', () => {
+  const originalOS = Platform.OS;
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  const key = (node: unknown, k: string) =>
+    fireEvent(node as never, 'onKeyDown', { key: k, repeat: false, preventDefault: jest.fn() });
+  const tabIndexOf = (result: Awaited<ReturnType<typeof renderScreen>>, label: RegExp) =>
+    result.getByLabelText(label).props.tabIndex;
+
+  it('moves the roving anchor with ArrowDown, End and Home between mounted rows', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+
+    // Name order: GPT-4o, Text One, Vision One Free, Vision Pro. Only the
+    // anchor row is a tab stop.
+    expect(tabIndexOf(result, /GPT-4o, openai/)).toBe(0);
+    expect(tabIndexOf(result, /Text One, acme/)).toBe(-1);
+
+    await key(result.getByLabelText(/GPT-4o, openai/), 'ArrowDown');
+    await waitFor(() => expect(tabIndexOf(result, /Text One, acme/)).toBe(0));
+    expect(tabIndexOf(result, /GPT-4o, openai/)).toBe(-1);
+
+    await key(result.getByLabelText(/Text One, acme/), 'End');
+    await waitFor(() => expect(tabIndexOf(result, /Vision Pro, acme/)).toBe(0));
+
+    await key(result.getByLabelText(/Vision Pro, acme/), 'Home');
+    await waitFor(() => expect(tabIndexOf(result, /GPT-4o, openai/)).toBe(0));
+    expect(tabIndexOf(result, /Vision Pro, acme/)).toBe(-1);
+  });
+
+  it('parks an End target past the window instead of committing the anchor early, and falls back on the measured row height', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    const prototype = FlatList.prototype as unknown as {
+      scrollToIndex: (params: { index: number; animated?: boolean }) => void;
+      scrollToOffset: (params: { offset: number; animated?: boolean }) => void;
+      scrollToEnd: (params?: { animated?: boolean }) => void;
+    };
+    const scrollToIndexSpy = jest
+      .spyOn(prototype, 'scrollToIndex')
+      .mockImplementation(() => undefined);
+    const scrollToOffsetSpy = jest
+      .spyOn(prototype, 'scrollToOffset')
+      .mockImplementation(() => undefined);
+    const scrollToEndSpy = jest.spyOn(prototype, 'scrollToEnd').mockImplementation(() => undefined);
+    try {
+      givenApi({
+        fetchModels: Array.from({ length: 30 }, (_, i) => ({
+          ...MODEL,
+          id: `acme/model-${i}`,
+          canonical_slug: `acme/model-${i}`,
+          name: `Model ${i}`,
+        })),
+      });
+      const result = await renderScreen(<ModelsScreen />);
+      await waitFor(() => expect(result.getByText(/30 models in the catalog/)).toBeTruthy());
+      scrollToIndexSpy.mockClear();
+
+      const firstRow = result.getByLabelText(/Model 0, acme/);
+      expect(firstRow.props.tabIndex).toBe(0);
+      await key(firstRow, 'End');
+
+      // The target is past the rendered window: park + scroll to it, and
+      // do NOT move the anchor (no mounted row may lose the tab stop to
+      // a row that is not there yet) — the old code committed the anchor
+      // and fired one 80ms timer into the void (#0).
+      expect(scrollToIndexSpy).toHaveBeenCalledWith({ index: 29, animated: false });
+      expect(result.getByLabelText(/Model 0, acme/).props.tabIndex).toBe(0);
+
+      // The list cannot reach index 29 yet: the last-index fallback goes
+      // to the end, not to index × a hard-coded 64dp. And the handler must
+      // NOT re-call `scrollToIndex`: VirtualizedList fires it synchronously
+      // from inside that very call, so scrolling again from in here
+      // re-enters the failure callback before returning — an unbounded
+      // sync loop the mocked scroll methods above would otherwise hide
+      // (production web path, #0).
+      scrollToEndSpy.mockClear();
+      scrollToIndexSpy.mockClear();
+      await fireEvent(result.getByTestId('models-list'), 'onScrollToIndexFailed', {
+        index: 29,
+        highestMeasuredFrameIndex: 11,
+        averageItemLength: 96,
+      });
+      expect(scrollToEndSpy).toHaveBeenCalledWith({ animated: false });
+      expect(scrollToIndexSpy).not.toHaveBeenCalled();
+
+      // A mid-list failure uses the measured average row height the
+      // list reported, not the discarded-information 64dp estimate.
+      scrollToOffsetSpy.mockClear();
+      await fireEvent(result.getByTestId('models-list'), 'onScrollToIndexFailed', {
+        index: 20,
+        highestMeasuredFrameIndex: 11,
+        averageItemLength: 96,
+      });
+      expect(scrollToOffsetSpy).toHaveBeenCalledWith({ offset: 20 * 96, animated: false });
+      expect(scrollToIndexSpy).not.toHaveBeenCalled();
+    } finally {
+      scrollToIndexSpy.mockRestore();
+      scrollToOffsetSpy.mockRestore();
+      scrollToEndSpy.mockRestore();
+    }
+  });
+
+  it('moves the roving anchor onto the row focus returns to from the detail screen', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+    expect(tabIndexOf(result, /GPT-4o, openai/)).toBe(0);
+
+    await fireEvent.press(result.getByLabelText(/Text One, acme/));
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+
+    setIsFocused(false);
+    onlineManager.setOnline(false);
+    await act(async () => {});
+    setIsFocused(true);
+    onlineManager.setOnline(true);
+    await act(async () => {});
+
+    // The returned row is now the tab stop (#14): forward Tab from it
+    // stays in the list order from the row just read, instead of the
+    // stop remaining stranded on the stale first-row anchor.
+    await waitFor(() => expect(tabIndexOf(result, /Text One, acme/)).toBe(0));
+    expect(tabIndexOf(result, /GPT-4o, openai/)).toBe(-1);
+    setIsFocused(true);
+    onlineManager.setOnline(true);
+  });
+});
+
+describe('catalog row focus ring (#6)', () => {
+  const originalOS = Platform.OS;
+
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('insets the web focus outline so the full ring survives at the viewport edges', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchModels: CATALOG });
+    const result = await renderScreen(<ModelsScreen />);
+    await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
+
+    // Full-bleed rows sit at the viewport edge, so an outset ring loses
+    // its left/right sides off-screen — only top/bottom bars showed.
+    // The host tree only shows the Pressable's style function already
+    // called (at rest), so read the function off the composite fiber
+    // above the row host (the fiber-walk shape the Retry-After suite
+    // uses) and call it in its focused state, the way RNW does.
+    const row = result.getByLabelText(/GPT-4o, openai/);
+    type FiberLike = {
+      memoizedProps?: Record<string, unknown> | null;
+      return?: FiberLike | null;
+    };
+    // Holder object, not a bare `let`: the loop assignment would narrow a
+    // plain variable back to its `null` initializer at the call below.
+    const styleHolder: {
+      fn: ((state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown) | null;
+    } = { fn: null };
+    let fiber = (row as unknown as { unstable_fiber?: FiberLike | null }).unstable_fiber ?? null;
+    while (fiber) {
+      const props = fiber.memoizedProps;
+      if (
+        props &&
+        typeof props.style === 'function' &&
+        typeof props.accessibilityLabel === 'string' &&
+        props.accessibilityLabel.startsWith('GPT-4o')
+      ) {
+        styleHolder.fn = props.style as typeof styleHolder.fn;
+        break;
+      }
+      fiber = fiber.return ?? null;
+    }
+    expect(styleHolder.fn).toBeTruthy();
+    const flattened = StyleSheet.flatten(
+      styleHolder.fn?.({ pressed: false, hovered: false, focused: true }) as never
+    ) as Record<string, unknown>;
+    expect(flattened.outlineWidth).toBe(2);
+    expect(flattened.outlineOffset).toBe(-2);
+  });
+});
+
 describe('catalog row disclosure and sort checked state', () => {
   it('renders the static-svg disclosure chevron on navigable rows', async () => {
     givenApi({ fetchModels: CATALOG });
@@ -1674,6 +2073,36 @@ describe('catalog row disclosure and sort checked state', () => {
     };
     walk(root);
     expect(pathCount).toBeGreaterThan(0);
+
+    // The chevron takes the logo's optical first-line offset (`marginTop:
+    // xxs`), so it aligns with the name's first line rather than sitting
+    // flush to the row's top padding (#2).
+    let chevronMarginTop: unknown;
+    const walkStyles = (node: unknown, ancestorStyles: unknown[]): void => {
+      if (!node || typeof node !== 'object') return;
+      const candidate = node as {
+        type?: unknown;
+        props?: Record<string, unknown>;
+        children?: unknown;
+      };
+      if (candidate.type === 'RNSVGPath') {
+        for (const style of ancestorStyles) {
+          const flattened = StyleSheet.flatten(style as never) as Record<string, unknown> | null;
+          if (flattened && typeof flattened.marginTop === 'number') {
+            chevronMarginTop = flattened.marginTop;
+          }
+        }
+        return;
+      }
+      const nextAncestors = candidate.props?.style
+        ? [...ancestorStyles, candidate.props.style]
+        : ancestorStyles;
+      if (Array.isArray(candidate.children)) {
+        candidate.children.forEach((child) => walkStyles(child, nextAncestors));
+      }
+    };
+    walkStyles(root, []);
+    expect(chevronMarginTop).toBe(Spacing.xxs);
   });
 
   it('announces the selected sort as checked, not merely selected', async () => {
@@ -1702,6 +2131,19 @@ describe('catalog row disclosure and sort checked state', () => {
     expect(result.queryByText(new RegExp(long))).toBeNull();
     expect(truncatedSearchEcho(long).endsWith('…')).toBe(true);
     expect(truncatedSearchEcho(long).length).toBeLessThanOrEqual(80);
+
+    // Astral characters: 78 ASCII + one emoji (2 UTF-16 units, 1 code
+    // point) + padding passes 80 — a unit slice at 79 would keep only
+    // the emoji's high surrogate, a lone surrogate in the title (#15).
+    const astral = `${'a'.repeat(78)}😀${'b'.repeat(20)}`;
+    const echo = truncatedSearchEcho(astral);
+    expect(echo.endsWith('…')).toBe(true);
+    expect(echo).toContain('😀');
+    const hasLoneSurrogate = (value: string) =>
+      /(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(value);
+    expect(hasLoneSurrogate(echo)).toBe(false);
+    // Short astral input is echoed whole, never truncated mid-pair.
+    expect(truncatedSearchEcho('😀😀')).toBe('😀😀');
   });
 
   it('offers a Try again remedy for a non-retryable first-load parse failure', async () => {

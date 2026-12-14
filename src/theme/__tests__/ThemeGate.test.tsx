@@ -458,16 +458,24 @@ test('a suppressed theme write is reported, recorded pending, and flushed when w
   }
 });
 
-test('a wedged theme write times out at 5s instead of pinning the write chain', async () => {
-  // The chain callback awaits the native write: without the same 5s
-  // deadline `preferences.ts` puts on the visibility write, one
-  // never-settling `setItem` would wedge `themeWriteChain` and every
-  // later toggle behind it for the whole session. The timeout must
-  // settle the first write as a failure and let the queued toggle run.
+test('a wedged theme write bounds persistFailed at 5s but holds the write chain until it lands', async () => {
+  // The vault split (`preferences.ts` pattern): the 5s deadline races the
+  // native write only for caller-facing `persistFailed` reporting — the
+  // chain tail waits on the raw op itself, so a slow-but-landing write
+  // cannot be overtaken by the queued toggle behind it (that overtake is
+  // how a pre-wipe `setItem` resurrected the key after the reset
+  // `removeItem`). The wedged write therefore reports failure at 5s AND
+  // holds the queued toggle until released; on landing it clears its own
+  // pending record, then the queued write runs.
   const originalSetItem = storageMock.setItem.getMockImplementation();
   let wedged = true;
+  let releaseWedged: () => void = () => undefined;
   storageMock.setItem.mockImplementation(async (key: string, value: string) => {
-    if (wedged) return new Promise<void>(() => {});
+    if (wedged) {
+      await new Promise<void>((resolve) => {
+        releaseWedged = resolve;
+      });
+    }
     storageStore.set(key, value);
   });
   try {
@@ -501,8 +509,24 @@ test('a wedged theme write times out at 5s instead of pinning the write chain', 
         await jest.advanceTimersByTimeAsync(5_000);
       });
       await act(async () => {});
-      // The wedged write timed out as a failure; the queued write then
-      // landed, clearing the flag and the pending record.
+      // At the deadline the timeout reported the failure (flag + pending
+      // record), but the chain is still held by the raw op: the queued
+      // toggle has not been issued and nothing has landed.
+      expect(r.getByTestId('persist-failed').props.children).toBe('true');
+      expect(pendingThemePreference).toBe('dark');
+      expect(storageMock.setItem).not.toHaveBeenCalledWith('or.theme.v1', 'light');
+      expect(storageStore.has('or.theme.v1')).toBe(false);
+
+      // Releasing the wedged write lets it land ('dark'); the catch's
+      // post-race check clears its pending record/flag, the chain tail
+      // unblocks, and the queued 'light' write then runs and lands.
+      await act(async () => {
+        releaseWedged();
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(storageMock.setItem).toHaveBeenCalledWith('or.theme.v1', 'light');
       expect(storageStore.get('or.theme.v1')).toBe('light');
       expect(r.getByTestId('persist-failed').props.children).toBe('false');
       expect(pendingThemePreference).toBeNull();

@@ -91,6 +91,14 @@ export interface ApiErrorOptions {
    * wait every time the error state remounts.
    */
   retryAfterUntil?: number;
+  /**
+   * The underlying failure, retained for diagnostics only — never rendered.
+   * Stored non-enumerable (the vault's `VaultReadUnavailable` treatment) so
+   * serialising or crash-reporting an `ApiError` cannot ship it, and bounded
+   * by the constructor: a parsed wire body (anything that is not an `Error`)
+   * is reduced to {@link ApiErrorCauseSummary} rather than retained whole
+   * (see `summarizeApiErrorCause`).
+   */
   cause?: unknown;
 }
 
@@ -115,15 +123,18 @@ export const MAX_RETRY_AFTER_MS = 3_600_000;
 
 /**
  * The tier-blind 401 remedy: a rejected key of unknown class is told where
- * *both* credential classes are created, and carries no tappable link
- * (`remedyUrl: null` below) — linking the inference-keys page from a revoked
- * Management key silently downgraded the reader out of Management
- * capabilities. The verify/connect layer replaces this with the
+ * *both* credential classes are created — naming both full verified paths,
+ * not the bare domain (a homepage-hunting detour through Settings was the
+ * strand this copy once imposed on exactly the Connect user with a rejected
+ * paste) — and carries no tappable link (`remedyUrl: null` below): two
+ * destinations cannot share one link row, and linking the inference-keys
+ * page from a revoked Management key silently downgraded the reader out of
+ * Management capabilities. The verify/connect layer replaces this with the
  * tier-specific page via {@link withUnauthorizedTierRemedy} when the stored
  * profile's tier is known.
  */
 export const UNAUTHORIZED_REMEDY_BOTH_PAGES =
-  'Check the key, or create a new one at openrouter.ai — regular keys are created under Settings, API Keys; Management keys under Settings, Management Keys.';
+  'Check the key, or create a new regular key at openrouter.ai/settings/keys, or a Management key at openrouter.ai/settings/management-keys.';
 
 const KIND_DEFAULTS: Record<
   ApiErrorKind,
@@ -186,6 +197,65 @@ const KIND_DEFAULTS: Record<
   unknown: { retryable: true },
 };
 
+/**
+ * The bounded shape a retained wire body is reduced to: the status, the
+ * validated envelope code, and the server's message truncated to
+ * {@link MAX_CAUSE_MESSAGE_CHARS}. Everything else a body carried (its data
+ * payload, metadata, up to the client's 16MB buffer cap) is dropped — no
+ * production code reads `ApiError.cause` for display, so retaining the whole
+ * parsed body in a credential-store error or a days-long query-cache entry
+ * bought nothing but memory on a low-end phone.
+ */
+export interface ApiErrorCauseSummary {
+  status?: number;
+  code?: number | string;
+  message?: string;
+}
+
+/** The longest server message retained on a cause summary. */
+export const MAX_CAUSE_MESSAGE_CHARS = 200;
+
+function truncateCauseMessage(message: string): string {
+  if (message.length <= MAX_CAUSE_MESSAGE_CHARS) return message;
+  return `${message.slice(0, MAX_CAUSE_MESSAGE_CHARS - 1)}…`;
+}
+
+/**
+ * Bounds a `cause` for retention on an `ApiError`. `Error` causes (transport
+ * failures, schema/Zod errors, vault errors — app-generated, identity relied
+ * on by diagnostics and tests) pass through unchanged. Anything else is a
+ * parsed wire body or a thrown non-`Error` value: reduced to an
+ * {@link ApiErrorCauseSummary} (status + validated code + truncated envelope
+ * message), which is idempotent — re-bounding a summary (the
+ * `withRetryAfter`/`withUnauthorizedTierRemedy` rebuilds pass `error.cause`
+ * straight back through the constructor) yields the same summary.
+ */
+export function summarizeApiErrorCause(
+  cause: unknown,
+  status?: number,
+  code?: number | string
+): unknown {
+  if (cause instanceof Error) return cause;
+  const summary: ApiErrorCauseSummary = {};
+  if (status !== undefined) summary.status = status;
+  if (typeof cause === 'string') {
+    if (code !== undefined) summary.code = code;
+    summary.message = truncateCauseMessage(cause);
+    return summary;
+  }
+  if (cause !== null && typeof cause === 'object') {
+    const envelope = extractEnvelope(cause);
+    const resolvedCode = envelope?.code ?? code;
+    if (resolvedCode !== undefined) summary.code = resolvedCode;
+    if (envelope?.message !== undefined) {
+      summary.message = truncateCauseMessage(envelope.message);
+    }
+    return summary;
+  }
+  if (code !== undefined) summary.code = code;
+  return summary;
+}
+
 export class ApiError extends Error {
   readonly kind: ApiErrorKind;
   readonly status?: number;
@@ -223,7 +293,21 @@ export class ApiError extends Error {
     } else if (options.retryAfterMs !== undefined) {
       this.retryAfterUntil = Date.now() + options.retryAfterMs;
     }
-    if (options.cause !== undefined) this.cause = options.cause;
+    if (options.cause !== undefined) {
+      // Non-enumerable, like the vault's errors: an `ApiError` lives in the
+      // credential store and in query caches (`gcTime` up to days), and its
+      // header promise is that observable state is "safe to serialise,
+      // inspect and crash-report" — an enumerable `cause` broke that the
+      // moment any serialiser walked the error. The retained value is also
+      // bounded (`summarizeApiErrorCause`): a parsed wire body is reduced
+      // to a small summary at this one construction point, so every caller
+      // — including `client.ts`'s 2xx-envelope path, which passes its body
+      // as `cause` — is covered without each site remembering to shrink it.
+      Object.defineProperty(this, 'cause', {
+        value: summarizeApiErrorCause(options.cause, options.status, options.code),
+        enumerable: false,
+      });
+    }
   }
 
   /** True when the credential should be cleared and the user re-authenticated. */
@@ -265,12 +349,54 @@ export function retryAfterRemainingMs(error: ApiError, now: number = Date.now())
  */
 export function formatRetryAfterDuration(waitMs: number): string {
   if (!Number.isFinite(waitMs) || waitMs <= 0) return '1 second';
-  return formatWaitDuration(waitMs);
+  // Ceil to whole seconds *first*: a fractional just-under-a-minute wait
+  // (59_001–59_999ms — routine for an HTTP-date `Retry-After`, whose delta
+  // is a whole-second target minus a fractional "now") would otherwise
+  // delegate to `formatWaitDuration`, which switches on the raw ms and
+  // ceils 59.5s to the wording "60 seconds" — while the same moment spoken
+  // elsewhere reads "1m"/"1 minute". Seconds wording only when the ceiled
+  // seconds are under a minute; at 60 ceiled seconds the minute-ceiling
+  // dialect takes over.
+  const seconds = Math.ceil(waitMs / 1000);
+  if (seconds < 60) return formatWaitDuration(waitMs);
+  return formatWaitDuration(seconds * 1000);
+}
+
+/**
+ * The screen-reader form of {@link formatRetryAfterDuration}: the same
+ * never-understated rounding (ceiled seconds, then ceiled minutes) with
+ * units spelled out ("1 minute", "1 hour 30 minutes") instead of the
+ * compact dialect a screen reader speaks letter-by-letter ("one em") or,
+ * zero-padded, verbatim ("one h zero five em"). Visual copy keeps the
+ * compact form; surfaces that expose the wait to assistive tech (retry
+ * button names, hint labels, announcements) use this form, mirroring
+ * `ErrorState`'s already-spelled retry-button name.
+ */
+export function formatRetryAfterDurationSpelled(waitMs: number): string {
+  if (!Number.isFinite(waitMs) || waitMs <= 0) return '1 second';
+  const seconds = Math.ceil(waitMs / 1000);
+  if (seconds < 60) return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  const totalMinutes = Math.ceil(seconds / 60);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days} day${days === 1 ? '' : 's'}`);
+  if (hours > 0) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
+  if (minutes > 0 || parts.length === 0) {
+    parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
+  }
+  return parts.join(' ');
 }
 
 /** The remedy that names a server-requested wait: "Wait 1 second…" / "Wait 2m before trying again." / "Wait 1h …". */
 export function retryAfterWaitRemedy(waitMs: number): string {
   return `Wait ${formatRetryAfterDuration(waitMs)} before trying again.`;
+}
+
+/** The spoken form of {@link retryAfterWaitRemedy}, for announcements/labels that are heard rather than seen. */
+export function retryAfterWaitRemedySpelled(waitMs: number): string {
+  return `Wait ${formatRetryAfterDurationSpelled(waitMs)} before trying again.`;
 }
 
 /**
@@ -363,6 +489,52 @@ export function withUnauthorizedTierRemedy(
     });
   }
   return new ApiError({ ...base, remedy: UNAUTHORIZED_REMEDY_BOTH_PAGES, remedyUrl: null });
+}
+
+/**
+ * The remedy as it should be *displayed* next to its tappable link row.
+ *
+ * A single-destination remedy embeds its full path in prose ("Add credits
+ * at openrouter.ai/settings/credits.") and `ErrorState` then renders the
+ * very same path again as the link row's label — the destination stated
+ * twice, the prose URL orphaning onto its own line at narrow widths and
+ * inflating the card for no gain. When the error carries a string
+ * `remedyUrl` (so a link row will render), this strips the trailing path
+ * from the prose ("Add credits."); the link row — and, on failure, the
+ * "Couldn't open that page — go to … yourself." text — still name the
+ * destination. With `remedyUrl: null` (the tier-blind both-pages remedy,
+ * whose two paths have no link row) or no carried URL, the remedy is
+ * returned unchanged, as it is for an unauthenticated error (no link ever
+ * renders for one). The stored `error.remedy` is untouched, so surfaces
+ * that render the remedy as plain text without a link row keep the full
+ * destination. Callers must apply this only where the built-in link row
+ * actually renders (not when a caller-supplied remedy action replaces it).
+ */
+export function displayRemedy(error: ApiError): string | undefined {
+  const remedy = error.remedy;
+  if (remedy === undefined) return undefined;
+  if (error.authenticated === false) return remedy;
+  const url = error.remedyUrl;
+  if (typeof url !== 'string' || url === '') return remedy;
+  const label = url.replace(/^https:\/\//, '');
+  if (!remedy.includes(label)) return remedy;
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  let shown = remedy
+    // "…, which is created on <path>." → "…." (dropping the clause whole,
+    // not leaving a dangling "which is created.").
+    .replace(new RegExp(`,?\\s*(?:which|that) is created (?:at|on) ${escaped}`, 'i'), '')
+    // "… at <path>." / "… on <path>." → "…."
+    .replace(new RegExp(`\\s+(?:at|on|under) ${escaped}`), '')
+    // Any remaining bare occurrence of the destination.
+    .replace(label, '');
+  shown = shown
+    .replace(/\s+([.,;:!?])/g, '$1')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  // The remedy was nothing but the destination: the link row says it all.
+  if (shown === '' || shown === '.') return undefined;
+  if (!/[.!?]$/.test(shown)) shown += '.';
+  return shown;
 }
 
 /* --------------------------------------------------------- retry budget -- */
@@ -469,6 +641,23 @@ export function errorFromResponse(
   return retryAfterMs !== undefined ? withRetryAfter(error, retryAfterMs) : error;
 }
 
+/**
+ * The bounded cause for a classified response error: the body's status,
+ * validated envelope code and truncated message (see
+ * {@link summarizeApiErrorCause}) — never the parsed body itself, which can
+ * run to the client's 16MB buffer cap and would otherwise be retained whole
+ * in credential/query state for days. (The `ApiError` constructor re-bounds
+ * defensively, so a direct `cause: body` elsewhere is covered too; the
+ * classifier sites pass the summary explicitly.)
+ */
+function responseBodyCause(
+  status: number,
+  body: unknown,
+  envelope: ErrorEnvelope | null
+): ApiErrorCauseSummary {
+  return summarizeApiErrorCause(body, status, envelope?.code) as ApiErrorCauseSummary;
+}
+
 function errorFromResponseInternal(
   status: number,
   body: unknown,
@@ -495,7 +684,7 @@ function errorFromResponseInternal(
         remedyUrl: options?.remedyUrl ?? null,
         authenticated: false,
         retryable: true,
-        cause: body,
+        cause: responseBodyCause(status, body, envelope),
       });
     }
     return new ApiError({
@@ -506,7 +695,7 @@ function errorFromResponseInternal(
       remedy: options?.remedy,
       remedyUrl: options?.remedyUrl,
       authenticated: options?.authenticated,
-      cause: body,
+      cause: responseBodyCause(status, body, envelope),
     });
   }
 
@@ -529,7 +718,7 @@ function errorFromResponseInternal(
         remedyUrl: options?.remedyUrl ?? null,
         authenticated: false,
         retryable: true,
-        cause: body,
+        cause: responseBodyCause(status, body, envelope),
       });
     }
     return new ApiError({
@@ -540,7 +729,7 @@ function errorFromResponseInternal(
       remedy: options?.remedy,
       remedyUrl: options?.remedyUrl,
       authenticated: options?.authenticated,
-      cause: body,
+      cause: responseBodyCause(status, body, envelope),
     });
   }
 
@@ -565,7 +754,7 @@ function errorFromResponseInternal(
         remedyUrl: options?.remedyUrl ?? null,
         authenticated: false,
         retryable: true,
-        cause: body,
+        cause: responseBodyCause(status, body, envelope),
       });
     }
     const msg = envelope?.message ?? '';
@@ -576,7 +765,7 @@ function errorFromResponseInternal(
         code: envelope?.code,
         message: 'This feature requires a Management API key.',
         authenticated: options?.authenticated,
-        cause: body,
+        cause: responseBodyCause(status, body, envelope),
       });
     }
     return new ApiError({
@@ -592,7 +781,7 @@ function errorFromResponseInternal(
       remedy: options?.remedy,
       remedyUrl: options?.remedyUrl,
       authenticated: options?.authenticated,
-      cause: body,
+      cause: responseBodyCause(status, body, envelope),
     });
   }
 
@@ -602,7 +791,7 @@ function errorFromResponseInternal(
       status,
       code: envelope?.code,
       message: 'Rate limit reached.',
-      cause: body,
+      cause: responseBodyCause(status, body, envelope),
     });
   }
 
@@ -612,7 +801,7 @@ function errorFromResponseInternal(
       status,
       code: envelope?.code,
       message: 'That resource no longer exists or is not available.',
-      cause: body,
+      cause: responseBodyCause(status, body, envelope),
     });
   }
 
@@ -622,7 +811,7 @@ function errorFromResponseInternal(
       status,
       code: envelope?.code,
       message: 'OpenRouter returned a server error.',
-      cause: body,
+      cause: responseBodyCause(status, body, envelope),
     });
   }
 
@@ -642,7 +831,7 @@ function errorFromResponseInternal(
       // "Try again." here only duplicated the filled retry button
       // `ErrorState` renders for this (retryable) error.
       retryable: true,
-      cause: body,
+      cause: responseBodyCause(status, body, envelope),
     });
   }
 
@@ -665,7 +854,7 @@ function errorFromResponseInternal(
       remedy: creditsHint ? 'Add credits at openrouter.ai/settings/credits.' : undefined,
       remedyUrl: creditsHint ? CREDITS_URL : undefined,
       authenticated: options?.authenticated,
-      cause: body,
+      cause: responseBodyCause(status, body, envelope),
     });
   }
 
@@ -673,7 +862,7 @@ function errorFromResponseInternal(
     kind: 'unknown',
     status,
     message: 'This could not be loaded.',
-    cause: body,
+    cause: responseBodyCause(status, body, envelope),
   });
 }
 

@@ -32,7 +32,16 @@ import { useIsFocused } from 'expo-router';
 import * as openrouter from '../../lib/api/openrouter';
 import { useCredentialStore } from '../../state/credential';
 import { queryKeys } from '../queryKeys';
-import { useAnalytics, useApiKeys, useCredits, useModels } from '../queries';
+import {
+  type ForegroundSignals,
+  type TabReturnQuery,
+  useAnalytics,
+  useAnalyticsMeta,
+  useApiKeys,
+  useCredits,
+  useModels,
+  useRefetchWithForegroundSignals,
+} from '../queries';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
@@ -183,8 +192,110 @@ describe('tab return (blurred \u2192 focused)', () => {
     await act(async () => {
       await jest.advanceTimersByTimeAsync(0);
     });
+    // The keys return edge is staggered (500 ms): the heaviest parse in
+    // the burst must not land in the first frame beside the verify probe.
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(500);
+    });
     expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(2);
     client.clear();
+  });
+
+  it('refetches on return when the last refetch failed inside the stale window (errored-but-fresh)', async () => {
+    mockedOpenrouter.fetchAnalyticsMeta.mockResolvedValue({} as never);
+    const client = makeClient();
+
+    function useAnalyticsMetaWithFlippableFocus() {
+      const [focused, setFocused] = React.useState(true);
+      mockUseIsFocused.mockReturnValue(focused);
+      return { query: useAnalyticsMeta('management'), setFocused };
+    }
+
+    const { result } = await renderHook(() => useAnalyticsMetaWithFlippableFocus(), {
+      wrapper: wrapper(client),
+    });
+    await settleInitial();
+    expect(mockedOpenrouter.fetchAnalyticsMeta).toHaveBeenCalledTimes(1);
+
+    // A manual refetch fails a moment later: data is still well inside
+    // the 24 h stale window (TanStack `isStale` false), but the live
+    // error is newer than the data — the reconnect/foreground edge must
+    // not strand that failure notice until the window expires.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(1_000);
+    });
+    mockedOpenrouter.fetchAnalyticsMeta.mockRejectedValueOnce(new Error('boom') as never);
+    await act(async () => {
+      await result.current.query.refetch().catch(() => undefined);
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchAnalyticsMeta).toHaveBeenCalledTimes(2);
+    expect(result.current.query.error).not.toBeNull();
+    mockedOpenrouter.fetchAnalyticsMeta.mockResolvedValue({} as never);
+
+    await act(async () => {
+      result.current.setFocused(false);
+    });
+    await act(async () => {
+      result.current.setFocused(true);
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchAnalyticsMeta).toHaveBeenCalledTimes(3);
+    client.clear();
+  });
+
+  // Direct pin of the edge predicate, with the observer's own `isStale`
+  // held false and the data fresh by timestamp — only the
+  // error-newer-than-data condition can fire the refetch.
+  function useFakeTabReturn(errorNewerThanData: boolean) {
+    const [signals, setSignals] = React.useState<ForegroundSignals>({
+      focused: true,
+      appActive: true,
+      windowFocused: false,
+      isOnline: true,
+    });
+    const refetch = jest.fn().mockResolvedValue(undefined);
+    const now = Date.now();
+    const query: TabReturnQuery = {
+      dataUpdatedAt: now,
+      errorUpdatedAt: errorNewerThanData ? now + 1_000 : now - 1_000,
+      error: new Error('boom'),
+      isStale: false,
+      refetch,
+    };
+    useRefetchWithForegroundSignals(query, 60_000, true, signals);
+    return { refetch, setSignals };
+  }
+
+  it('errorUpdatedAt newer than dataUpdatedAt counts as stale on the return edge', async () => {
+    const { result } = await renderHook(() => useFakeTabReturn(true));
+    await settleInitial();
+    expect(result.current.refetch).not.toHaveBeenCalled();
+    await act(async () => {
+      result.current.setSignals((s) => ({ ...s, windowFocused: true }));
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.refetch).toHaveBeenCalledTimes(1);
+    expect(result.current.refetch).toHaveBeenCalledWith({ cancelRefetch: false });
+  });
+
+  it('an error older than the data does not refetch a fresh query on return', async () => {
+    const { result } = await renderHook(() => useFakeTabReturn(false));
+    await settleInitial();
+    await act(async () => {
+      result.current.setSignals((s) => ({ ...s, windowFocused: true }));
+    });
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.refetch).not.toHaveBeenCalled();
   });
 });
 
@@ -252,6 +363,45 @@ describe('foreground return', () => {
       await jest.advanceTimersByTimeAsync(0);
     });
     // Still within staleTime: the foreground return is free.
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+    client.clear();
+  });
+
+  it('a stale return does not cancel-restart an in-flight fetch', async () => {
+    let releaseFetch!: (value: unknown) => void;
+    mockedOpenrouter.fetchCredits.mockImplementation(
+      (() =>
+        new Promise((resolve) => {
+          releaseFetch = resolve;
+        })) as never
+    );
+    const client = makeClient();
+
+    const { result } = await renderHook(() => useCredits('management'), {
+      wrapper: wrapper(client),
+    });
+    await settleInitial();
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+    expect(result.current.status).toBe('pending');
+
+    // Foreground return while the first fetch is still in flight and
+    // the (absent) data is stale: the edge refetch joins the running
+    // fetch instead of cancelling and re-paying for it — several
+    // observers of one query fire this edge in the same commit.
+    await act(async () => {
+      focusManager.setFocused(false);
+    });
+    await act(async () => {
+      focusManager.setFocused(true);
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      releaseFetch({});
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(result.current.status).toBe('success');
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
     client.clear();
   });

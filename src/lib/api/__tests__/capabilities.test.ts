@@ -33,7 +33,32 @@ describe('MANAGEMENT_REQUIRED_COPY', () => {
     expect(body.startsWith(title)).toBe(false);
     expect(body).not.toMatch(/^Usage analytics needs/i);
     expect(body).toBe(
-      'Spend over time and the per-model and per-key breakdowns behind it are read with a Management key. A regular key can only see its own usage and limits.'
+      'Spend over time and the per-model and per-key breakdowns behind it need a Management key. A regular key can see its own usage and limits and look up individual generations, but cannot read this account-wide analytics.'
+    );
+  });
+
+  it('scopes the analytics absolute to the gated feature, not the regular key', () => {
+    // REGULAR includes `generation.detail`, so "can only see its own usage
+    // and limits" contradicted the working generation lookup; the body now
+    // scopes the loss to this account-wide analytics.
+    const { body } = MANAGEMENT_REQUIRED_COPY['analytics.query'];
+    expect(body).not.toMatch(/can only see/i);
+    expect(body).toMatch(/look up individual generations/);
+    expect(body).toMatch(/cannot read this account-wide analytics/);
+  });
+
+  it('states the activity window as previous 30 completed days, not rolling 30 days', () => {
+    // `/activity` returns the last 30 completed UTC days (today is never
+    // in it), matching every other surface's "Last/Previous 30 completed
+    // days" header — "your last 30 days" implied today was included.
+    expect(MANAGEMENT_REQUIRED_COPY['activity.rollup'].body).toBe(
+      'Your previous 30 completed days of requests by day, model and provider are only available to a Management key. A regular key cannot read them.'
+    );
+  });
+
+  it('leaves the keys.manage body as written', () => {
+    expect(MANAGEMENT_REQUIRED_COPY['keys.manage'].body).toBe(
+      'Creating, editing and deleting keys for the whole account needs a Management key. A regular key can only be used, not changed from here.'
     );
   });
 

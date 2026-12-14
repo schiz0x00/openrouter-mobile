@@ -41,6 +41,15 @@ function saturatedAdd(a: number, b: number): number {
   return saturate(a + b);
 }
 
+/**
+ * Floors a finished count (requests/tokens) at exposure: counts are never
+ * negative, but accumulation stays signed above so offsetting corrections
+ * within an item net before the floor applies. Spend (`value`) is not floored.
+ */
+function floorCount(v: number): number {
+  return Math.max(0, saturate(v));
+}
+
 export interface SeriesPoint {
   /** Epoch ms of the bucket start. Retained even for an unmeasured rate bucket, so the time axis is never compressed. */
   t: number;
@@ -191,6 +200,12 @@ export function buildTimeSeries(
      * so pass it explicitly when a rate metric is built without weights.
      */
     isRate?: boolean;
+    /**
+     * For count metrics only (e.g. requests): floor each bucket's final summed
+     * value at `0` (rows within a bucket still net first). A negative bucket
+     * count is impossible; spend stays signed and must not pass this.
+     */
+    nonNegative?: boolean;
   }
 ): Series {
   const { valueColumn, range } = options;
@@ -279,26 +294,56 @@ export function buildTimeSeries(
   // reported rows carry negative weights has no eligible value at all: its
   // point stays `null` (reported, but unplottable) rather than plotting the
   // corrupt row. A reported `0` still counts in both accumulators.
-  const weightedByBucket = new Map<number, { v: number; w: number }>();
-  const meanByBucket = new Map<number, { sum: number; count: number }>();
+  // Both accumulators run in *scaled* units. The raw forms overflow on
+  // schema-admissible finite inputs: `1e308 * 1e308` for the weighted term
+  // is `Infinity` (an `Infinity / Infinity` point reads back as `NaN`), and
+  // two `1e308` values in one bucket sum to `Infinity` for the plain mean.
+  // Dividing every value by the largest eligible magnitude and every weight
+  // by the largest eligible weight bounds each scaled term at `1`, so the
+  // sums cannot overflow at any row count a response can carry — and a
+  // weighted mean or plain mean is scale-invariant, so un-scaling the
+  // ratio (`Vmax * scaledV / scaledW`, `Vmax * scaledSum / count`) returns
+  // the same figure the raw arithmetic would have, finite. Saturating the
+  // raw product instead would not: `1e308 * 1e308` clamped to
+  // `Number.MAX_VALUE` beside the true `1e308`-scale terms mis-weights the
+  // average by orders of magnitude.
+  let valueMax = 0;
+  let weightMax = 0;
+  if (isRate || options.weightColumn !== undefined) {
+    for (const row of collected) {
+      if (!row.reported) continue;
+      if (options.weightColumn !== undefined && row.weight < 0) continue;
+      valueMax = Math.max(valueMax, Math.abs(row.value));
+      weightMax = Math.max(weightMax, row.weight);
+    }
+  }
+  const weightedByBucket = new Map<number, { scaledV: number; scaledW: number; w: number }>();
+  const meanByBucket = new Map<number, { scaledSum: number; count: number }>();
   if (isRate || options.weightColumn !== undefined) {
     for (const row of collected) {
       if (!row.reported) continue;
       if (options.weightColumn !== undefined && row.weight < 0) continue;
       const t = bucketKey(range.start, range.granularity, row.bucketStart);
+      const scaledValue = valueMax > 0 ? row.value / valueMax : 0;
+      const scaledWeight = weightMax > 0 ? row.weight / weightMax : 0;
       const acc = weightedByBucket.get(t);
       if (acc) {
-        acc.v += row.value * row.weight;
-        acc.w += row.weight;
+        acc.scaledV += scaledValue * scaledWeight;
+        acc.scaledW += scaledWeight;
+        acc.w = saturatedAdd(acc.w, row.weight);
       } else {
-        weightedByBucket.set(t, { v: row.value * row.weight, w: row.weight });
+        weightedByBucket.set(t, {
+          scaledV: scaledValue * scaledWeight,
+          scaledW: scaledWeight,
+          w: row.weight,
+        });
       }
       const meanAcc = meanByBucket.get(t);
       if (meanAcc) {
-        meanAcc.sum += row.value;
+        meanAcc.scaledSum += scaledValue;
         meanAcc.count += 1;
       } else {
-        meanByBucket.set(t, { sum: row.value, count: 1 });
+        meanByBucket.set(t, { scaledSum: scaledValue, count: 1 });
       }
     }
   }
@@ -310,12 +355,27 @@ export function buildTimeSeries(
     // the axis keeps its true spacing and the chart can break its path at the
     // gap. Additive metrics keep the zero-fill — a quiet day really spent 0
     // (and the additive bucket value is the sum, as before).
-    if (!isRate) return { t, v: b.value, reported };
+    // Saturating here keeps a bucket of two `1e308` rows finite (at
+    // `Number.MAX_VALUE`) whatever the fill path produced — `fillTimeBuckets`
+    // sums raw and can hand back `Infinity`, and an `Infinity` point plots
+    // as a gap and formats as a dash.
+    if (!isRate)
+      return {
+        t,
+        v: options.nonNegative ? Math.max(0, saturate(b.value)) : saturate(b.value),
+        reported,
+      };
     if (!reported) return { t, v: null, reported };
     const acc = weightedByBucket.get(t);
-    if (acc && acc.w > 0) return { t, v: acc.v / acc.w, reported };
+    if (acc && acc.w > 0) {
+      return { t, v: saturate(valueMax * (acc.scaledV / acc.scaledW)), reported };
+    }
     const meanAcc = meanByBucket.get(t);
-    return { t, v: meanAcc ? meanAcc.sum / meanAcc.count : null, reported };
+    return {
+      t,
+      v: meanAcc ? saturate(valueMax * (meanAcc.scaledSum / meanAcc.count)) : null,
+      reported,
+    };
   });
 
   // A trailing partial bucket renders as a bar for a period that has not fully
@@ -327,7 +387,10 @@ export function buildTimeSeries(
   // contributes nothing — neither a fabricated 0 ms in the total nor a bucket
   // in the mean's denominator.
   const numericValue = (p: SeriesPoint): number => p.v ?? 0;
-  const windowTotal = points.reduce((sum, p) => sum + numericValue(p), 0);
+  // Saturating sums: two `1e308` buckets otherwise total to `Infinity`,
+  // which `formatMoney` dashes — reading as "not reported" beside a
+  // saturated headline from `summarizeRows` over the same rows.
+  const windowTotal = points.reduce((sum, p) => saturatedAdd(sum, numericValue(p)), 0);
   let usable = points;
   let trimmedBucketValue = 0;
   let trimmedPartialBucket = false;
@@ -342,7 +405,7 @@ export function buildTimeSeries(
     }
   }
 
-  const total = usable.reduce((sum, p) => sum + numericValue(p), 0);
+  const total = usable.reduce((sum, p) => saturatedAdd(sum, numericValue(p)), 0);
   const peak = usable.reduce((max, p) => {
     const v = p.v;
     return v !== null && v > max ? v : max;
@@ -355,7 +418,22 @@ export function buildTimeSeries(
       )
     : 0;
   const hasNonZero = usable.some((p) => p.v !== null && Number.isFinite(p.v) && p.v !== 0);
-  const mean = usableNumeric.length ? total / usableNumeric.length : 0;
+  // The mean is computed in scaled units too: dividing the *saturated*
+  // total by the count would report `Number.MAX_VALUE / n` for two
+  // `1e308` buckets — half the true mean at `n = 2` — while the scaled
+  // sum recovers `1e308` exactly. A mean is scale-invariant, so the
+  // scaling changes nothing at ordinary magnitudes.
+  const meanScale = usableNumeric.reduce((m, p) => Math.max(m, Math.abs(p.v as number)), 0);
+  let mean = 0;
+  let peakShare = 0;
+  if (usableNumeric.length && meanScale > 0) {
+    const scaledTotal = usableNumeric.reduce((s, p) => s + (p.v as number) / meanScale, 0);
+    mean = saturate(meanScale * (scaledTotal / usableNumeric.length));
+    // `peakShare` from the same scaled total: `peak / total` over the
+    // saturated total would read `1e308 / Number.MAX_VALUE ≈ 0.555` for
+    // two equal huge buckets instead of `0.5`.
+    if (scaledTotal > 0) peakShare = peak / meanScale / scaledTotal;
+  }
 
   // The weighted mean reads back off the per-bucket accumulator built above
   // (keyed by `bucketKey`, the same anchoring `fillTimeBuckets` used, so a
@@ -364,15 +442,19 @@ export function buildTimeSeries(
   // contributes neither its value nor its weight. Its `trimmedBucketValue`
   // likewise comes from the rate-corrected point, so a multi-row trimmed
   // bucket reports its weighted average, not the sum of its rows.
-  let weightedTotal = 0;
-  let weightSum = 0;
+  // Summed in the same scaled units the per-bucket accumulator was built
+  // in, then un-scaled once: the raw `weightedTotal / weightSum` pair
+  // overflowed together (`Infinity / Infinity = NaN`) on huge-but-finite
+  // latency × request rows.
+  let scaledWeightedTotal = 0;
+  let scaledWeightSum = 0;
   let trimmedWeight = 0;
   if (options.weightColumn) {
     for (const p of usable) {
       const acc = weightedByBucket.get(p.t);
       if (acc) {
-        weightedTotal += acc.v;
-        weightSum += acc.w;
+        scaledWeightedTotal += acc.scaledV;
+        scaledWeightSum += acc.scaledW;
       }
     }
     // The trimmed bucket's weight comes off the same per-bucket accumulator,
@@ -382,7 +464,8 @@ export function buildTimeSeries(
       trimmedWeight = weightedByBucket.get(trimmedBucketT)?.w ?? 0;
     }
   }
-  const weightedMean = weightSum > 0 ? weightedTotal / weightSum : null;
+  const weightedMean =
+    scaledWeightSum > 0 ? saturate(valueMax * (scaledWeightedTotal / scaledWeightSum)) : null;
 
   return {
     points: usable,
@@ -397,7 +480,7 @@ export function buildTimeSeries(
     mean,
     weightedMean,
     hasValue,
-    peakShare: total > 0 ? peak / total : 0,
+    peakShare,
     granularity: range.granularity,
     isRate,
   };
@@ -465,8 +548,24 @@ export function collapseRanked(
     return { ...item, key: renamed };
   });
 
-  const grandTotal = items.reduce((sum, item) => sum + Math.max(0, item.value), 0);
-  const hasShare = grandTotal > 0;
+  // Shares are computed in scaled units: the raw grand total of two
+  // `1e308` items is `Infinity`, so every share divided by it read a
+  // confident `0` beside the largest bars. Scaling each positive value
+  // by the largest one keeps the scaled total (and the tail's scaled
+  // share below) finite and the ratios exact at every magnitude.
+  const positiveMax = items.reduce(
+    (m, item) => (Number.isFinite(item.value) && item.value > m ? item.value : m),
+    0
+  );
+  const scaledGrandTotal =
+    positiveMax > 0
+      ? items.reduce(
+          (s, item) =>
+            s + (Number.isFinite(item.value) && item.value > 0 ? item.value / positiveMax : 0),
+          0
+        )
+      : 0;
+  const hasShare = scaledGrandTotal > 0;
   const restValue = tail.reduce((s, item) => saturatedAdd(s, item.value), 0);
   const restRequests = tail.reduce((s, item) => saturatedAdd(s, item.requestCount), 0);
   // The folded token figure is only a total when every folded item's token
@@ -475,7 +574,7 @@ export function collapseRanked(
   // makes the fold unavailable (`0` + `hasTokens: false`), never a partial
   // sum presented as the tail's total.
   const restHasTokens = tail.every((item) => item.hasTokens ?? true);
-  const restTokens = restHasTokens ? tail.reduce((s, item) => saturatedAdd(s, item.tokens), 0) : 0;
+  const restTokensRaw = tail.reduce((s, item) => saturatedAdd(s, item.tokens), 0);
   // The folded reportable total (`totalTokens`), gated more loosely than
   // `tokens`/`hasTokens`: an item is reportable when it carries an explicit
   // total (both-halves sum or server-reported total — either way
@@ -488,18 +587,27 @@ export function collapseRanked(
     (item) => item.totalTokens ?? ((item.hasTokens ?? true) ? item.tokens : null)
   );
   const restTotalTokens = tailTotals.every((t) => t !== null)
-    ? tailTotals.reduce((s, t) => saturatedAdd(s, t as number), 0)
+    ? floorCount(tailTotals.reduce((s, t) => saturatedAdd(s, t as number), 0))
     : null;
+  // The tail's share in the same scaled units as `scaledGrandTotal`
+  // (negatives included, mirroring `restValue`'s own sum).
+  const scaledRestTotal =
+    positiveMax > 0
+      ? tail.reduce(
+          (s, item) => s + (Number.isFinite(item.value) ? item.value / positiveMax : 0),
+          0
+        )
+      : 0;
   return [
     ...head,
     {
       key: '__other__',
       label: `Other · ${tail.length} more`,
       value: restValue,
-      share: restValue > 0 && grandTotal > 0 ? restValue / grandTotal : 0,
+      share: restValue > 0 && scaledGrandTotal > 0 ? scaledRestTotal / scaledGrandTotal : 0,
       hasShare: restValue > 0 ? hasShare : false,
-      requestCount: restRequests,
-      tokens: restTokens,
+      requestCount: floorCount(restRequests),
+      tokens: restHasTokens ? floorCount(restTokensRaw) : 0,
       hasTokens: restHasTokens,
       totalTokens: restTotalTokens,
     },
@@ -507,42 +615,81 @@ export function collapseRanked(
 }
 
 /**
- * Everything a raw-key label can hide behind, stripped from a *comparison
- * copy* (never from a label that is passed through): the full identifier
- * invisible set — C0/C1 controls, U+00AD, U+034F, U+061C, U+070F, U+08E2,
- * the U+115F/U+1160/U+3164/U+FFA0 fillers, U+17B4–U+17B5, the Mongolian
- * free variation selectors (U+180B–U+180F, incl. U+180E), U+2800 BRAILLE
- * PATTERN BLANK,
- * ZWSP–ZWNJ–ZWJ and the bidi / invisible operators
- * (U+200E–U+200F, U+202A–U+202E, U+2060–U+206F incl. U+2065),
- * combining enclosing marks, *all* variation selectors (U+FE00–U+FE0F,
- * not just U+FE0F, plus the supplementary U+E0100–U+E01EF), U+FEFF, the
- * interlinear anchors (U+FFF9–U+FFFB), the format specials
- * (U+FFF0–U+FFF8, U+1BCA0–U+1BCA3, U+1D173–U+1D182) and the Unicode tags
- * — plus every whitespace character (`\s`, which includes
- * U+00A0 NO-BREAK SPACE and U+202F NARROW NO-BREAK SPACE, also spelled out
- * in the class below) and the grouping separators `-`, `_`, `.`, `/` and
- * `:`. The `/`/`:` separators (and the NFKC pass in `cleanedApiKeyText`)
- * are comparison-copy only: `/` is a legitimate model-key character in
- * `rows.ts` and is never stripped there.
- * Stripping only U+200B–U+200D/U+2060/U+FE0F,
- * as this mask once did, let a decorated hash through raw: interleaved
- * U+FE0B, U+034F or U+2065, grouped with spaces or hyphens, in upper case
- * against a lower-case key, or sitting in the label column of a numeric-id
- * key — none of those compare equal to the key, so an equality-gated mask
- * returned the label verbatim and the full hash rendered (and was spoken)
- * under a caption promising raw ids are masked. This comparison copy is the
- * defence that does not depend on the `rows.ts` strip sets having removed
- * every one of these code points from the label itself.
+ * Comparison copies for the raw-key mask below, built by *keeping* a
+ * fixed alphabet rather than stripping an enumerated one — never applied
+ * to a label that is passed through. Normalisation runs on the copy only
+ * (decompose, drop combining marks, then NFKC — see
+ * {@link decomposedApiKeyText}), so fullwidth hex letters/digits and
+ * separators fold to their ASCII forms.
+ *
+ * The previous strip set enumerated separators (`-`, `_`, `.`, `/`, `:`,
+ * whitespace and the identifier invisibles) and let any separator outside
+ * the enumeration through: a hash grouped every eight characters with
+ * `\u2022` (bullet), `\u00b7` (middot), `*`, `|`, `,`, `;`, `#`, `[`, an
+ * en-dash or an apostrophe — or interleaved with combining marks such as
+ * U+0301, which neither strip set removed — kept its separators, so the
+ * maximal hex run was one group (< 64) and equality with the key failed:
+ * `maskApiKeyLabel` returned the full hash verbatim, rendered and spoken
+ * under a caption promising raw ids are masked, and (via the credential
+ * store) persisted to the vault profile. The separator alphabet is
+ * unbounded Unicode punctuation, so enumeration cannot close it; keeping
+ * only `[A-Za-z0-9]` can. Every invisible, combining mark and grouping
+ * separator is non-alphanumeric by construction, and a grouped or
+ * interleaved hash rejoins into its 64-hex run (whose last four are the
+ * genuine hash suffix) in the copy.
+ *
+ * A second, hex-only copy (`[0-9a-fA-F]` kept) covers the remaining
+ * disguise: non-hex letters interleaved *inside* the hash, which break
+ * the alphanumeric run but vanish here exactly as separators do. In this
+ * copy a whole-label hash is its own 64+ run, and a long (>= 16 hex
+ * chars) key appears as a findable substring however decorated. The
+ * hex-only copy can in principle brand a rare legitimate name made of
+ * 64+ hex letters/digits as raw; that fail-safe direction (masking a
+ * name) is the acceptable error for a credential.
  */
-const API_KEY_LABEL_STRIP_RE =
-  /[\s\u00A0\u202F\-_.\/:\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+const API_KEY_LABEL_NON_ALNUM_RE = /[^A-Za-z0-9]/g;
+const API_KEY_LABEL_NON_HEX_RE = /[^0-9a-fA-F]/g;
+const API_KEY_LABEL_COMBINING_MARK_RE = /\p{M}/gu;
+
+/**
+ * Decompose, drop combining marks, then compatibility-fold: NFKC alone
+ * would *compose* `a` + U+0301 into `á`, a non-ASCII letter the alphabet
+ * filters below would then drop outright — shrinking the hash copy and
+ * breaking the run the mask looks for. Decomposing first keeps the base
+ * letter and discards the mark, for interleaved and precomposed forms
+ * alike.
+ */
+function decomposedApiKeyText(value: string): string {
+  return value.normalize('NFD').replace(API_KEY_LABEL_COMBINING_MARK_RE, '').normalize('NFKC');
+}
 
 function cleanedApiKeyText(value: string): string {
-  // NFKC first, on the comparison copy only: fullwidth hex letters/digits
-  // and separators fold to their ASCII forms so a fullwidth-decorated hash
-  // still contains a findable 64-hex run.
-  return value.normalize('NFKC').replace(API_KEY_LABEL_STRIP_RE, '');
+  return decomposedApiKeyText(value).replace(API_KEY_LABEL_NON_ALNUM_RE, '');
+}
+
+function hexOnlyApiKeyText(value: string): string {
+  return decomposedApiKeyText(value).replace(API_KEY_LABEL_NON_HEX_RE, '');
+}
+
+/**
+ * The shortest hex-only key copy treated as a *substring* credential: at
+ * or above this length, a label whose hex-only copy contains the key's is
+ * carrying the key itself, however grouped. Below it (short and numeric
+ * ids) only whole-label equality masks — a name that merely contains
+ * `482910` must stay a name.
+ */
+const LONG_KEY_HEX_MIN_LENGTH = 16;
+
+/**
+ * The genuine last four (in the label copy's own casing) of a long hex key
+ * found inside a label's hex-only copy, or `null` when the key copy is
+ * short or absent from the label.
+ */
+function longHexKeySuffix(hexLabel: string, hexKey: string): string | null {
+  if (hexKey.length < LONG_KEY_HEX_MIN_LENGTH) return null;
+  const at = hexLabel.toLowerCase().indexOf(hexKey.toLowerCase());
+  if (at < 0) return null;
+  return hexLabel.slice(at + hexKey.length - 4, at + hexKey.length);
 }
 
 /**
@@ -562,21 +709,27 @@ function rawHashRun(cleanLabel: string): string | null {
 }
 
 /**
- * True when a label carries a raw key in disguise: after cleaning, it
- * contains a 64+-hex run anywhere (any case, grouped, interleaved, or with
- * a word affixed — regardless of what the key itself is) or it equals the
- * cleaned key (case-insensitively, so an upper-case hash still matches a
- * lower-case key). Shared by the mask and by `buildRanked`'s label repair,
- * where a decorated raw id must count as the fallback label it is, not as
- * a real name. Note there is deliberately no *substring* clause for the
- * key itself: a short numeric id appearing inside a legitimate name
- * (`Project 482910 backup`) must not brand that name raw — only whole-label
- * equality does that, so short ids used as their own label still mask
- * plainly while names merely containing the digits pass through.
+ * True when a label carries a raw key in disguise: in either comparison
+ * copy it contains a 64+-hex run anywhere (any case, grouped with any
+ * separator, interleaved with invisibles, combining marks or non-hex
+ * letters, or with a word affixed — regardless of what the key itself
+ * is), or its hex-only copy contains a long (>= 16 hex chars) key copy,
+ * or it equals the cleaned key (case-insensitively, so an upper-case hash
+ * still matches a lower-case key). Shared by the mask and by
+ * `buildRanked`'s label repair, where a decorated raw id must count as
+ * the fallback label it is, not as a real name. The substring clause is
+ * deliberately length-gated: a short numeric id appearing inside a
+ * legitimate name (`Project 482910 backup`) must not brand that name raw
+ * — only whole-label equality does that, so short ids used as their own
+ * label still mask plainly while names merely containing the digits pass
+ * through.
  */
 export function isRawApiKeyLabel(key: string, label: string): boolean {
   const cleanLabel = cleanedApiKeyText(label);
   if (rawHashRun(cleanLabel) !== null) return true;
+  const hexLabel = hexOnlyApiKeyText(label);
+  if (rawHashRun(hexLabel) !== null) return true;
+  if (longHexKeySuffix(hexLabel, hexOnlyApiKeyText(key)) !== null) return true;
   const cleanKey = cleanedApiKeyText(key);
   return cleanKey.length > 0 && cleanLabel.toLowerCase() === cleanKey.toLowerCase();
 }
@@ -588,20 +741,34 @@ export function isRawApiKeyLabel(key: string, label: string): boolean {
  * to-be-persisted profile label through it, so a raw hash the server returns
  * as a key's label never reaches the vault profile. The mask is
  * unconditional, not equality-gated: a cleaned label containing a 64+-hex
- * run masks to the run's last four characters
- * whatever the key is (the hash can arrive via the `api_key_id_label`
- * column on a numeric-id key, upper-cased, grouped, interleaved with
- * invisibles, or with a word affixed to it); otherwise a cleaned label
- * equal to the cleaned key masks plainly, because a last-4 suffix on a
- * short/numeric id exposes nearly all of it. Server-supplied names that
- * neither contain a hash run nor equal the key pass through untouched —
- * including names that merely contain a short numeric id as a substring.
+ * run masks to the run's last four characters whatever the key is (the
+ * hash can arrive via the `api_key_id_label` column on a numeric-id key,
+ * upper-cased, grouped with any separator, interleaved with invisibles or
+ * combining marks, or with a word affixed to it). The alphanumeric run is
+ * tried first because its last four are the hash's own even with a word
+ * affixed; only when non-hex letters interleaved inside the hash break
+ * that run do the hex-only clauses fire — a long key found in the
+ * hex-only copy masks to the key's genuine last four, and a bare hex-only
+ * run masks to its own last four. Otherwise a cleaned label equal to the
+ * cleaned key masks plainly, because a last-4 suffix on a short/numeric
+ * id exposes nearly all of it. Server-supplied names that neither contain
+ * a hash run nor equal the key pass through untouched — including names
+ * that merely contain a short numeric id as a substring.
  */
 export function maskApiKeyLabel(key: string, label: string): string {
   const cleanLabel = cleanedApiKeyText(label);
   const run = rawHashRun(cleanLabel);
   if (run !== null) {
     return `Key ••••${run.slice(-4)}`;
+  }
+  const hexLabel = hexOnlyApiKeyText(label);
+  const keySuffix = longHexKeySuffix(hexLabel, hexOnlyApiKeyText(key));
+  if (keySuffix !== null) {
+    return `Key ••••${keySuffix}`;
+  }
+  const hexRun = rawHashRun(hexLabel);
+  if (hexRun !== null) {
+    return `Key ••••${hexRun.slice(-4)}`;
   }
   const cleanKey = cleanedApiKeyText(key);
   if (cleanKey.length > 0 && cleanLabel.toLowerCase() === cleanKey.toLowerCase()) {
@@ -735,16 +902,26 @@ export function buildRanked(
     }
   }
 
-  const positiveTotal = [...totals.values()].reduce(
-    (sum, item) => sum + Math.max(0, item.value),
+  // Scaled units, as in `collapseRanked`: two `1e308` items summed raw
+  // total to `Infinity`, and every share divided by it printed a
+  // confident `0%` beside the largest bars (`hasShare` stayed true).
+  const positiveMax = [...totals.values()].reduce(
+    (m, item) => (Number.isFinite(item.value) && item.value > m ? item.value : m),
     0
   );
-  const grandTotal = positiveTotal;
+  const scaledGrandTotal =
+    positiveMax > 0
+      ? [...totals.values()].reduce(
+          (s, item) =>
+            s + (Number.isFinite(item.value) && item.value > 0 ? item.value / positiveMax : 0),
+          0
+        )
+      : 0;
   // A share only exists against a positive total. At exactly zero every row
   // used to carry `share: 0` and screens printed "0%" twelve times over a
   // wall of empty tracks — `hasShare` is how a screen knows to suppress the
   // share text (and re-rank by the tie-break metric) instead.
-  const hasShare = grandTotal > 0;
+  const hasShare = scaledGrandTotal > 0;
   // Deterministic order, always: value desc, then the caller's tie-break
   // metric desc, then requests desc, then key asc. Array sort stability was
   // previously the only thing deciding the order of an all-zero ranking, so
@@ -764,16 +941,18 @@ export function buildRanked(
     totalSum: number;
   }): number =>
     item.promptReported && item.completionReported
-      ? item.tokens
+      ? floorCount(item.tokens)
       : item.totalReported
-        ? item.totalSum
+        ? floorCount(item.totalSum)
         : 0;
   const sorted = [...totals.entries()].sort((a, b) => {
     if (b[1].value !== a[1].value) return b[1].value - a[1].value;
-    const aTie = tieBreak === 'tokens' ? reportableTokens(a[1]) : a[1].requestCount;
-    const bTie = tieBreak === 'tokens' ? reportableTokens(b[1]) : b[1].requestCount;
+    const aTie = tieBreak === 'tokens' ? reportableTokens(a[1]) : floorCount(a[1].requestCount);
+    const bTie = tieBreak === 'tokens' ? reportableTokens(b[1]) : floorCount(b[1].requestCount);
     if (bTie !== aTie) return bTie - aTie;
-    if (b[1].requestCount !== a[1].requestCount) return b[1].requestCount - a[1].requestCount;
+    const aRequests = floorCount(a[1].requestCount);
+    const bRequests = floorCount(b[1].requestCount);
+    if (bRequests !== aRequests) return bRequests - aRequests;
     return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
   });
 
@@ -784,9 +963,9 @@ export function buildRanked(
     // and no consumer of this ranking can ever render the raw key.
     label: dimension === DIMENSIONS.apiKey ? maskApiKeyLabel(key, v.label) : v.label,
     value: v.value,
-    share: v.value > 0 && grandTotal > 0 ? v.value / grandTotal : 0,
+    share: v.value > 0 && scaledGrandTotal > 0 ? v.value / positiveMax / scaledGrandTotal : 0,
     hasShare: v.value < 0 ? false : hasShare,
-    requestCount: v.requestCount,
+    requestCount: floorCount(v.requestCount),
     tokens: reportableTokens(v),
     hasTokens: v.promptReported && v.completionReported,
     // The reportable total: present exactly when `tokens` is one — both
@@ -814,7 +993,15 @@ export function buildRanked(
 export function percentChange(current: number, previous: number): number | null {
   if (!Number.isFinite(current) || !Number.isFinite(previous)) return null;
   if (previous === 0) return current === 0 ? 0 : null;
-  return (current - previous) / Math.abs(previous);
+  // `1e308 - (-1e308)` overflows to `Infinity` before the division,
+  // reporting a confident infinite change for a true ratio of `2`. Only
+  // that overflow case takes the scaled path — dividing both operands by
+  // the larger magnitude first would perturb ordinary results by an ulp
+  // (`700` vs `500` read `0.39999999999999997` instead of `0.4`).
+  const diff = current - previous;
+  if (Number.isFinite(diff)) return diff / Math.abs(previous);
+  const scale = Math.max(Math.abs(current), Math.abs(previous));
+  return (current / scale - previous / scale) / Math.abs(previous / scale);
 }
 
 /** The three answers {@link boundedDelta} can give about a period delta. */
@@ -921,9 +1108,13 @@ export function describeShape(series: Series): string {
   // mirror would be — `series.peakShare` is 0 by construction there, which
   // used to read as "perfectly steady" whatever the swings.
   const magnitudes = values.map((v) => Math.abs(v));
-  const sumAbs = magnitudes.reduce((s, m) => s + m, 0);
   const peakAbs = magnitudes.reduce((max, m) => (m > max ? m : max), 0);
-  const peakShare = sumAbs > 0 ? peakAbs / sumAbs : 0;
+  // In scaled units (`m / peakAbs`): the raw sum of two `1e308` magnitudes
+  // is `Infinity`, and `peakAbs / Infinity` read `0` — a perfectly even
+  // huge series judged "not peaky" for the overflow alone. The share is
+  // scale-invariant, so the scaled form is the same ratio, finite.
+  const scaledSumAbs = peakAbs > 0 ? magnitudes.reduce((s, m) => s + m / peakAbs, 0) : 0;
+  const peakShare = scaledSumAbs > 0 ? 1 / scaledSumAbs : 0;
   const length = values.length;
   const activeShare = nonZero.length / length;
 
@@ -953,18 +1144,26 @@ export function describeShape(series: Series): string {
   // separates [100 ×23, 0] (steady, one quiet hour) from 1↔1000 alternation
   // (peakShare ~0.02, every bucket non-zero — "Steady" under the old binary
   // test, and plainly not). Shape judgements need a minimum bucket count.
-  if (length >= 4 && activeShare >= 0.8) {
-    const nz = magnitudes.filter((m) => m > 0);
-    const mean = nz.reduce((s, m) => s + m, 0) / nz.length;
-    const variance = nz.reduce((s, m) => s + (m - mean) ** 2, 0) / nz.length;
-    const cv = mean > 0 ? Math.sqrt(variance) / mean : 0;
-    const sorted = [...magnitudes].sort((a, b) => a - b);
+  if (length >= 4 && activeShare >= 0.8 && peakAbs > 0) {
+    // Scaled by `peakAbs` throughout: the raw mean of huge magnitudes
+    // overflows to `Infinity` and the variance to `NaN`, so the CV gate
+    // silently never fired and a steady huge series fell through to
+    // 'Mixed'. CV and the median-vs-peak relation are scale-invariant.
+    const scaledNz = magnitudes.filter((m) => m > 0).map((m) => m / peakAbs);
+    const scaledMean = scaledNz.reduce((s, m) => s + m, 0) / scaledNz.length;
+    const scaledVariance =
+      scaledNz.reduce((s, m) => s + (m - scaledMean) ** 2, 0) / scaledNz.length;
+    const cv = scaledMean > 0 ? Math.sqrt(scaledVariance) / scaledMean : 0;
+    const sorted = magnitudes.map((m) => m / peakAbs).sort((a, b) => a - b);
     const mid = Math.floor(sorted.length / 2);
     const median =
       sorted.length % 2 === 1
         ? (sorted[mid] ?? 0)
         : ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2;
-    const sanePeak = median > 0 && peakAbs <= median * 5;
+    // The scaled peak is exactly `1`, so this is `peakAbs <= median * 5`
+    // in the same units (whose raw form also overflowed: `(1e308 +
+    // 1e308) / 2 = Infinity` passed the gate for the wrong reason).
+    const sanePeak = median > 0 && 1 <= median * 5;
     if (cv <= 0.5 && sanePeak) return 'Steady';
   }
 
@@ -1086,8 +1285,15 @@ export function trendDirection(series: Series): 'up' | 'down' | 'flat' {
   const measured = numericPoints(series);
   if (measured.length < 2) return 'flat';
   const half = Math.floor(measured.length / 2);
-  const firstMean = measured.slice(0, half).reduce((s, p) => s + p.v, 0) / half;
-  const secondMean = measured.slice(half).reduce((s, p) => s + p.v, 0) / (measured.length - half);
+  // Scaled by the largest magnitude: the raw half-sums of `1e308` buckets
+  // overflow to `Infinity`, and `Infinity / Infinity` below read `NaN` —
+  // a falling huge series judged 'flat'. Both means scale by the same
+  // positive factor, so every verdict below is unchanged.
+  const scale = measured.reduce((m, p) => Math.max(m, Math.abs(p.v)), 0);
+  const scaledValue = (p: { v: number }): number => (scale > 0 ? p.v / scale : 0);
+  const firstMean = measured.slice(0, half).reduce((s, p) => s + scaledValue(p), 0) / half;
+  const secondMean =
+    measured.slice(half).reduce((s, p) => s + scaledValue(p), 0) / (measured.length - half);
   if (firstMean === 0 && secondMean === 0) return 'flat';
   // Zero-first sign path, unchanged: with no first-half base the verdict is
   // the sign of where the series went.

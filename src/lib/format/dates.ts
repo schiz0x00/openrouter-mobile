@@ -8,6 +8,8 @@
  * a user in UTC+13 and a user in UTC-11 are looking at the same buckets.
  */
 
+import { saturatedAdd } from './numbers';
+
 export type RangeKey = '24h' | '7d' | '30d' | '90d';
 
 export interface TimeRange {
@@ -207,7 +209,7 @@ export function fillTimeBuckets(
     const key = bucketKey(start, granularity, row.bucketStart);
     const existing = byBucket.get(key);
     byBucket.set(key, {
-      value: (existing?.value ?? 0) + row.value,
+      value: saturatedAdd(existing?.value ?? 0, row.value),
       // Reported when any row for this bucket carried the metric — a
       // reported 0 counts, an absent or unreported row does not. Rows that
       // predate the flag (no `reported`) contribute `false`.
@@ -786,13 +788,65 @@ export function formatCountdown(ms: number): string {
  * bounded at every scale, where `formatDuration` grows unbounded minutes
  * ("180 m 00 s"). This is the one copy: `ErrorState`'s wait prose/button and
  * Connect's retry-after hint all read here.
+ *
+ * The ceiling is applied to *seconds* first, then the sub-minute branch is
+ * decided on the ceiled count: 59_001ms ceils to 60 seconds, which is no
+ * longer a seconds wait, so it reads "1m" — never the contradictory
+ * "60 seconds" beside a "1 minute" spoken elsewhere for the same moment.
+ * A part-second remainder under a minute still counts as waiting that
+ * second (45_001 → "46 seconds").
  */
 export function formatWaitDuration(ms: number): string {
-  if (ms < 60_000) {
-    const seconds = Math.ceil(ms / 1000);
-    return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  const seconds = Math.ceil(ms / 1000);
+  if (seconds < 60) return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  return formatCountdown(Math.ceil(seconds / 60) * 60_000).replace(/^in /, '');
+}
+
+/**
+ * Spelled-out days/hours/minutes for a whole-minute count, zero units
+ * omitted — the spoken companion to the compact countdown dialect. Shared
+ * by the two spelled forms below; each applies its own rounding (ceil for
+ * a server-imposed wait, floor for a cap-reset countdown) before calling.
+ */
+function spelledDuration(totalMinutes: number): string {
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+  const parts: string[] = [];
+  if (days > 0) parts.push(`${days} day${days === 1 ? '' : 's'}`);
+  if (hours > 0) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
+  if (minutes > 0 || parts.length === 0) {
+    parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
   }
-  return formatCountdown(Math.ceil(ms / 60_000) * 60_000).replace(/^in /, '');
+  return parts.join(' ');
+}
+
+/**
+ * The screen-reader form of {@link formatWaitDuration}: the same
+ * never-understated rounding (ceiled seconds, then ceiled minutes) with
+ * units spelled out ("1 minute", "1 hour 30 minutes") instead of the
+ * compact dialect a screen reader speaks letter-by-letter. Mirrors
+ * `formatRetryAfterDurationSpelled` in `lib/api/errors`, which cannot be
+ * imported here without a cycle (that module imports this one).
+ */
+export function formatWaitDurationSpelled(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '1 second';
+  const seconds = Math.ceil(ms / 1000);
+  if (seconds < 60) return `${seconds} second${seconds === 1 ? '' : 's'}`;
+  return spelledDuration(Math.ceil(seconds / 60));
+}
+
+/**
+ * The screen-reader form of {@link formatCountdown}: floor-based like the
+ * compact countdown ("in under a minute" under a minute, never a claim of
+ * more time than is left), units spelled out with no zero-padding
+ * ("in 1 hour 5 minutes", not the visual "in 1h 05m").
+ */
+export function formatCountdownSpelled(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return 'now';
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return 'in under a minute';
+  return `in ${spelledDuration(minutes)}`;
 }
 
 /**

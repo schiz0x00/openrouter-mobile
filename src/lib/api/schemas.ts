@@ -108,7 +108,8 @@ const nullableString = z.string().nullable().optional();
  * Display-string sanitisation, mirroring `readString` in
  * `lib/analytics/rows.ts` (`PROSE_STRIP_RE` / `sanitiseCellText`): strip
  * C0/C1 controls, the bidi marks/overrides/isolates (U+200E/U+200F,
- * U+202A-U+202E, U+2066-U+2069, U+FEFF, U+061C) and the zero-display
+ * U+202A-U+202E, U+2066-U+2069, U+FEFF, U+061C), the line/paragraph
+ * separators U+2028/U+2029, and the zero-display
  * spoofers (U+00AD, U+034F, U+115F, U+1160, U+17B4-U+17B5, U+180E, U+200B,
  * U+2060-U+2069, U+20D0-U+20FF, U+3164, U+FFA0, U+FFF9-U+FFFB and the
  * Unicode tags U+E0001, U+E0020-U+E007F) that let a workspace/org-admin-
@@ -122,12 +123,13 @@ const nullableString = z.string().nullable().optional();
  * The prose variant of the shared display class: identical except U+0009
  * (tab) and U+000A (newline) survive, so a multi-line description keeps its
  * line breaks and indentation while every spoofing/format code point is
- * still stripped (see `proseStrOrNull`). Exported for the model screen's
+ * still stripped — including the line/paragraph separators U+2028/U+2029,
+ * which are not U+000A and do not survive (see `proseStrOrNull`). Exported for the model screen's
  * render-side strip (`src/app/model/[id].tsx`), so the screen and this
  * boundary share one prose class instead of hand-mirrored copies.
  */
 export const PROSE_DISPLAY_CONTROL_RE =
-  /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
+  /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u00AD\u034F\u061C\u115F\u1160\u17B4-\u17B5\u180E\u200B\u200E\u200F\u2028\u2029\u202A-\u202E\u2060-\u2069\u20D0-\u20FF\u3164\uFEFF\uFFA0\uFFF9-\uFFFB\u{E0001}\u{E0020}-\u{E007F}]/gu;
 const WHITESPACE_CP_RE = /^\s$/u;
 
 /** Mirrors `PROSE_DISPLAY_CONTROL_RE`: the display class minus tab/newline. */
@@ -514,12 +516,34 @@ const boundedSoftStringArray = z
   .transform((v): string[] | null => normalizeStringList(v, BOUNDED_STRING_LIST_MAX));
 
 /**
+ * A containment list (`allowed_models`, `allowed_api_key_hashes`, the
+ * guardrail allow/ignore lists, `disabled_server_tools`, …) sanitised
+ * per-entry at the schema boundary, like every other displayed string:
+ * each entry is stripped of controls/BiDi/format spoofers, trimmed and
+ * capped at 256 code points (via `sanitizeDisplayString`) because the full
+ * lists are joined into accessibility labels and rendered on expand — a
+ * crafted entry must not reorder the sentence beside it on a security
+ * screen, nor be retained unbounded in the query cache.
+ *
+ * Deliberately NOT `normalizeStringList`/`softStringArray`: that helper
+ * dedupes and drops blank/non-string entries, which would corrupt the
+ * displayed count and the null-vs-`[]` line (null inherits the default,
+ * `[]` permits nothing). This schema preserves array length (blank-after-
+ * sanitising entries stay as `''` in place) and the caller keeps
+ * `.nullish()`, so null stays null, missing stays undefined and `[]` stays
+ * `[]`. Non-string entries still fail strictly, as before.
+ */
+const sanitizedContainmentList = z.array(z.string().transform((v) => sanitizeDisplayString(v)));
+
+/**
  * Secret-shaped field detection for `looseObject` passthrough records.
  *
- * A field whose name (lowercased, separators stripped) ends in a
- * credential suffix — `key`, `keys`, `keyvalue`, `secret(s)`, `token(s)`,
- * `password`, `passwd`, `credential(s)`, `plaintext`, `payload`, `raw`,
- * `data`, `values` — or is exactly `bearer`/`auth`/`value`/`values`,
+ * A field whose name (lowercased, separators stripped, trailing digits
+ * dropped) ends in a credential suffix — `key`, `keys`, `keyvalue`,
+ * `secret(s)`, `token(s)`, `password`, `passwd`, `pwd`, `pass`,
+ * `credential(s)`, `plaintext`, `payload`, `raw`, `data`, `values` —
+ * or is exactly `bearer`/`auth`/`value`/`values`/`authorization`/
+ * `proxyauthorization`/`cookie`/`setcookie`,
  * must never ride a parsed record into the query cache, optimistic
  * copies or screen state. An exact-match denylist was bypassed by
  * `api_keys`, `key_value`, `upstream_key`, `provider_api_key`, and the
@@ -535,8 +559,32 @@ const boundedSoftStringArray = z
  * an unknown field is the safe direction there.
  */
 function isSecretShapedField(name: string): boolean {
-  const n = name.toLowerCase().replace(/[-_\s]/g, '');
-  if (n === 'bearer' || n === 'auth' || n === 'value' || n === 'values') return true;
+  // Trailing-digit normalisation first: `key1`, `secrets2`, `auth_token_2`
+  // and `password3` defeated every suffix/stem rule below while carrying
+  // exactly the same material as their digit-free forms. Stripping the
+  // trailing digits lets the existing rules catch the whole family; a
+  // benign digit-suffixed name (`sha256` → `sha`, `oauth2` → `oauth`)
+  // still matches nothing.
+  const n = name
+    .toLowerCase()
+    .replace(/[-_\s]/g, '')
+    .replace(/\d+$/, '');
+  // Canonical credential carriers match neither the suffix rule nor the
+  // stem rule: a raw `Authorization: Bearer …`, a `Cookie`/`Set-Cookie`
+  // session value, or a `Proxy-Authorization` header parked under those
+  // names on a loose record is key material by name alone.
+  if (
+    n === 'bearer' ||
+    n === 'auth' ||
+    n === 'value' ||
+    n === 'values' ||
+    n === 'authorization' ||
+    n === 'proxyauthorization' ||
+    n === 'cookie' ||
+    n === 'setcookie'
+  ) {
+    return true;
+  }
   // The `hash` family with a secret stem: `keyhash`/`key_hash` carrying
   // plaintext was retained under the old substring exemption. Declared
   // hash fields survive via the record-root `knownKeys` exemption in the
@@ -545,14 +593,20 @@ function isSecretShapedField(name: string): boolean {
   // containers (`metadata`) are not secret-shaped by name.
   if (
     n.includes('hash') &&
-    /(key|secret|token|password|passwd|passphrase|credential|auth|bearer|plaintext|api)/.test(n)
+    /(key|secret|token|password|passwd|passphrase|pwd|pass|credential|auth|bearer|plaintext|api)/.test(
+      n
+    )
   ) {
     return true;
   }
   // Note: no bare `data` suffix — `metadata` is a benign container these
   // records legitimately carry; `*_data` is caught by the stem rule below.
+  // `pwd`/`pass` are included as suffixes (`user_pwd`, `db_pass`): a
+  // password under a short alias is still a password. Collateral on
+  // unknown nested fields (e.g. a benign `compass`) is the accepted
+  // safe direction on credential-adjacent records.
   if (
-    /(?:keys|key|secrets|secret|tokens|token|passwords|password|passwd|passphrase|credentials|credential|plaintext|payloads|payload|raw|values)$/.test(
+    /(?:keys|key|secrets|secret|tokens|token|passwords|password|passwd|passphrase|pwd|pass|credentials|credential|plaintext|payloads|payload|raw|values)$/.test(
       n
     )
   ) {
@@ -570,7 +624,7 @@ function isSecretShapedField(name: string): boolean {
     if (n.length > suffix.length && n.endsWith(suffix)) {
       const stem = n.slice(0, -suffix.length);
       if (
-        /(key|secret|token|password|passwd|passphrase|credential|auth|bearer|plaintext|api)/.test(
+        /(key|secret|token|password|passwd|passphrase|pwd|pass|credential|auth|bearer|plaintext|api)/.test(
           stem
         )
       ) {
@@ -583,7 +637,8 @@ function isSecretShapedField(name: string): boolean {
 
 /**
  * Secret-shaped VALUES, whatever the field is named: a field called
- * `note` carrying `sk-or-v1-<secret>` (or a `Bearer …` credential) is
+ * `note` carrying `sk-or-v1-<secret>`, another provider's `sk-proj-…` /
+ * `sk-ant-api03-…` key, or a `Bearer …` credential is
  * key material by value, not by name. Applied by the strip to every
  * non-exempt field (and to array elements, which are redacted to `''`
  * to keep indices) — declared root fields exempted via `knownKeys`
@@ -591,12 +646,14 @@ function isSecretShapedField(name: string): boolean {
  * legitimately carry an `sk-or-v1-…`-shaped value in fixtures and
  * masked labels, and a declared field's semantics are the schema's).
  */
-const SECRET_VALUE_RE = /sk-or-v1-[A-Za-z0-9]{8,}/;
+const SECRET_VALUE_RE = /sk-(?:or-v1|[a-z]+)-[A-Za-z0-9_-]{8,}/i;
 
 function isSecretShapedValue(value: unknown): boolean {
   if (typeof value !== 'string') return false;
   if (SECRET_VALUE_RE.test(value)) return true;
-  return value.trimStart().toLowerCase().startsWith('bearer ');
+  // Any whitespace run after `Bearer` (a tab-separated credential slipped
+  // past the old space-only check): `\s+` on the trimmed-start value.
+  return /^bearer\s+/i.test(value.trimStart());
 }
 
 /**
@@ -625,10 +682,23 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  * `knownKeys` exempts the record's own declared fields at the top level
  * only: `is_management_key` / `is_provisioning_key` normalise to names
  * ending in `key`, and stripping them broke the Management chip. Nested
- * objects get no exemption — a secret-shaped field anywhere below the
- * record root is unknown by definition and is dropped.
+ * objects get no exemption by default — a secret-shaped field anywhere
+ * below the record root is unknown by definition and is dropped.
+ *
+ * `nestedKnownKeys` is the opt-in exception for records whose DECLARED
+ * nested schema fields are themselves secret-shaped by name (the public
+ * catalog's pricing overrides: `min_prompt_tokens` normalises to a name
+ * ending in `tokens`). It exempts only the NAME check below the root —
+ * the secret VALUE check (`sk-…`/`Bearer …`) still applies to those
+ * fields, so a declared numeric count survives while a key-shaped string
+ * parked under the same name in an unknown record is still dropped.
+ * Callers that pass it must list every declared nested field name.
  */
-function stripSecretShapedFields(value: unknown, knownKeys?: ReadonlySet<string>): unknown {
+function stripSecretShapedFields(
+  value: unknown,
+  knownKeys?: ReadonlySet<string>,
+  nestedKnownKeys?: ReadonlySet<string>
+): unknown {
   if (!Array.isArray(value) && !isPlainRecord(value)) return value;
   const rootOut: unknown = Array.isArray(value) ? [] : {};
   const stack: {
@@ -677,7 +747,9 @@ function stripSecretShapedFields(value: unknown, knownKeys?: ReadonlySet<string>
     } else {
       for (const [k, v] of Object.entries(src)) {
         const exempt = depth === 0 && knownKeys !== undefined && knownKeys.has(k);
-        if (!exempt && (isSecretShapedField(k) || isSecretShapedValue(v))) {
+        const nestedNameExempt =
+          depth > 0 && nestedKnownKeys !== undefined && nestedKnownKeys.has(k);
+        if (!exempt && ((!nestedNameExempt && isSecretShapedField(k)) || isSecretShapedValue(v))) {
           continue;
         }
         place(out, k, v, depth);
@@ -733,7 +805,16 @@ const envelope = <T extends z.ZodType>(inner: T) => z.looseObject({ data: inner 
  * that arrives as a number is malformed, not merely new.
  */
 function openReadEnum<const T extends readonly [string, ...string[]]>(values: T) {
-  return z.union([z.enum(values), z.string()]).transform((v) => v as T[number]);
+  return z.union([z.enum(values), z.string()]).transform((v) => {
+    // Known values are clean literals and pass verbatim (case included —
+    // `Europe` stays `Europe`). UNKNOWN values are the ones that render
+    // verbatim as chip labels/captions, so they alone go through the
+    // display sanitiser: an unknown region carrying BiDi overrides or
+    // newlines must not spoof the sentence beside it, nor be retained
+    // unbounded in cache.
+    if ((values as readonly string[]).includes(v)) return v as T[number];
+    return sanitizeDisplayString(v) as T[number];
+  });
 }
 
 /**
@@ -764,14 +845,32 @@ const resetIntervalSchema = z.string().transform((v) => {
  * for models/providers: a guardrail, workspace or BYOK row that fails to
  * parse is a security-relevant record, and silently dropping it would hide a
  * policy the account believes is in force, so those lists stay strict. A
- * non-array `data` still fails — that is a wrong envelope, not a bad row.
+ * non-array `data` still fails — that is a wrong envelope, not a bad row —
+ * and so does a non-empty array in which EVERY row fails: that is total
+ * server shape drift, and reporting it as an empty catalog would be a fake
+ * "nothing here" no refresh can cure.
  */
 function isolateRows<T extends z.ZodType>(rowSchema: T) {
-  return z.array(z.unknown()).transform((rows) => {
+  return z.array(z.unknown()).transform((rows, ctx) => {
     const kept: z.infer<T>[] = [];
     for (const row of rows) {
       const parsed = rowSchema.safeParse(row);
       if (parsed.success) kept.push(parsed.data);
+    }
+    // Total shape drift is NOT an empty list. When every row fails (a
+    // renamed pricing/date field server-side) succeeding with `[]` renders
+    // a fake "no models"/"no activity" that pull-to-refresh cannot fix and
+    // that the disk cache then re-validates as a legitimate empty catalog.
+    // A non-empty wire array with zero survivors is a parse error instead;
+    // a genuinely empty wire array still parses as `[]`, and the
+    // `.catch(null)` call sites (endpoints, provider_responses) still
+    // swallow this failure to null exactly as before.
+    if (rows.length > 0 && kept.length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Every row failed to parse (server shape drift?)',
+      });
+      return z.NEVER;
     }
     return kept;
   });
@@ -1315,79 +1414,185 @@ function boundBenchmarks(record: Record<string, unknown>): Record<string, unknow
   return Object.fromEntries(entries) as Record<string, unknown>;
 }
 
-export const modelSchema = z.looseObject({
-  id: modelIdSchema,
-  canonical_slug: trimmedStrOrNull,
-  hugging_face_id: strOrNull,
-  name: trimmedStrOrNull,
-  created: numeric,
-  description: proseStrOrNull,
-  context_length: numeric,
-  architecture: z
-    .looseObject({
-      modality: strOrNull,
-      input_modalities: softStringArray.nullish(),
-      output_modalities: softStringArray.nullish(),
-      tokenizer: trimmedStrOrNull,
-      instruct_type: trimmedStrOrNull,
-    })
-    .nullish()
-    .catch(null),
-  pricing: modelPricingSchema.nullish().catch(null),
-  top_provider: z
-    .looseObject({
-      context_length: numeric,
-      max_completion_tokens: numeric,
-      is_moderated: softBool.nullish(),
-    })
-    .nullish()
-    .catch(null),
-  // Display-only containers: a drifted shape (a bare string where a record
-  // was sent) drops the field to null instead of failing the whole model —
-  // in the list the row would vanish, on detail the screen would not load.
-  per_request_limits: z.record(z.string(), z.unknown()).nullish().catch(null),
-  supported_parameters: boundedSoftStringArray.nullish(),
-  default_parameters: z.record(z.string(), z.unknown()).nullish().catch(null),
-  supported_voices: softStringArray.nullish(),
-  /**
-   * Both are **ISO-8601 date strings** (`"2026-02-16"`), not epoch numbers —
-   * the spec declares `{"type": ["string", "null"]}` and 180 of 464 live
-   * models send a string here. They were declared with the numeric helper,
-   * which turned every one of those into `null`: the knowledge cutoff was
-   * silently dropped from the Capabilities card on every model that reports
-   * one, and the `expiration_date` was unreadable rather than wrong.
-   */
-  knowledge_cutoff: strOrNull,
-  expiration_date: strOrNull,
-  links: z.record(z.string(), z.unknown()).nullish().catch(null),
-  benchmarks: z.record(z.string(), z.unknown()).transform(boundBenchmarks).nullish().catch(null),
-  reasoning: z
-    .looseObject({
-      mandatory: softBool.nullish(),
-      supported_efforts: boundedSoftStringArray.nullish(),
-      default_effort: trimmedStrOrNull,
-    })
-    .nullish()
-    .catch(null),
-  /**
-   * `alias_target` is an OBJECT `{ name, slug }`, not an array. It appears on
-   * the `~`-prefixed redirect rows of the public list (verified 2026-09-28:
-   * 18 of 458) and is absent entirely from `GET /models/user`. Declaring it as
-   * an array failed the whole 458-row catalog on 4% of it, which rendered the
-   * entire Models tab as a red error state.
-   *
-   * The array branch is kept only as a defensive fallback; nothing in the wire
-   * format shows it today. `name` stays nullable — only `slug` was non-null on
-   * every observed row.
-   */
-  alias_target: z
-    .union([z.array(z.string()), z.looseObject({ name: trimmedStrOrNull, slug: z.string() })])
-    .nullish()
-    .catch(null),
-  /** Present on `GET /api/v1/models/user`, absent from the public list. */
-  endpoints: z.array(z.unknown()).nullish().catch(null),
-  playground_settings: z.record(z.string(), z.unknown()).nullish().catch(null),
-});
+/**
+ * Declared model fields, exempt from the secret strip at the record root.
+ * The public catalog is the ONLY payload persisted to disk, so it must be
+ * the most-stripped set, not the least: the recursive strip (not a pick)
+ * drops secret-shaped extras — by name anywhere below the root, or by
+ * value (`sk-…`/`Bearer …` under any field, incl. array elements) —
+ * including inside the `z.record(z.unknown())` containers
+ * (`per_request_limits`/`default_parameters`/`links`/`playground_settings`,
+ * none of which any screen reads) and the `endpoints` passthrough.
+ */
+/**
+ * Declared NESTED catalog field names exempt from the strip's NAME check
+ * (the value check still applies — see `stripSecretShapedFields`).
+ * `min_prompt_tokens` / `max_completion_tokens` / `max_prompt_tokens`
+ * normalise to names ending in `tokens`: without this exemption the strip
+ * would delete the pricing-override threshold every long-context price
+ * depends on, and the top-provider completion cap, nested inside every
+ * catalog row it touches. The sets cover the pricing block and its
+ * overrides, `architecture`, `top_provider`, `reasoning`, `alias_target`,
+ * and the endpoint-shaped objects the model's `endpoints` passthrough
+ * carries. Arbitrary record keys (`links`, `benchmarks`,
+ * `perf_last_30m_by_workload`, …) are deliberately NOT listed.
+ */
+const CATALOG_NESTED_KNOWN_KEYS = new Set([
+  // pricing + price overrides
+  'prompt',
+  'completion',
+  'request',
+  'image',
+  'image_output',
+  'audio',
+  'audio_output',
+  'web_search',
+  'internal_reasoning',
+  'input_cache_read',
+  'input_cache_write',
+  'input_cache_write_1h',
+  'input_audio_cache',
+  'overrides',
+  'min_prompt_tokens',
+  'utc_start',
+  'utc_end',
+  'utc_days',
+  // architecture
+  'modality',
+  'input_modalities',
+  'output_modalities',
+  'tokenizer',
+  'instruct_type',
+  // top_provider
+  'max_completion_tokens',
+  'is_moderated',
+  // reasoning
+  'mandatory',
+  'supported_efforts',
+  'default_effort',
+  // alias_target object + model-endpoint rows (incl. in `endpoints`)
+  'name',
+  'slug',
+  'provider_name',
+  'tag',
+  'model_id',
+  'model_name',
+  'context_length',
+  'max_prompt_tokens',
+  'quantization',
+  'supported_parameters',
+  'supports_tool_choice',
+  'supports_implicit_caching',
+  'status',
+  'uptime_last_5m',
+  'uptime_last_30m',
+  'uptime_last_1d',
+  'latency_last_30m',
+  'throughput_last_30m',
+]);
+
+const MODEL_KNOWN_KEYS = new Set([
+  'id',
+  'canonical_slug',
+  'hugging_face_id',
+  'name',
+  'created',
+  'description',
+  'context_length',
+  'architecture',
+  'pricing',
+  'top_provider',
+  'per_request_limits',
+  'supported_parameters',
+  'default_parameters',
+  'supported_voices',
+  'knowledge_cutoff',
+  'expiration_date',
+  'links',
+  'benchmarks',
+  'reasoning',
+  'alias_target',
+  'endpoints',
+  'playground_settings',
+]);
+
+export const modelSchema = z
+  .looseObject({
+    id: modelIdSchema,
+    canonical_slug: trimmedStrOrNull,
+    hugging_face_id: strOrNull,
+    name: trimmedStrOrNull,
+    created: numeric,
+    description: proseStrOrNull,
+    context_length: numeric,
+    architecture: z
+      .looseObject({
+        modality: strOrNull,
+        input_modalities: softStringArray.nullish(),
+        output_modalities: softStringArray.nullish(),
+        tokenizer: trimmedStrOrNull,
+        instruct_type: trimmedStrOrNull,
+      })
+      .nullish()
+      .catch(null),
+    pricing: modelPricingSchema.nullish().catch(null),
+    top_provider: z
+      .looseObject({
+        context_length: numeric,
+        max_completion_tokens: numeric,
+        is_moderated: softBool.nullish(),
+      })
+      .nullish()
+      .catch(null),
+    // Display-only containers: a drifted shape (a bare string where a record
+    // was sent) drops the field to null instead of failing the whole model —
+    // in the list the row would vanish, on detail the screen would not load.
+    per_request_limits: z.record(z.string(), z.unknown()).nullish().catch(null),
+    supported_parameters: boundedSoftStringArray.nullish(),
+    default_parameters: z.record(z.string(), z.unknown()).nullish().catch(null),
+    supported_voices: softStringArray.nullish(),
+    /**
+     * Both are **ISO-8601 date strings** (`"2026-02-16"`), not epoch numbers —
+     * the spec declares `{"type": ["string", "null"]}` and 180 of 464 live
+     * models send a string here. They were declared with the numeric helper,
+     * which turned every one of those into `null`: the knowledge cutoff was
+     * silently dropped from the Capabilities card on every model that reports
+     * one, and the `expiration_date` was unreadable rather than wrong.
+     */
+    knowledge_cutoff: strOrNull,
+    expiration_date: strOrNull,
+    links: z.record(z.string(), z.unknown()).nullish().catch(null),
+    benchmarks: z.record(z.string(), z.unknown()).transform(boundBenchmarks).nullish().catch(null),
+    reasoning: z
+      .looseObject({
+        mandatory: softBool.nullish(),
+        supported_efforts: boundedSoftStringArray.nullish(),
+        default_effort: trimmedStrOrNull,
+      })
+      .nullish()
+      .catch(null),
+    /**
+     * `alias_target` is an OBJECT `{ name, slug }`, not an array. It appears on
+     * the `~`-prefixed redirect rows of the public list (verified 2026-09-28:
+     * 18 of 458) and is absent entirely from `GET /models/user`. Declaring it as
+     * an array failed the whole 458-row catalog on 4% of it, which rendered the
+     * entire Models tab as a red error state.
+     *
+     * The array branch is kept only as a defensive fallback; nothing in the wire
+     * format shows it today. `name` stays nullable — only `slug` was non-null on
+     * every observed row.
+     */
+    alias_target: z
+      .union([z.array(z.string()), z.looseObject({ name: trimmedStrOrNull, slug: z.string() })])
+      .nullish()
+      .catch(null),
+    /** Present on `GET /api/v1/models/user`, absent from the public list. */
+    endpoints: z.array(z.unknown()).nullish().catch(null),
+    playground_settings: z.record(z.string(), z.unknown()).nullish().catch(null),
+  })
+  .transform(
+    (v) => stripSecretShapedFields(v, MODEL_KNOWN_KEYS, CATALOG_NESTED_KNOWN_KEYS) as typeof v
+  );
 
 /** Per-row isolated: one malformed model drops, the other 627 survive. */
 export const modelListSchema = envelope(isolateRows(modelSchema));
@@ -1450,76 +1655,123 @@ const endpointStatus = z
  * a request. That tag is the field that makes "route to this provider"
  * answerable rather than merely "this provider exists".
  */
-export const modelEndpointSchema = z.looseObject({
-  name: trimmedStrOrNull,
-  provider_name: trimmedStrOrNull,
-  /** The provider routing slug, e.g. `openai`, `fireworks`, `together`. */
-  tag: trimmedStrOrNull,
-  model_id: strOrNull,
-  model_name: strOrNull,
-  context_length: numeric,
-  max_prompt_tokens: numeric,
-  max_completion_tokens: numeric,
-  // Fail-soft like the model's own pricing: a drifted pricing container
-  // must not drop the whole endpoint row (tag/uptime are still readable).
-  pricing: modelPricingSchema.nullish().catch(null),
-  quantization: strOrNull,
-  supported_parameters: boundedSoftStringArray.nullish(),
-  /**
-   * The wire sends an OBJECT of per-mode flags, never a bare boolean:
-   * `{"none":true,"auto":true,"required":true,"function":true}`. Declaring
-   * `z.boolean()` failed all 99 sampled endpoints and took the whole Providers
-   * section down for every model.
-   *
-   * `none: true` means the mode is NOT supported, so it is deliberately not
-   * counted toward the summary boolean. `null` is preserved as unavailable
-   * rather than collapsed to `false`, so a caller can distinguish "cannot" from
-   * "OpenRouter did not say".
-   */
-  supports_tool_choice: z
-    .union([
-      z.boolean(),
-      z.looseObject({
-        none: z.boolean().nullish(),
-        auto: z.boolean().nullish(),
-        required: z.boolean().nullish(),
-        function: z.boolean().nullish(),
+/** Declared model-endpoint fields, exempt from the secret strip at the root. */
+const MODEL_ENDPOINT_KNOWN_KEYS = new Set([
+  'name',
+  'provider_name',
+  'tag',
+  'model_id',
+  'model_name',
+  'context_length',
+  'max_prompt_tokens',
+  'max_completion_tokens',
+  'pricing',
+  'quantization',
+  'supported_parameters',
+  'supports_tool_choice',
+  'supports_implicit_caching',
+  'status',
+  'uptime_last_5m',
+  'uptime_last_30m',
+  'uptime_last_1d',
+  'latency_last_30m',
+  'throughput_last_30m',
+  'perf_last_30m_by_workload',
+]);
+
+export const modelEndpointSchema = z
+  .looseObject({
+    name: trimmedStrOrNull,
+    provider_name: trimmedStrOrNull,
+    /** The provider routing slug, e.g. `openai`, `fireworks`, `together`. */
+    tag: trimmedStrOrNull,
+    model_id: strOrNull,
+    model_name: strOrNull,
+    context_length: numeric,
+    max_prompt_tokens: numeric,
+    max_completion_tokens: numeric,
+    // Fail-soft like the model's own pricing: a drifted pricing container
+    // must not drop the whole endpoint row (tag/uptime are still readable).
+    pricing: modelPricingSchema.nullish().catch(null),
+    quantization: strOrNull,
+    supported_parameters: boundedSoftStringArray.nullish(),
+    /**
+     * The wire sends an OBJECT of per-mode flags, never a bare boolean:
+     * `{"none":true,"auto":true,"required":true,"function":true}`. Declaring
+     * `z.boolean()` failed all 99 sampled endpoints and took the whole Providers
+     * section down for every model.
+     *
+     * `none: true` means the mode is NOT supported, so it is deliberately not
+     * counted toward the summary boolean. `null` is preserved as unavailable
+     * rather than collapsed to `false`, so a caller can distinguish "cannot" from
+     * "OpenRouter did not say".
+     */
+    supports_tool_choice: z
+      .union([
+        z.boolean(),
+        z.looseObject({
+          none: z.boolean().nullish(),
+          auto: z.boolean().nullish(),
+          required: z.boolean().nullish(),
+          function: z.boolean().nullish(),
+        }),
+      ])
+      .nullish()
+      .transform((v) => {
+        if (v === null || v === undefined) return null;
+        if (typeof v === 'boolean') return v;
+        return v.auto === true || v.required === true || v.function === true;
       }),
-    ])
-    .nullish()
-    .transform((v) => {
-      if (v === null || v === undefined) return null;
-      if (typeof v === 'boolean') return v;
-      return v.auto === true || v.required === true || v.function === true;
-    }),
-  supports_implicit_caching: softBool.nullish(),
-  status: endpointStatus,
-  uptime_last_5m: numeric,
-  uptime_last_30m: numeric,
-  uptime_last_1d: numeric,
-  latency_last_30m: numeric,
-  throughput_last_30m: numeric,
-  /** Present only on authenticated requests. */
-  perf_last_30m_by_workload: z.record(z.string(), z.unknown()).nullish(),
-});
+    supports_implicit_caching: softBool.nullish(),
+    status: endpointStatus,
+    uptime_last_5m: numeric,
+    uptime_last_30m: numeric,
+    uptime_last_1d: numeric,
+    latency_last_30m: numeric,
+    throughput_last_30m: numeric,
+    /** Present only on authenticated requests. */
+    perf_last_30m_by_workload: z.record(z.string(), z.unknown()).nullish(),
+  })
+  .transform(
+    (v) =>
+      stripSecretShapedFields(v, MODEL_ENDPOINT_KNOWN_KEYS, CATALOG_NESTED_KNOWN_KEYS) as typeof v
+  );
 
 /**
  * The route returns the model *and* its endpoints together:
  * `{ data: { id, name, description, architecture, endpoints: [...] } }`.
  */
+/** Declared endpoints-envelope fields, exempt from the secret strip at the root. */
+const MODEL_ENDPOINTS_ENVELOPE_KNOWN_KEYS = new Set([
+  'id',
+  'name',
+  'description',
+  'architecture',
+  'endpoints',
+]);
+
 export const modelEndpointsEnvelopeSchema = envelope(
-  z.looseObject({
-    id: strOrNull,
-    name: trimmedStrOrNull,
-    description: proseStrOrNull,
-    // Fail-soft containers (see `modelSchema`): `architecture` is never
-    // read downstream and `endpoints` is per-row isolated — a drifted
-    // container (architecture as a string, endpoints as an object)
-    // degrades to null (the designed no-providers surface) instead of
-    // failing the whole envelope into a retry-forever ErrorState.
-    architecture: z.record(z.string(), z.unknown()).nullish().catch(null),
-    endpoints: isolateRows(modelEndpointSchema).nullish().catch(null),
-  })
+  z
+    .looseObject({
+      id: strOrNull,
+      name: trimmedStrOrNull,
+      description: proseStrOrNull,
+      // Fail-soft containers (see `modelSchema`): `architecture` is never
+      // read downstream and `endpoints` is per-row isolated — a drifted
+      // container (architecture as a string, endpoints as an object)
+      // degrades to null (the designed no-providers surface) instead of
+      // failing the whole envelope into a retry-forever ErrorState.
+      architecture: z.record(z.string(), z.unknown()).nullish().catch(null),
+      endpoints: isolateRows(modelEndpointSchema).nullish().catch(null),
+    })
+    .transform(
+      (v) =>
+        stripSecretShapedFields(
+          v,
+          MODEL_ENDPOINTS_ENVELOPE_KNOWN_KEYS,
+          CATALOG_NESTED_KNOWN_KEYS
+        ) as typeof v
+    )
 );
 
 /* ----------------------------------------------------- catalog metadata -- */
@@ -1527,16 +1779,33 @@ export const modelEndpointsEnvelopeSchema = envelope(
 /** `GET /api/v1/models/count`. Honors only `output_modalities`. */
 export const modelCountSchema = envelope(z.looseObject({ count: numeric }));
 
-/** `GET /api/v1/providers`. Use `slug`, never a slug derived from `name`. */
-export const providerSchema = z.looseObject({
-  name: trimmedStrOrNull,
-  slug: requiredSlug,
-  privacy_policy_url: strOrNull,
-  terms_of_service_url: strOrNull,
-  status_page_url: strOrNull,
-  headquarters: strOrNull,
-  datacenters: z.array(z.string()).nullish(),
-});
+/** Declared provider fields, exempt from the secret strip at the record root. */
+const PROVIDER_KNOWN_KEYS = new Set([
+  'name',
+  'slug',
+  'privacy_policy_url',
+  'terms_of_service_url',
+  'status_page_url',
+  'headquarters',
+  'datacenters',
+]);
+
+/**
+ * `GET /api/v1/providers`. Use `slug`, never a slug derived from `name`.
+ * Persisted to disk like the model catalog, so it gets the same recursive
+ * secret strip (see `MODEL_KNOWN_KEYS`) rather than riding extras whole.
+ */
+export const providerSchema = z
+  .looseObject({
+    name: trimmedStrOrNull,
+    slug: requiredSlug,
+    privacy_policy_url: strOrNull,
+    terms_of_service_url: strOrNull,
+    status_page_url: strOrNull,
+    headquarters: strOrNull,
+    datacenters: z.array(z.string()).nullish(),
+  })
+  .transform((v) => stripSecretShapedFields(v, PROVIDER_KNOWN_KEYS) as typeof v);
 
 /** Per-row isolated, like the catalog: a slugless provider row drops alone. */
 export const providerListSchema = envelope(isolateRows(providerSchema));
@@ -1548,12 +1817,17 @@ export const providerListSchema = envelope(isolateRows(providerSchema));
  * ignored, and the whole call degrades to the static logo table if the route
  * ever changes shape (a parse failure is an `ApiError`, not a crash).
  */
-export const frontendProviderSchema = z.looseObject({
-  slug: requiredSlug,
-  name: trimmedStrOrNull,
-  displayName: strOrNull,
-  icon: z.looseObject({ url: strOrNull }).nullish(),
-});
+/** Declared frontend-provider fields, exempt from the secret strip at the root. */
+const FRONTEND_PROVIDER_KNOWN_KEYS = new Set(['slug', 'name', 'displayName', 'icon']);
+
+export const frontendProviderSchema = z
+  .looseObject({
+    slug: requiredSlug,
+    name: trimmedStrOrNull,
+    displayName: strOrNull,
+    icon: z.looseObject({ url: strOrNull }).nullish(),
+  })
+  .transform((v) => stripSecretShapedFields(v, FRONTEND_PROVIDER_KNOWN_KEYS) as typeof v);
 
 /** Per-row isolated, like the catalog: a slugless provider row drops alone. */
 export const frontendProviderListSchema = envelope(isolateRows(frontendProviderSchema));
@@ -1565,19 +1839,39 @@ export const frontendProviderListSchema = envelope(isolateRows(frontendProviderS
  * sends: all 925 rows sampled live on 2026-09-29 carry an integer, none a
  * string. Declaring `strOrNull` failed every row, and with it the whole list.
  */
-export const zdrEndpointSchema = z.looseObject({
-  id: strOrNull,
-  name: trimmedStrOrNull,
-  provider_name: trimmedStrOrNull,
-  tag: trimmedStrOrNull,
-  model_id: strOrNull,
-  quantization: strOrNull,
-  context_length: numeric,
-  max_completion_tokens: numeric,
-  pricing: modelPricingSchema.nullish(),
-  status: endpointStatus,
-  uptime_last_30m: numeric,
-});
+/** Declared ZDR-endpoint fields, exempt from the secret strip at the root. */
+const ZDR_ENDPOINT_KNOWN_KEYS = new Set([
+  'id',
+  'name',
+  'provider_name',
+  'tag',
+  'model_id',
+  'quantization',
+  'context_length',
+  'max_completion_tokens',
+  'pricing',
+  'status',
+  'uptime_last_30m',
+]);
+
+export const zdrEndpointSchema = z
+  .looseObject({
+    id: strOrNull,
+    name: trimmedStrOrNull,
+    provider_name: trimmedStrOrNull,
+    tag: trimmedStrOrNull,
+    model_id: strOrNull,
+    quantization: strOrNull,
+    context_length: numeric,
+    max_completion_tokens: numeric,
+    pricing: modelPricingSchema.nullish(),
+    status: endpointStatus,
+    uptime_last_30m: numeric,
+  })
+  .transform(
+    (v) =>
+      stripSecretShapedFields(v, ZDR_ENDPOINT_KNOWN_KEYS, CATALOG_NESTED_KNOWN_KEYS) as typeof v
+  );
 
 /**
  * `/endpoints/zdr` is enveloped like every other OpenRouter route — a bare
@@ -1691,9 +1985,9 @@ export const byokCredentialSchema = z
     is_byok_only: z.boolean().nullish(),
     /** The user's own ZDR declaration; null inherits OpenRouter's default. */
     declared_zdr: z.boolean().nullish(),
-    allowed_models: z.array(z.string()).nullish(),
-    allowed_api_key_hashes: z.array(z.string()).nullish(),
-    allowed_user_ids: z.array(z.string()).nullish(),
+    allowed_models: sanitizedContainmentList.nullish(),
+    allowed_api_key_hashes: sanitizedContainmentList.nullish(),
+    allowed_user_ids: sanitizedContainmentList.nullish(),
     sort_order: z.number().nullish(),
     created_at: strOrNull,
   })
@@ -1773,7 +2067,7 @@ export const workspaceSchema = z
     default_image_model: trimmedStrOrNull,
     default_provider_sort: trimmedStrOrNull,
     default_guardrail_id: trimmedStrOrNull,
-    disabled_server_tools: z.array(z.string()).nullish(),
+    disabled_server_tools: sanitizedContainmentList.nullish(),
     include_byok_in_budgets: z.boolean().nullish(),
     is_observability_io_logging_enabled: z.boolean().nullish(),
     is_observability_broadcast_enabled: z.boolean().nullish(),
@@ -1942,10 +2236,10 @@ export const guardrailSchema = z
      * nullable, and null is *not* the same as an empty array: null inherits
      * OpenRouter's default (everything permitted), while `[]` permits nothing.
      */
-    allowed_models: z.array(z.string()).nullish(),
-    ignored_models: z.array(z.string()).nullish(),
-    allowed_providers: z.array(z.string()).nullish(),
-    ignored_providers: z.array(z.string()).nullish(),
+    allowed_models: sanitizedContainmentList.nullish(),
+    ignored_models: sanitizedContainmentList.nullish(),
+    allowed_providers: sanitizedContainmentList.nullish(),
+    ignored_providers: sanitizedContainmentList.nullish(),
     allowed_data_regions: z.array(guardrailDataRegionSchema).nullish(),
     /** Master ZDR switch, plus the per-provider overrides it can be split into. */
     enforce_zdr: z.boolean().nullish(),
@@ -2096,7 +2390,7 @@ export const providerResponseSchema = z
      * A ~160-value closed enum that OpenRouter marks `unknown-values: allow`, so
      * this stays a plain string and the UI renders unknown providers verbatim.
      */
-    provider_name: trimmedStrOrNull,
+    provider_name: trimmedStrOrNull.catch(null),
     /**
      * Also an open string: the spec declares `enum: ["flex","priority"]` with
      * `x-speakeasy-unknown-values: allow`, so a new tier would fail the whole

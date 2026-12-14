@@ -155,10 +155,20 @@ export const ListRow = memo(
     const groupDensity = useContext(GroupedDensityContext);
     // The enclosing surface level picks the pressed fill below: a row on a
     // sunken well presses to the further-stepped `surfacePressedSunken`,
-    // since `surfacePressed` is ~1.04:1 against `surfaceSunken` in light.
+    // since `surfacePressed` is ~1.04:1 against `surfaceSunken` in light;
+    // a row on an elevated sheet panel mirrors `IconButton` in Button.tsx
+    // (dark `borderStrong` / light `surfacePressedSunken`), since
+    // `surfacePressed` is an invisible ~1.02:1 wash against the panel in
+    // dark and pressing would show nothing at all.
     const surfaceLevel = useContext(SurfaceLevelContext);
     const pressedFill =
-      surfaceLevel === 'sunken' ? theme.colors.surfacePressedSunken : theme.colors.surfacePressed;
+      surfaceLevel === 'sunken'
+        ? theme.colors.surfacePressedSunken
+        : surfaceLevel === 'elevated'
+          ? theme.name === 'dark'
+            ? theme.colors.borderStrong
+            : theme.colors.surfacePressedSunken
+          : theme.colors.surfacePressed;
     // Own prop wins; otherwise the enclosing RowGroup density decides
     // (`comfortable` there is this row's `default`).
     const compact = (density ?? groupDensity) === 'compact';
@@ -328,7 +338,8 @@ export const ListRow = memo(
           focused?: boolean;
         }) => [
           // One press language: pressed fills surfacePressed (or, on a
-          // sunken surface, the further-stepped surfacePressedSunken), and
+          // sunken surface, the further-stepped surfacePressedSunken; on an
+          // elevated panel, the `IconButton` elevated step above), and
           // web hover reads the same fill so mouse users get the
           // affordance sighted touch users already had. Web keyboard focus
           // gets the same accent outline as `Button` (outline consumes no
@@ -378,6 +389,17 @@ function Chevron({ tone = 'tertiary' }: { tone?: TextTone }) {
 export interface SegmentedOption<T extends string> {
   value: T;
   label: string;
+  /**
+   * Spoken name when the visible `label` is too terse to announce alone —
+   * the time-range segments are the case in point: visible `7D` must speak
+   * `7D — Previous 7 completed days`, not the bare code. Defaults to
+   * `label`, so existing callers are unchanged; the visible text never
+   * changes, and a spoken name that starts with the visible label keeps
+   * label-in-name. Callers build it from their own full label
+   * (`` `${shortLabel} — ${label}` ``) — the control does not know what a
+   * code expands to.
+   */
+  spokenLabel?: string;
   /**
    * This segment alone is unavailable (the whole-control `disabled` on
    * `SegmentedProps` still disables every segment). A per-option disabled
@@ -588,7 +610,7 @@ export function Segmented<T extends string>({
             // announced as checked. Harmless on iOS/web (web already carries
             // `aria-checked` above).
             accessibilityState={{ selected, checked: selected, disabled: optionDisabled }}
-            accessibilityLabel={option.label}
+            accessibilityLabel={option.spokenLabel ?? option.label}
             accessibilityHint={option.disabled ? option.disabledReason : undefined}
             style={({
               pressed,
@@ -641,7 +663,12 @@ export function Segmented<T extends string>({
               // fill change at all in light theme, and pressing the
               // selected segment flashed a neutral fill that read as
               // unselected; the sunken step makes the press visible in
-              // both cases.
+              // both cases. The label darkens on exactly those states
+              // (children-as-function below): on this deeper fill the
+              // resting inks fall under AA in light — `accent` 3.73:1,
+              // `textTertiary` 3.92:1 for the 13px caption — so the fill
+              // that exists for track visibility must not be paid for
+              // with the label. Ratios pinned in `Controls.test.tsx`.
               pressed && !optionDisabled
                 ? { backgroundColor: theme.colors.surfacePressedSunken }
                 : hovered && !optionDisabled && !selected
@@ -658,15 +685,60 @@ export function Segmented<T extends string>({
                 : null,
             ]}
           >
-            <Text
-              variant="caption"
-              tone={optionDisabled ? 'disabled' : selected ? 'accent' : 'tertiary'}
-              center
-              style={selected && !optionDisabled ? { fontWeight: '700' } : undefined}
-              numberOfLines={2}
-            >
-              {option.label}
-            </Text>
+            {/* Children-as-function (the `Chip` precedent in Display.tsx):
+                the label ink must follow the pressed/hovered fill above,
+                which only this callback can see. On the pressed fill the
+                resting inks fail AA in light (`accent` #5C7500 on
+                `surfacePressedSunken` #D9D9DE = 3.73:1; `textTertiary`
+                3.92:1), and on web `hovered` is held indefinitely while
+                the user reads before clicking — a reading state, not a
+                transient. So while the segment sits on
+                `surfacePressedSunken` (pressed, or hovered while
+                unselected) the label steps to an ink that clears 4.5:1
+                on that fill in BOTH themes: the selected label to
+                `accentPressed` (light 5.35:1, dark 9.36:1 — via a style
+                colour, which `Text` applies after its tone base, so no
+                new tone is needed) and the unselected label to
+                `textSecondary` (5.50:1 / 5.55:1). A hovered *selected*
+                segment keeps its `selectedSubtle` fill, where `accent`
+                already clears 4.5:1 (4.62:1 light), so it does not
+                darken. Only this segment's label subtree re-renders on
+                press/hover; the resting tones are unchanged. */}
+            {({
+              pressed: segPressed,
+              hovered: segHovered,
+            }: {
+              pressed: boolean;
+              hovered?: boolean;
+            }) => {
+              const onPressedFill = !optionDisabled && (segPressed || (segHovered && !selected));
+              return (
+                <Text
+                  variant="caption"
+                  tone={
+                    optionDisabled
+                      ? 'disabled'
+                      : selected
+                        ? 'accent'
+                        : onPressedFill
+                          ? 'secondary'
+                          : 'tertiary'
+                  }
+                  center
+                  style={
+                    selected && !optionDisabled
+                      ? {
+                          fontWeight: '700',
+                          ...(onPressedFill ? { color: theme.colors.accentPressed } : null),
+                        }
+                      : undefined
+                  }
+                  numberOfLines={2}
+                >
+                  {option.label}
+                </Text>
+              );
+            }}
           </Pressable>
         );
       })}

@@ -13,7 +13,13 @@
  *     whose unqualified `AsyncStorage` claim is native-only: the web vault
  *     refuses to write the profile (`writeProfileToStorage` returns early
  *     on web) and holds it in memory for the browsing session, while theme
- *     and marketplace-visibility preferences really are stored on web.
+ *     and marketplace-visibility preferences really are stored on web;
+ *   - the §4 catalog row (and the §6 stays-behind clause), whose
+ *     on-disk/instant-next-launch claim is native-only for the same reason:
+ *     `queryCache.ts` persists nothing on web (`documentDirectory` is
+ *     `null` there), so the web build holds the public catalog and
+ *     provider logos in memory for the browsing session only, matching
+ *     `lib/legal.ts`'s ephemeral summary.
  *
  * These pins keep the hosted policy in step with `lib/legal.ts`'s
  * `DATA_SUMMARY` (whose header requires the two to agree) and with the code
@@ -118,6 +124,51 @@ describe('hosted privacy policy — §4 profile row web qualification', () => {
     expect(underlyingStart).toBeGreaterThanOrEqual(0);
     const underlyingBody = vault.slice(underlyingStart, vault.indexOf('\n}\n', underlyingStart));
     expect(underlyingBody).toContain('if (isWeb) return undefined;');
+  });
+});
+
+describe('hosted privacy policy — §4 catalog row web qualification', () => {
+  it('qualifies catalog persistence as native-only, web memory-only', () => {
+    // The catalog table row: kept on disk so the next launch is instant —
+    // native only, with the web session-memory carve-out mirroring the
+    // profile row above it.
+    expect(section4).toContain(
+      'Native builds only: the web build holds the public catalog and provider logos in memory for the browsing session and never persists them to disk.'
+    );
+    // The paragraph after the table must carry the same scope, not a bare
+    // "persisted to disk" the web build cannot honour.
+    expect(section4).toContain(
+      'Only the credential-free public catalog and provider icons above are persisted to disk, and only on native builds: on the web they are held in memory for the browsing session (see below).'
+    );
+    // And the web paragraph itself must carve the catalog out alongside
+    // the key/profile/hash, in `lib/legal.ts`'s ephemeral wording.
+    expect(section4).toContain(
+      'The public model catalog and provider logos are kept in memory only on the web — for the browsing session — and are never persisted to disk.'
+    );
+  });
+
+  it('matches queryCache persisting nothing on web', () => {
+    const queryCache = read('../lib/storage/queryCache.ts');
+    // `documentDirectory` is null on web, so every bucket URI is null…
+    expect(queryCache).toContain(
+      '`documentDirectory` is `null` on web, where nothing is persisted'
+    );
+    // …and the persister refuses to subscribe at all there.
+    expect(queryCache).toContain("if (!bucketUri('models')) return () => {};");
+  });
+
+  it('scopes the §6 stays-behind catalog files to native builds', () => {
+    const section6Start = policy.indexOf('## 6.');
+    const section7Start = policy.indexOf('## 7.', section6Start);
+    expect(section6Start).toBeGreaterThanOrEqual(0);
+    expect(section7Start).toBeGreaterThan(section6Start);
+    const section6 = policy.slice(section6Start, section7Start);
+    expect(section6).toContain(
+      'On native builds, the credential-free public catalog files and lab-logo image cache (see section 4): public model/provider data and logos only, kept so the catalog opens instantly'
+    );
+    expect(section6).toContain(
+      'The web build holds the catalog and logos in memory for the browsing session instead, so none of it is persisted there to stay behind.'
+    );
   });
 });
 

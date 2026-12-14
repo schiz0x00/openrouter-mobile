@@ -45,6 +45,16 @@
  * renders in repeated rows (the keys list, model detail), so it must not
  * pay a per-instance font load either. `SymbolView` is reserved for the
  * standalone icons.
+ *
+ * The remaining per-row glyphs — `chevron`, `check`, `close`, `external` —
+ * dispatch inside `Icon` to their static stroke paths the same way, but
+ * ONLY when no `accessibilityLabel` is given: the static renderer is
+ * always decorative, so a labelled icon keeps its `SymbolView` glyph
+ * (and the wrapper's `image` role) rather than silently dropping its
+ * name. Unlabelled, the glyph shares the `Row*` paths and their RTL flip
+ * (chevron/external mirror here, as `RowChevron`/`RowExternal` do) — so
+ * the last callers still on `Icon` (the keys header-warning chevron, the
+ * BYOK provider-change chevron) stop paying a font load too.
  */
 
 import { SymbolView, type AndroidSymbol, type SFSymbol } from 'expo-symbols';
@@ -96,6 +106,29 @@ interface IconSpec {
  */
 const COPY_PATH =
   'M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z';
+
+/**
+ * The static stroke paths behind the `Row*` family below, shared with
+ * `Icon`'s unlabelled dispatch (see the file header) so the two renderings
+ * of one concept can never drift into different marks. Defined above
+ * `Icon` because the dispatch table below them is what `Icon` reads.
+ */
+const CHEVRON_PATH = 'M9 4.5L16.5 12L9 19.5';
+const CHECK_PATH = 'M4.5 12.5l5 5L19.5 6.5';
+const CLOSE_PATH = 'M6 6l12 12M18 6L6 18';
+const EXTERNAL_PATH =
+  'M14 4h6v6M20 4L11 13M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5';
+
+/** Names with a static stroke path `Icon` can dispatch to when unlabelled. */
+const STATIC_ROW_PATHS: Partial<Record<IconName, string>> = {
+  chevron: CHEVRON_PATH,
+  check: CHECK_PATH,
+  close: CLOSE_PATH,
+  external: EXTERNAL_PATH,
+};
+
+/** Static-row names that mirror under RTL (the `StaticGlyph` flip rule). */
+const STATIC_ROW_FLIP_RTL: ReadonlySet<IconName> = new Set(['chevron', 'external']);
 
 const ICONS: Record<Exclude<IconName, 'copy'>, IconSpec> = {
   usage: { ios: 'chart.bar.fill', android: 'bar_chart' },
@@ -156,13 +189,22 @@ export function Icon({
   const theme = useTheme();
   const resolved = color ?? TONE_MAP[tone](theme);
 
+  // Unlabelled per-row glyphs dispatch to their static stroke path (see
+  // the file header): the shared `StaticGlyph` stroke treatment, drawn
+  // inside this same owned wrapper so the accessibility semantics below
+  // apply unchanged. A label keeps the `SymbolView` glyph — the static
+  // renderer is always decorative and would drop the name.
+  const staticRowPath = accessibilityLabel ? undefined : STATIC_ROW_PATHS[name];
+  const flipStaticRow =
+    staticRowPath !== undefined && STATIC_ROW_FLIP_RTL.has(name) && I18nManager.isRTL;
+
   // Decorative by default: the control around it carries the label. These
   // props sit on the wrapper because `SymbolView` forwards none of them on
   // web/Android (see the file header); the wrapper also carries the web
   // `aria-hidden` spread, since RNW does not map the native hiding props.
   return (
     <View
-      style={[styles.icon, style]}
+      style={[styles.icon, flipStaticRow ? styles.rowChevronRtl : null, style]}
       accessibilityElementsHidden={!accessibilityLabel}
       importantForAccessibility={accessibilityLabel ? 'yes' : 'no-hide-descendants'}
       accessibilityLabel={accessibilityLabel}
@@ -177,6 +219,17 @@ export function Icon({
         // accessibility semantics above apply unchanged.
         <Svg width={size} height={size} viewBox="0 0 24 24">
           <Path d={COPY_PATH} fill={resolved} />
+        </Svg>
+      ) : staticRowPath !== undefined ? (
+        <Svg width={size} height={size} viewBox="0 0 24 24">
+          <Path
+            d={staticRowPath}
+            fill="none"
+            stroke={resolved}
+            strokeWidth={2.4}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         </Svg>
       ) : (
         <SymbolView
@@ -253,17 +306,17 @@ function StaticGlyph({
  * wrap it in their own scaleX flip.
  */
 export function RowChevron(props: RowChevronProps) {
-  return <StaticGlyph {...props} d="M9 4.5L16.5 12L9 19.5" flipInRTL />;
+  return <StaticGlyph {...props} d={CHEVRON_PATH} flipInRTL />;
 }
 
 /** The static check stroke (Settings capability/fact rows, selected states). */
 export function RowCheck(props: RowChevronProps) {
-  return <StaticGlyph {...props} d="M4.5 12.5l5 5L19.5 6.5" />;
+  return <StaticGlyph {...props} d={CHECK_PATH} />;
 }
 
 /** The static close stroke (clear/dismiss affordances in repeated rows). */
 export function RowClose(props: RowChevronProps) {
-  return <StaticGlyph {...props} d="M6 6l12 12M18 6L6 18" />;
+  return <StaticGlyph {...props} d={CLOSE_PATH} />;
 }
 
 /**
@@ -272,13 +325,7 @@ export function RowClose(props: RowChevronProps) {
  * out of the trailing edge.
  */
 export function RowExternal(props: RowChevronProps) {
-  return (
-    <StaticGlyph
-      {...props}
-      d="M14 4h6v6M20 4L11 13M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"
-      flipInRTL
-    />
-  );
+  return <StaticGlyph {...props} d={EXTERNAL_PATH} flipInRTL />;
 }
 
 /** Aliases under the `Static*` names the Settings screen's local glyphs used. */

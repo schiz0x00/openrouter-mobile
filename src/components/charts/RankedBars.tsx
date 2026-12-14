@@ -39,6 +39,7 @@ import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { useTabFocused } from '../../hooks/useTabWarm';
 import { Text } from '../ui/Text';
 import { RowChevron } from '../ui/Icon';
+import { negativeFillOpacityForTrack } from './rankedNegativeFill';
 import { useChartFontScale } from './useChartFontScale';
 
 const AnimatedView = Animated.createAnimatedComponent(View);
@@ -73,6 +74,16 @@ export interface RankedBarsProps {
    * reconciles every logo on every poll.
    */
   leading?: (item: RankedItem) => ReactNode;
+  /**
+   * Reserve the leading slot on every row even when no row renders one.
+   * The probe (`hasLeading`) already reserves whenever *any* row has a
+   * leading node; this forces the reservation unconditionally so a caller
+   * whose leading slot is per-row (some rows with a logo, some without —
+   * or none at all on this render) can keep label truncation identical
+   * across rows and across renders without a spacer `leading` callback
+   * (spill #6). Compared in `rankedBarsPropsEqual` like every other prop.
+   */
+  reserveLeading?: boolean;
   /**
    * Caps how many rows render. Items beyond the cap are **dropped, not folded
    * into an "N more" bucket** — this component has no knowledge of the
@@ -162,15 +173,6 @@ const OTHER_KEY = '__other__';
 const REST_KEY = '__rest__';
 
 /**
- * Fill opacity for a negative (refund/credit) named row. The bar keeps the
- * series hue — colour encodes the series, the formatted value carries the
- * sign — at this reduced opacity, so a refund reads as a fainter version
- * of its own series rather than as the flat tertiary ink that exclusively
- * means the folded `__other__`/`__rest__` aggregate or `unknown`.
- */
-const NEGATIVE_FILL_OPACITY = 0.45;
-
-/**
  * Folded-tail keys, excluded from the summary's entry count: an aggregate
  * is not an entry (the donut stopped counting its fold in "Spend by N
  * categories" for the same reason). Exact matches only — a renamed real
@@ -240,7 +242,12 @@ function rankedItemEqual(a: RankedItem, b: RankedItem): boolean {
     Object.is(a.hasShare, b.hasShare) &&
     Object.is(a.requestCount, b.requestCount) &&
     Object.is(a.tokens, b.tokens) &&
-    Object.is(a.hasTokens, b.hasTokens)
+    Object.is(a.hasTokens, b.hasTokens) &&
+    // `totalTokens` decides whether a token total may be shown at all
+    // (`null` = no total, `0` = a measured zero) — a poll that flips only
+    // this field (tokens still 0, hasTokens still false) must re-render
+    // any `formatDetail` gating on it, exactly like `hasTokens` above.
+    Object.is(a.totalTokens, b.totalTokens)
   );
 }
 
@@ -272,6 +279,7 @@ function rankedBarsPropsEqual(prev: RankedBarsProps, next: RankedBarsProps): boo
     prev.onPressItem === next.onPressItem &&
     prev.isItemPressable === next.isItemPressable &&
     prev.leading === next.leading &&
+    prev.reserveLeading === next.reserveLeading &&
     // Sanitised comparison: equivalent raw caps (`undefined`/`8`, `NaN`/
     // `+Infinity`, `-1`/`0`, `2.9`/`2`) render identically, so they must
     // not bust the memo chasing a difference nobody can see.
@@ -291,6 +299,7 @@ export const RankedBars = memo(function RankedBars({
   onPressItem,
   isItemPressable,
   leading,
+  reserveLeading,
   maxRows,
   accessibilityLabel,
   accessibilityHint,
@@ -468,7 +477,7 @@ export const RankedBars = memo(function RankedBars({
             formattedValue={formattedValues[index] ?? ''}
             detail={details[index]}
             renderLeading={leading}
-            reserveLeading={hasLeading}
+            reserveLeading={reserveLeading || hasLeading}
             reserveChevron={onPressItem !== undefined}
             reserveDetail={reserveDetail}
             animate={animate}
@@ -616,12 +625,21 @@ const RankedBar = memo(function RankedBar({
     showTrack && Number.isFinite(item.value) && Number.isFinite(scale)
       ? Math.min(1, Math.abs(item.value) / scale)
       : 0;
-  // Negatives keep the series colour at reduced opacity (the sign is in
-  // the formatted value); flat tertiary is the folded/unknown rows'
-  // `color` from the parent, so a refund can no longer read as the
-  // aggregate. An `isOther` negative keeps its flat tertiary fill.
+  // Negatives keep the series colour at a contrast-floored reduced
+  // opacity (the sign is in the formatted value); flat tertiary is the
+  // folded/unknown rows' `color` from the parent, so a refund can no
+  // longer read as the aggregate. An `isOther` negative keeps its flat
+  // tertiary fill. The reduction is computed per colour/track pair by
+  // `negativeFillOpacityForTrack` (`rankedNegativeFill`): a flat 0.45 in
+  // light blended the chartreuse slot to 1.71:1 against the track —
+  // indistinguishable from an empty track on a cheap panel in daylight —
+  // voiding the palette's pinned >= 3:1 series-fill floor for exactly the
+  // refund rows. The helper steps up from the 0.45 design floor only as
+  // far as that floor requires (dark slot 1 stays at 0.45; light ~0.86).
   const fillOpacity =
-    !isOther && Number.isFinite(item.value) && item.value < 0 ? NEGATIVE_FILL_OPACITY : undefined;
+    !isOther && Number.isFinite(item.value) && item.value < 0
+      ? negativeFillOpacityForTrack(color, theme.colors.track)
+      : undefined;
   const fillColor = color;
   const progress = useSharedValue(animate ? 0 : magnitudeRatio);
   // Settled = the entrance/ratio animation has finished for this exact
@@ -719,6 +737,15 @@ const RankedBar = memo(function RankedBar({
   // staggers tracks by label length (a wrapped `meta-llama/…` slug sat
   // its track a full line below an unwrapped `openai/gpt-5`).
   const labelMinHeight = Math.round(2 * theme.type.caption.lineHeight * Math.min(1.3, fontScale));
+  // The chevron slot is centred on the label's *first* line, so its height
+  // is that line at the same capped (1.3x) scale — the donut legend's
+  // `legendFirstLineHeight` fix, mirrored here. The old hard-coded 18pt
+  // slot never grew, so at larger Dynamic Type the chevron centre stayed
+  // at 9pt while the first label line's centre moved to ~11–12pt and
+  // every pressable row's chevron sat visibly high. Inline because the
+  // static StyleSheet cannot read the font scale; at 1x this is exactly
+  // 18, so the row pitch / 44pt-floor arithmetic below is unchanged.
+  const chevronSlotHeight = Math.round(theme.type.caption.lineHeight * Math.min(1.3, fontScale));
   const leadingNode = renderLeading?.(item);
 
   const content = (
@@ -790,11 +817,11 @@ const RankedBar = memo(function RankedBar({
           ) : null}
         </View>
         {pressable ? (
-          <View style={styles.chevronSlot}>
+          <View style={[styles.chevronSlot, { height: chevronSlotHeight }]}>
             <RowChevron size={16} tone="tertiary" />
           </View>
         ) : reserveChevron ? (
-          <View style={styles.chevronSlot} />
+          <View style={[styles.chevronSlot, { height: chevronSlotHeight }]} />
         ) : null}
       </View>
       {showTrack ? (
@@ -913,7 +940,10 @@ const styles = StyleSheet.create({
   values: { width: VALUE_COLUMN_WIDTH, flexShrink: 0, alignItems: 'flex-end' },
   valueText: { textAlign: 'right' },
   detail: { textAlign: 'right' },
-  chevronSlot: { marginStart: 4, height: 18, justifyContent: 'center', flexShrink: 0 },
+  // Height is an inline override (`chevronSlotHeight` in RankedBar): the
+  // slot centres on the label's first line at the capped Dynamic Type
+  // scale, which a static stylesheet cannot read.
+  chevronSlot: { marginStart: 4, justifyContent: 'center', flexShrink: 0 },
   track: { height: BAR_HEIGHT, width: '100%', overflow: 'hidden' },
   fill: { height: BAR_HEIGHT, width: '100%' },
   // Shared by pressable and inert rows alike: 32pt of content (18pt caption

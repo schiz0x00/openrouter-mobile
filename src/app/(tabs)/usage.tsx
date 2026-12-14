@@ -27,6 +27,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AccessibilityInfo, Platform, findNodeHandle, StyleSheet, View } from 'react-native';
 
 import { DonutChart, RankedBars, TimeSeriesChart } from '../../components/charts';
+import { isPressableModelItem } from '../../components/charts/DonutChart';
 import { FreshnessNote } from '../../components/FreshnessNote';
 import { ManagementGate } from '../../components/ManagementGate';
 import { VendorLogo } from '../../components/VendorLogo';
@@ -39,7 +40,6 @@ import {
   NoKeyState,
   Notice,
   PartialNotice,
-  PreviousWindowNote,
   Screen,
   ScreenTitle,
   Section,
@@ -58,6 +58,7 @@ import {
 import { NO_KEY_HEADLINES } from '../../components/ui/States';
 
 import { ApiError, retryAfterRemainingMs, toApiError } from '../../lib/api/errors';
+import { isSafeIdentifier } from '../../lib/api/openrouter';
 import {
   adaptRows,
   DIMENSIONS,
@@ -100,10 +101,9 @@ import {
   useAnalytics,
   useAnalyticsMeta,
   useNowBucket,
-  useProviderIcons,
-  useProviderIconsUpdatedAt,
+  useProviderIconsWithMeta,
 } from '../../hooks/queries';
-import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
+import { useIsAppActive, useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import { useAnalyticsRangeStore } from '../../state/analyticsRange';
 import {
   CLIPBOARD_CLEARED_MESSAGE,
@@ -190,7 +190,11 @@ const METRIC_OPTIONS: readonly { value: MetricKey; label: string }[] = (
   ['spend', 'requests', 'tokens', 'latency'] as const
 ).map((key) => ({ value: key, label: METRIC_DEFS[key].label }));
 
-const RANGE_SEGMENTS = RANGE_OPTIONS.map((r) => ({ value: r.key, label: r.shortLabel }));
+const RANGE_SEGMENTS = RANGE_OPTIONS.map((r) => ({
+  value: r.key,
+  label: r.shortLabel,
+  spokenLabel: `${r.shortLabel} — ${r.label}`,
+}));
 
 /**
  * Bars drawn before `buildRanked` folds the remainder into a single "N more"
@@ -310,6 +314,26 @@ function revalueZeroSpend(
     primary === 'requestCount' || primaryTotal <= 0 ? 'requests' : 'tokens';
   const items = bars.map((i) => ({ ...i, value: metric === 'tokens' ? i.tokens : i.requestCount }));
   return { items, metric };
+}
+
+/**
+ * The wire contract for a breakdown's metric list: drop empty names (a
+ * column `pick` resolved to `''` because meta advertised no candidate) and,
+ * once meta has advertised the account's metrics, drop anything it does not
+ * list — `byok_usage` included, exactly as `seriesMetrics` filters it. An
+ * empty-string metric or an unadvertised column on the wire is a malformed
+ * body the server may reject wholesale while the hero (which filters) works.
+ * Before meta settles (`knownMetrics === null`) the documented candidates
+ * pass through untouched, as the series set's fallback does.
+ */
+function sanitizeBreakdownMetrics(
+  wanted: readonly string[],
+  knownMetrics: ReadonlySet<string> | null
+): string[] {
+  const supported = knownMetrics
+    ? wanted.filter((c) => c.length > 0 && knownMetrics.has(c))
+    : wanted.filter((c) => c.length > 0);
+  return [...new Set(supported)];
 }
 
 function rankedDetail(item: RankedItem, secondary: string | undefined): string | undefined {
@@ -447,6 +471,12 @@ export default function UsageScreen() {
   // Connect screens whose single `router.back()` on success would strand
   // the duplicate.
   const isFocused = useIsFocused();
+  // App-foreground signal for the breakdown latch below: backgrounding the
+  // app on this same tab never flips nav focus, yet `useRefetchOnTabReturn`
+  // fires its series refetch on the foreground edge — so the latch must
+  // re-arm on the full focused && app-active edge, not nav focus alone
+  // (Overview's `appActive` precedent).
+  const appActive = useIsAppActive();
   const connectPushedRef = useRef(false);
   const connectWasFocusedRef = useRef(isFocused);
   useEffect(() => {
@@ -564,6 +594,34 @@ export default function UsageScreen() {
     return knownMetrics.has('tokens_total') ? ['tokens_total'] : advertised;
   }, [knownMetrics]);
 
+  // The series (and, below, the breakdowns) must not fire before meta
+  // settles: with `knownMetrics === null` the metric list is the unfiltered
+  // fallback candidates, and the moment meta lands the renegotiated list
+  // changes the fingerprint — TanStack abandons the in-flight heavy POST for
+  // a second one under the new key, on every cold launch (meta is
+  // account-scoped, day-cached server-side but never persisted here). The
+  // 3s fallback (the breakdown latch's bound below) keeps a hung or
+  // retrying meta — or an offline-paused one that never settles to
+  // `isError` — from stranding the hero: after it, the fallback candidates
+  // fire as before, and offline still renders via the `isOfflinePending`
+  // states (a paused query simply stays pending). Keyed per credential
+  // episode so a reconnect re-gates.
+  const epoch = useCredentialEpoch();
+  const metaEpisode = `${epoch}:${tier ?? 'none'}`;
+  const metaSettled = metaQuery.isSuccess || metaQuery.isError;
+  const [metaFallbackReleased, setMetaFallbackReleased] = useState(false);
+  const [metaFallbackEpisode, setMetaFallbackEpisode] = useState(metaEpisode);
+  if (metaFallbackEpisode !== metaEpisode) {
+    setMetaFallbackEpisode(metaEpisode);
+    setMetaFallbackReleased(false);
+  }
+  useEffect(() => {
+    if (!queriesEnabled || metaSettled || metaFallbackReleased) return;
+    const fallback = setTimeout(() => setMetaFallbackReleased(true), 3_000);
+    return () => clearTimeout(fallback);
+  }, [queriesEnabled, metaSettled, metaFallbackReleased, metaEpisode]);
+  const metaGateOpen = metaSettled || metaFallbackReleased;
+
   /**
    * One query serves all four metrics — switching the segment re-reads a column
    * that is already in memory rather than spending another round trip on a
@@ -612,7 +670,10 @@ export default function UsageScreen() {
     range,
     timeRange,
     metrics: seriesMetrics,
-    enabled: queriesEnabled,
+    // Gated on meta settling (above): firing on the warm tick with the
+    // fallback metric names re-keys once meta lands and doubles the launch
+    // POST.
+    enabled: queriesEnabled && metaGateOpen,
     limit: 2000,
   });
 
@@ -636,8 +697,7 @@ export default function UsageScreen() {
    * the series instead of blanking to skeletons mid-switch. Query keys
    * are untouched: only `enabled` moves.
    */
-  const epoch = useCredentialEpoch();
-  const latchEpisode = `${epoch}:${tier ?? 'none'}`;
+  const latchEpisode = metaEpisode;
   const [breakdownsReady, setBreakdownsReady] = useState(false);
   const [latchEpisodeSeen, setLatchEpisodeSeen] = useState(latchEpisode);
   // The series settle stamp the latch is armed against: the latch releases
@@ -661,19 +721,25 @@ export default function UsageScreen() {
     setLatchSeriesStamp(0);
   }
   if (!breakdownsReady && seriesLatchStamp > latchSeriesStamp) setBreakdownsReady(true);
-  // Re-arm on a blurred→focused return whose series data is older than the
-  // analytics staleTime — the same burst the latch exists to prevent at
-  // launch recurs on every tab return otherwise: `useRefetchOnTabReturn`
-  // refires the series and every already-enabled breakdown in one commit,
-  // during the tab-transition animation. Render-phase, like the episode
-  // reset above, so the breakdown queries are disabled *in the return
-  // commit itself* and their tab-return refetch sees `enabled: false`. A
-  // quick flip with fresh series data keeps the latch armed — nothing is
-  // stale, so nothing bursts.
-  const [latchWasFocused, setLatchWasFocused] = useState(isFocused);
-  if (isFocused !== latchWasFocused) {
-    const returning = isFocused && !latchWasFocused;
-    setLatchWasFocused(isFocused);
+  // Re-arm on a return whose series data is older than the analytics
+  // staleTime — the same burst the latch exists to prevent at launch recurs
+  // on every return otherwise: `useRefetchOnTabReturn` refires the series
+  // and every already-enabled breakdown in one commit, during the
+  // tab-transition animation. The edge is the full foreground pair
+  // (`isFocused && appActive`), not nav focus alone: backgrounding and
+  // foregrounding on this same tab never flips `useIsFocused`, yet the
+  // refetch fires on that foreground edge too, so a focus-only latch
+  // stayed released through exactly the resume burst it exists to
+  // prevent (Overview's `latchForeground` precedent). Render-phase, like
+  // the episode reset above, so the breakdown queries are disabled *in
+  // the return commit itself* and their tab-return refetch sees
+  // `enabled: false`. A quick return with fresh series data keeps the
+  // latch armed — nothing is stale, so nothing bursts.
+  const latchForeground = isFocused && appActive;
+  const [latchWasForeground, setLatchWasForeground] = useState(latchForeground);
+  if (latchForeground !== latchWasForeground) {
+    const returning = latchForeground && !latchWasForeground;
+    setLatchWasForeground(latchForeground);
     if (returning && breakdownsReady) {
       const seriesUpdatedAt = seriesQuery.dataUpdatedAt;
       const seriesStale =
@@ -691,7 +757,9 @@ export default function UsageScreen() {
     const fallback = setTimeout(() => setBreakdownsReady(true), 3_000);
     return () => clearTimeout(fallback);
   }, [queriesEnabled, breakdownsReady, latchEpisode]);
-  const breakdownsEnabled = queriesEnabled && breakdownsReady;
+  // Meta-gated too (above): a breakdown fired on fallback columns re-keys
+  // when meta renegotiates them, the same duplicated POST as the series.
+  const breakdownsEnabled = queriesEnabled && breakdownsReady && metaGateOpen;
 
   // Hoisted once for the ranked model rows' vendor marks, so nine logos are
   // one map build rather than nine query subscribers (VendorLogo `icons`).
@@ -702,12 +770,15 @@ export default function UsageScreen() {
   // rows to brand — fetching the public icon catalog earlier spends the
   // radio on artwork nothing on screen can show, in the same burst the
   // latch exists to spread.
-  const providerIcons = useProviderIcons(breakdownsEnabled);
-  // The icons read's success stamp, folded into every logo's failed-URI key
-  // (`retryKey`): a refetch that re-reads the same URLs after a transient
-  // failure must re-enable them in place, and only a changed stamp says
-  // "the read worked this time".
-  const providerIconsUpdatedAt = useProviderIconsUpdatedAt(breakdownsEnabled);
+  // One observer for the map and its success stamp (`retryKey`, folded
+  // into every logo's failed-URI key: a refetch that re-reads the same
+  // URLs after a transient failure must re-enable them in place, and
+  // only a changed stamp says "the read worked this time"). Two separate
+  // subscriptions each carried their own tab-return edge and called
+  // `refetch()` in the same flush, racing cancel/restart — the
+  // single-observer WithMeta hook is the Overview/models precedent.
+  const { icons: providerIcons, dataUpdatedAt: providerIconsUpdatedAt } =
+    useProviderIconsWithMeta(breakdownsEnabled);
 
   // Carry the window with the data, as Overview does. While a range switch
   // is in flight `seriesQuery.data` still holds the *previous* window's
@@ -721,6 +792,23 @@ export default function UsageScreen() {
   // unaffected: they re-read a column of the same rows, so the frozen grid
   // still applies.)
 
+  // Breakdown wire lists go through the same sanitisation as the series
+  // set (`sanitizeBreakdownMetrics`): no empty-string metric when meta
+  // advertises no candidate, and no unadvertised `byok_usage`.
+  const breakdownMetrics = useMemo(
+    () =>
+      sanitizeBreakdownMetrics(
+        [columns.spend, columns.requests, METRICS.byokUsage, ...rankingTokenMetrics],
+        knownMetrics
+      ),
+    [columns.spend, columns.requests, rankingTokenMetrics, knownMetrics]
+  );
+  const keyBreakdownMetrics = useMemo(
+    () =>
+      sanitizeBreakdownMetrics([columns.spend, columns.requests, METRICS.byokUsage], knownMetrics),
+    [columns.spend, columns.requests, knownMetrics]
+  );
+
   const modelQuery = useAnalytics({
     tier,
     range,
@@ -728,7 +816,7 @@ export default function UsageScreen() {
     // `byok_usage` rides along so the ranking rows carry the same BYOK
     // column the series summary's free-spend gate reads (see
     // `seriesMetrics`); a column nobody requested reads back absent.
-    metrics: [columns.spend, columns.requests, METRICS.byokUsage, ...rankingTokenMetrics],
+    metrics: breakdownMetrics,
     dimensions: [DIMENSIONS.model],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
     // A ranking, not a series: without a granularity the engine returns one row
@@ -745,7 +833,7 @@ export default function UsageScreen() {
     tier,
     range,
     timeRange,
-    metrics: [columns.spend, columns.requests, METRICS.byokUsage, ...rankingTokenMetrics],
+    metrics: breakdownMetrics,
     dimensions: [DIMENSIONS.provider],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
     granular: false,
@@ -757,7 +845,7 @@ export default function UsageScreen() {
     tier,
     range,
     timeRange,
-    metrics: [columns.spend, columns.requests, METRICS.byokUsage],
+    metrics: keyBreakdownMetrics,
     dimensions: [DIMENSIONS.apiKey],
     orderBy: columns.spend ? { field: columns.spend, direction: 'desc' } : undefined,
     granular: false,
@@ -945,18 +1033,37 @@ export default function UsageScreen() {
   const providerSettledOnNewWindow =
     providerQuery.data !== undefined && !providerQuery.isPlaceholderData;
   const keySettledOnNewWindow = keyQuery.data !== undefined && !keyQuery.isPlaceholderData;
+  // A hero read paused offline mid-switch never settles while paused, so a
+  // held breakdown would pulse its skeleton forever (`isPlaceholderData`
+  // persists indefinitely). Offline is the exception to holding: the
+  // settled new-window rows render under their requested-window scope —
+  // the same words the after-failure path uses — instead of a skeleton
+  // announcing "Loading…" to assistive technology until reconnect. The
+  // hero placeholder has no `isPending` (placeholder data is a success
+  // status), so paused/offline is read from `fetchStatus`/`online`
+  // directly, as `isOfflinePending` composes them.
+  const heroPausedOffline =
+    seriesQuery.isPlaceholderData && (seriesQuery.fetchStatus === 'paused' || !online);
   const modelHeldForHeroWindow =
-    seriesQuery.isPlaceholderData && !modelShowFrozen && modelSettledOnNewWindow;
+    seriesQuery.isPlaceholderData &&
+    !heroPausedOffline &&
+    !modelShowFrozen &&
+    modelSettledOnNewWindow;
   const providerHeldForHeroWindow =
-    seriesQuery.isPlaceholderData && !providerShowFrozen && providerSettledOnNewWindow;
+    seriesQuery.isPlaceholderData &&
+    !heroPausedOffline &&
+    !providerShowFrozen &&
+    providerSettledOnNewWindow;
   const keyHeldForHeroWindow =
-    seriesQuery.isPlaceholderData && !keyShowFrozen && keySettledOnNewWindow;
+    seriesQuery.isPlaceholderData && !heroPausedOffline && !keyShowFrozen && keySettledOnNewWindow;
   const modelShowRequestedScope =
-    !modelShowFrozen && showingFrozenAfterFailure && modelSettledOnNewWindow;
+    !modelShowFrozen && (showingFrozenAfterFailure || heroPausedOffline) && modelSettledOnNewWindow;
   const providerShowRequestedScope =
-    !providerShowFrozen && showingFrozenAfterFailure && providerSettledOnNewWindow;
+    !providerShowFrozen &&
+    (showingFrozenAfterFailure || heroPausedOffline) &&
+    providerSettledOnNewWindow;
   const keyShowRequestedScope =
-    !keyShowFrozen && showingFrozenAfterFailure && keySettledOnNewWindow;
+    !keyShowFrozen && (showingFrozenAfterFailure || heroPausedOffline) && keySettledOnNewWindow;
   /** A breakdown's own failed switch: frozen rows on screen, failure unsaid. */
   const modelFrozenFailed = modelShowFrozen && modelFailedNoData && frozenModel !== null;
   const providerFrozenFailed =
@@ -993,8 +1100,13 @@ export default function UsageScreen() {
         // to infer one from (no weight to weight by): unreported latency
         // buckets must read as gaps (`null`), never as measured 0 ms.
         isRate: def.aggregate === 'mean',
+        // Count metrics floor at zero (a negative bucket count is
+        // impossible — `summarizeRows` floors the headline totals the
+        // same way); spend stays signed so refunds still plot negative,
+        // and latency is a rate/mean, unaffected.
+        nonNegative: metric === 'requests' || metric === 'tokens',
       }),
-    [displayedSeriesRows, metricColumn, displayedRange, def.aggregate, columns.requests]
+    [displayedSeriesRows, metricColumn, displayedRange, def.aggregate, columns.requests, metric]
   );
 
   /*
@@ -1110,6 +1222,74 @@ export default function UsageScreen() {
     () => revalueZeroSpend(keyBars, 'requestCount', keySpendReported),
     [keyBars, keySpendReported]
   );
+
+  // The metric that actually ordered each ranking when spend cannot, gated
+  // on the displayed bars' own sums (Overview's `rankingRankedByTokens`
+  // parity): `buildRanked`'s token tie-break only orders while reportable
+  // tokens differ — both halves reported, else tokens fold to 0 and the
+  // fall-through is request count, then key. A caption must therefore claim
+  // "ranked by tokens" only over a positive token sum, "by requests" only
+  // over a positive request sum, and neither over an all-zero tie (the
+  // order there is alphabetical, which no caption here names). The same
+  // values feed `RankedBars`' `rankedBy`, so sighted and spoken orders
+  // agree — including model bars, which previously defaulted to "by spend"
+  // over $0.00 rows exactly when spend was unreported.
+  const rankingSums = (bars: readonly RankedItem[]) => ({
+    tokens: bars.reduce((sum, item) => sum + (item.tokens > 0 ? item.tokens : 0), 0),
+    requests: bars.reduce((sum, item) => sum + (item.requestCount > 0 ? item.requestCount : 0), 0),
+  });
+  const modelSums = rankingSums(modelBars);
+  const providerSums = rankingSums(providerBars);
+  const keySums = rankingSums(keyBars);
+  const unreportedCaption = (
+    spendReported: boolean,
+    bars: readonly RankedItem[],
+    sums: { tokens: number; requests: number },
+    primary: 'tokens' | 'requests'
+  ): string | null => {
+    if (spendReported || bars.length === 0) return null;
+    if (primary === 'tokens' && sums.tokens > 0) return 'Spend not reported — ranked by tokens';
+    if (sums.requests > 0) return 'Spend not reported — ranked by requests';
+    return 'Spend not reported';
+  };
+  const modelUnreportedCaption = unreportedCaption(
+    modelSpendReported,
+    modelBars,
+    modelSums,
+    'tokens'
+  );
+  const providerUnreportedCaption = unreportedCaption(
+    providerSpendReported,
+    providerBars,
+    providerSums,
+    'tokens'
+  );
+  const keyUnreportedCaption = unreportedCaption(keySpendReported, keyBars, keySums, 'requests');
+  // Spoken ordering for `RankedBars` (`rankedBy`): the re-valued metric when
+  // spend was reported at zero, else the tie-break that actually ordered
+  // the rows, else spend itself.
+  const modelRankedBy =
+    modelDisplay.metric ??
+    (modelSpendReported ? 'spend' : modelSums.tokens > 0 ? 'tokens' : 'requests');
+  const providerRankedBy =
+    providerDisplay.metric ??
+    (providerSpendReported ? 'spend' : providerSums.tokens > 0 ? 'tokens' : 'requests');
+  const keyRankedBy = keyDisplay.metric ?? (keySpendReported ? 'spend' : 'requests');
+
+  // The model bars share the donut's query, which owns the failure, so in
+  // the two states where the bars body renders *nothing* (offline-pending,
+  // and settled with no data) the section header must not strand over a
+  // blank body either — a bare "Spend by model" reads as the provider
+  // section's heading. Branch precedence mirrors the body below it:
+  // online-pending (skeleton), frozen pairs and held-for-hero skeletons
+  // all keep their header.
+  const modelBarsBodyHidden =
+    columns.spend.length > 0 &&
+    !modelShowFrozen &&
+    !modelHeldForHeroWindow &&
+    ((modelQuery.isPending &&
+      isOfflinePending(modelQuery.isPending, modelQuery.fetchStatus, online)) ||
+      (!modelQuery.isPending && modelQuery.data === undefined));
 
   // Section titles name the ordering metric whenever spend cannot: a header
   // that still says only "Spend by model" over eight $0.00 rows claims an
@@ -1289,7 +1469,7 @@ export default function UsageScreen() {
       }}
       busy={seriesQuery.isFetching}
       paused={seriesQuery.fetchStatus === 'paused'}
-      disabled={retryAfterWaiting(seriesQuery.error)}
+      disabledUntil={toApiError(seriesQuery.error).retryAfterUntil}
       alert={false}
     />
   ) : null;
@@ -1314,7 +1494,7 @@ export default function UsageScreen() {
         }}
         busy={modelQuery.isFetching}
         paused={modelQuery.fetchStatus === 'paused'}
-        disabled={retryAfterWaiting(modelQuery.error)}
+        disabledUntil={toApiError(modelQuery.error).retryAfterUntil}
         alert={false}
       />
     ) : null;
@@ -1329,7 +1509,7 @@ export default function UsageScreen() {
         }}
         busy={providerQuery.isFetching}
         paused={providerQuery.fetchStatus === 'paused'}
-        disabled={retryAfterWaiting(providerQuery.error)}
+        disabledUntil={toApiError(providerQuery.error).retryAfterUntil}
         alert={false}
       />
     ) : null;
@@ -1344,7 +1524,7 @@ export default function UsageScreen() {
         }}
         busy={keyQuery.isFetching}
         paused={keyQuery.fetchStatus === 'paused'}
-        disabled={retryAfterWaiting(keyQuery.error)}
+        disabledUntil={toApiError(keyQuery.error).retryAfterUntil}
         alert={false}
       />
     ) : null;
@@ -1423,8 +1603,16 @@ export default function UsageScreen() {
   const headlineValue = def.aggregate === 'mean' ? latencyMean : series.windowTotal;
   // Displayed window, not requested: a 30D→90D switch (pending or failed)
   // keeps the frozen 30D latency on screen under "Previous window" — it
-  // must not dash and claim 90-day unavailability for data in hand.
-  const latencyUnavailable = metric === 'latency' && !displayedWithin31Days;
+  // must not dash and claim 90-day unavailability for data in hand. The
+  // reverse (90D→30D, requested within the cap while a frozen 90D window
+  // with no latency column is displayed) must not claim it either: the
+  // user just selected 30D and its latency is loading — the chart's
+  // placeholder skeleton says so, and the headline falls to its
+  // loading/no-value cause instead of "not fetched over 90 days".
+  const latencyUnavailable =
+    metric === 'latency' &&
+    !displayedWithin31Days &&
+    !(within31Days && (seriesQuery.isPlaceholderData || showingFrozenAfterFailure));
   /**
    * No figure can be stated, for one of four reasons: the account's metadata
    * does not list the column at all, no returned row carried it, the window is
@@ -1457,16 +1645,35 @@ export default function UsageScreen() {
     metric === 'spend' && metricColumn === 'total_usage'
       ? 'OpenRouter credits plus estimated BYOK provider cost where used, across every model and provider in this range, in USD.'
       : def.explain;
+  // "Reported no…" is a claim about data actually received: a series read
+  // that failed first-load (or is paused offline) beside succeeded
+  // breakdowns must not borrow its measured-looking verdict — the chart
+  // correctly shows its ErrorState there. Data received means this
+  // window's rows, placeholder rows, or the frozen pair retained after a
+  // failed switch (received on the previous window, displayed under its
+  // own scope).
+  const seriesDataReceived = seriesQuery.data !== undefined || displayedFrozenSeries !== null;
+  const seriesFailedFirstLoad =
+    seriesQuery.error !== null && seriesQuery.data === undefined && displayedFrozenSeries === null;
+  const seriesFirstLoadOffline = isOfflinePending(
+    seriesQuery.isPending,
+    seriesQuery.fetchStatus,
+    online
+  );
   const headlineExplain = metricUnavailable
     ? latencyUnavailable
       ? 'OpenRouter only reports latency for windows of 31 days or less, so it is not fetched over 90 days.'
       : metricColumn.length === 0
         ? 'This account does not report this metric.'
-        : !series.hasValue
-          ? `This account reported no ${def.label.toLowerCase()} in this range.`
-          : trimmedWeight > 0 && series.trimmedPartialBucket
-            ? 'Request counts were reported only in the current partial period, so a weighted average cannot be computed from completed periods.'
-            : 'No request counts reported, so a weighted average cannot be computed.'
+        : seriesFailedFirstLoad
+          ? 'Could not load this metric yet.'
+          : seriesFirstLoadOffline && !seriesDataReceived
+            ? 'You are offline, so this metric has not loaded yet.'
+            : !series.hasValue && seriesDataReceived
+              ? `This account reported no ${def.label.toLowerCase()} in this range.`
+              : trimmedWeight > 0 && series.trimmedPartialBucket
+                ? 'Request counts were reported only in the current partial period, so a weighted average cannot be computed from completed periods.'
+                : 'No request counts reported, so a weighted average cannot be computed.'
     : baseExplain;
   const hasData = series.hasNonZero;
   /**
@@ -1483,12 +1690,28 @@ export default function UsageScreen() {
     series.trimmedPartialBucket &&
     (series.trimmedBucketValue !== 0 || (def.aggregate === 'mean' && trimmedWeight > 0));
   /**
+   * Net-zero spend activity: charges and refunds cancelled per bucket, so
+   * every plotted bucket is zero while requests really happened. The
+   * empty panel below must then say *net* zero — "recorded nothing"
+   * would contradict the activity beside it, and the free-spend panel
+   * above already owns the every-row-reported-zero case (`spendFree`).
+   * Gated on reported, activity-bearing spend (`spendIsZero` requires a
+   * reported spend column totalling exactly 0). Mirrors Overview's
+   * `netZeroSpendWindow` panel.
+   */
+  const netZeroSpend = metric === 'spend' && seriesSummary.hasActivity && seriesSummary.spendIsZero;
+  /**
    * First load of the series: no rows, no placeholder, nothing frozen — the
    * headline must read as *loading* (a skeleton), never as the settled
    * measured-looking "—" `metricUnavailable` produces while `hasValue` is
    * still false.
    */
   const seriesPendingFirstLoad = seriesQuery.isPending && !displayedFrozenSeries;
+  // Paused offline on first load the skeleton would pulse "Loading spend"
+  // forever beside succeeded breakdowns, while the chart swaps to its
+  // offline state: the headline instead settles on its neutral offline
+  // dash (`headlineExplain` above) — announced once, not pulsed at AT.
+  const seriesFirstLoadOfflinePending = seriesPendingFirstLoad && seriesFirstLoadOffline;
   /**
    * The conditions the chart is rendered under, named once: a successful read
    * that carried the metric's column and recorded something in it. The caption
@@ -1524,10 +1747,34 @@ export default function UsageScreen() {
   // transitions (the Segmented controls) never set the token, so their
   // generic announcements still fire.
   const suppressGenericAnnounceRef = useRef(false);
+  // Platform-split focus move (Sheet.tsx / Overview remedy precedent):
+  // iOS `setAccessibilityFocus`, Android a `focus` accessibility event
+  // via `sendAccessibilityEvent` (`setAccessibilityFocus` is an empty
+  // stub there; the dispatch is best-effort and unverified on TalkBack,
+  // so the remedy effects' announcements stay the fallback either way),
+  // web a DOM focus. Kept local to mirror Overview's remedy exactly —
+  // there is no shared focus helper to adopt yet.
   const moveFocusToChartSection = useCallback(() => {
     const node = chartSectionRef.current ? findNodeHandle(chartSectionRef.current) : null;
     const target = node ?? chartSectionRef.current;
-    if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+    if (Platform.OS === 'android') {
+      try {
+        if (chartSectionRef.current != null) {
+          AccessibilityInfo.sendAccessibilityEvent(chartSectionRef.current as never, 'focus');
+        }
+      } catch {
+        // Best-effort: the announcement in the remedy effect below is the
+        // accepted fallback when the event does not land TalkBack focus.
+      }
+    } else if (Platform.OS === 'web') {
+      try {
+        (target as { focus?: () => void } | null)?.focus?.();
+      } catch {
+        // The announcement below still runs.
+      }
+    } else if (target != null) {
+      AccessibilityInfo.setAccessibilityFocus(target as never);
+    }
   }, []);
   const wasSwitchingRef = useRef(switching);
   const prevDisplayedLabelRef = useRef(displayedRange.label);
@@ -1586,17 +1833,27 @@ export default function UsageScreen() {
       if (rangeChanged) lastSettledRangeRef.current = range;
     }
   }, [isFocused, switching, displayedRange.label, seriesQuery.error, range]);
-  const firstMetricRef = useRef(true);
+  // The last metric this effect announced (or deliberately suppressed).
+  // Seeded with the current metric on first focus without announcing;
+  // afterwards only a genuine change announces. A plain blur→focus return
+  // with the metric untouched is silent — unsolicited speech on every tab
+  // return, doubling the range effect's own announcement when a range
+  // transition also settled while blurred. (A metric cannot be changed
+  // while blurred — the Segmented is unreachable — so "changed while
+  // blurred" needs no catch-up announcement either.)
+  const lastAnnouncedMetricRef = useRef<MetricKey | null>(null);
   useEffect(() => {
     // Focus-gated like the range effect above: while blurred, return
-    // before advancing `firstMetricRef` or consuming the remedy
+    // before advancing `lastAnnouncedMetricRef` or consuming the remedy
     // suppression, so a metric change's announcement fires once on
     // return (`isFocused` is a dep) instead of into the sibling tab.
     if (!isFocused) return;
-    if (firstMetricRef.current) {
-      firstMetricRef.current = false;
+    if (lastAnnouncedMetricRef.current === null) {
+      lastAnnouncedMetricRef.current = metric;
       return;
     }
+    if (lastAnnouncedMetricRef.current === metric) return;
+    lastAnnouncedMetricRef.current = metric;
     if (suppressGenericAnnounceRef.current) {
       suppressGenericAnnounceRef.current = false;
       return;
@@ -1615,8 +1872,9 @@ export default function UsageScreen() {
   // either outcome unmounts the focused button, so SR focus falls to the
   // top of the screen. Pending-focus flags: set by the remedy, consumed
   // once its commit lands, moving focus to the chart section (iOS
-  // `setAccessibilityFocus`; a no-op stub on Android) and announcing the
-  // new state on every platform, per Sheet.tsx's split — mirroring the
+  // `setAccessibilityFocus`, Android a `focus` accessibility event, web a
+  // DOM focus — `moveFocusToChartSection` above) and announcing the new
+  // state on every platform, per Sheet.tsx's split — mirroring the
   // Overview remedy, for *both* call sites.
   useEffect(() => {
     if (!remedyFocusPendingRef.current || metric !== 'requests') return;
@@ -1694,7 +1952,13 @@ export default function UsageScreen() {
     // old single sentence also read "a requests metric" for plural labels
     // and asserted account-level absence from a range-level omission.
     if (metricColumn.length === 0) return 'This account does not report this metric';
-    if (!series.hasValue)
+    // Same received-data gate as `headlineExplain`: a failed or
+    // offline-paused first load beside succeeded breakdowns has received
+    // nothing to measure, so neither verdict may claim it.
+    if (seriesFailedFirstLoad) return 'Could not load this metric yet';
+    if (seriesFirstLoadOffline && !seriesDataReceived)
+      return 'You are offline, so this metric has not loaded yet';
+    if (!series.hasValue && seriesDataReceived)
       return `This account reported no ${def.label.toLowerCase()} in this range`;
     if (trimmedOnlyActive) {
       if (def.aggregate === 'mean' && trimmedWeight > 0) {
@@ -1732,6 +1996,9 @@ export default function UsageScreen() {
     chartCaption,
     trimmedOnlyActive,
     trimmedWeight,
+    seriesFailedFirstLoad,
+    seriesFirstLoadOffline,
+    seriesDataReceived,
   ]);
 
   const openModelLockRef = useRef(0);
@@ -1741,8 +2008,16 @@ export default function UsageScreen() {
       // OpenRouter's `unknown` are not model ids. Validated *before* the
       // latch (mirroring Overview): a no-op press — the donut's pressable
       // `unknown` legend row — must never arm the latch against a real
-      // model press landing within the same 600ms.
-      if (key === '__other__' || key === '__rest__' || !key.includes('/')) return;
+      // model press landing within the same 600ms. `isSafeIdentifier`, not
+      // merely a slash (Overview parity): an id carrying a lone surrogate
+      // (or `%`, `?`, `#`, `..`, spaces) makes Expo Router's
+      // `encodeURIComponent` throw synchronously in this handler — an
+      // uncaught crash on tap — and lesser invalid ids would land on the
+      // detail screen's invalid-id dead end behind a pressable chevron.
+      // The slash requirement stays: `isSafeIdentifier('unknown')` is
+      // true, and a slash-less key is not a model id.
+      if (key === '__other__' || key === '__rest__' || !key.includes('/') || !isSafeIdentifier(key))
+        return;
       const now = Date.now();
       if (now - openModelLockRef.current < 600) return;
       openModelLockRef.current = now;
@@ -1813,10 +2088,15 @@ export default function UsageScreen() {
     },
     [providerIcons, providerIconsUpdatedAt]
   );
-  const isModelPressable = useCallback(
-    (item: RankedItem) => item.key !== '__other__' && item.key.includes('/'),
-    []
-  );
+  // The one pressability rule for ranked model rows *and* the donut
+  // legend (threaded into `DonutChartBox` below): sentinels and slash-less
+  // keys inert, unsafe ids inert — exactly the set `openModelByKey`
+  // routes, so no row renders a chevron/button its handler would refuse.
+  // The chart's own exported predicate (`DonutItem` is `RankedItem`-shaped),
+  // not a local copy: the row state can never drift from the donut's default
+  // pressability rule. `openModelByKey` above keeps its own guard because it
+  // also arms the anti-double-tap latch, which the pure predicate must not.
+  const isModelPressable = useCallback((item: RankedItem) => isPressableModelItem(item), []);
   const providerMetric = providerDisplay.metric;
   const providerFormatValue = useCallback(
     (v: number) =>
@@ -1991,7 +2271,7 @@ export default function UsageScreen() {
           level="sunken"
           alert
           title="Results were capped"
-          body={`OpenRouter returned a partial result set for ${truncatedSections.join(', ')}. Totals derived from ${truncatedSections.join(', ')} exclude whatever was cut off, so they understate real usage.${range === '24h' ? '' : ' Shorten the range or split it to get a complete answer.'}`}
+          body={`OpenRouter returned a partial result set for ${truncatedSections.join(', ')}. Totals derived from ${truncatedSections.join(', ')} exclude whatever was cut off, so they understate real usage.${displayedRange.key === '24h' ? '' : ' Shorten the range or split it to get a complete answer.'}`}
         />
       ) : null}
 
@@ -2024,17 +2304,25 @@ export default function UsageScreen() {
                 ? ({ 'aria-hidden': true } as Record<string, unknown>)
                 : null)}
             >
-              {def.label}
+              {previousWindow ? `${def.label} · previous window` : def.label}
             </Text>
             {showFreeSpend ? (
               <>
-                <Text variant="captionStrong" tone="secondary">
+                <Text
+                  variant="captionStrong"
+                  tone="secondary"
+                  accessibilityLabel={
+                    previousWindow
+                      ? 'All usage free in this window, showing previous window'
+                      : undefined
+                  }
+                >
                   All usage free in this window
                 </Text>
                 <Text variant="caption" tone="secondary">
                   {headlineExplain}
                 </Text>
-                <View style={[styles.promotedRow, { gap: theme.spacing.xxxl }]}>
+                <View style={[styles.promotedRow, { gap: theme.spacing.lg }]}>
                   <Stat
                     label="Requests"
                     value={formatInteger(seriesSummary.requests)}
@@ -2053,7 +2341,7 @@ export default function UsageScreen() {
                   />
                 </View>
               </>
-            ) : seriesPendingFirstLoad ? (
+            ) : seriesPendingFirstLoad && !seriesFirstLoadOfflinePending ? (
               <SkeletonPulse accessibilityLabel={`Loading ${def.label.toLowerCase()}`}>
                 <Skeleton width="55%" height={44} radius={theme.radius.sm} />
               </SkeletonPulse>
@@ -2061,7 +2349,7 @@ export default function UsageScreen() {
               <>
                 <Text
                   variant="display"
-                  accessibilityLabel={`${def.label}: ${headline}, ${headlineExplain}`}
+                  accessibilityLabel={`${def.label}: ${headline}, ${headlineExplain}${previousWindow ? ', showing previous window' : ''}`}
                 >
                   {headline}
                 </Text>
@@ -2097,7 +2385,13 @@ export default function UsageScreen() {
                     is not repeated here in a second tertiary line. */}
               </>
             )}
-            <PreviousWindowNote visible={previousWindow} />
+            {/* No reserved PreviousWindowNote slot here: idle it rendered a
+                permanent empty 18pt line between caption and Segmented on
+                every visit. The overline above carries "· previous window"
+                while switching/retained (and the headline label appends
+                ", showing previous window" for AT, since the overline is
+                hidden from it) — the SectionHeader scope-swap idiom every
+                headed section already uses. */}
           </View>
 
           <Segmented
@@ -2144,6 +2438,7 @@ export default function UsageScreen() {
                   // The offline copy itself says you are offline.
                   <ErrorState
                     compact
+                    announceOnMount
                     error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                     paused={seriesQuery.fetchStatus === 'paused'}
                   />
@@ -2162,6 +2457,7 @@ export default function UsageScreen() {
                 seriesQuery.error ? (
                   <ErrorState
                     compact
+                    announceOnMount
                     error={toApiError(seriesQuery.error)}
                     onRetry={
                       seriesQuery.fetchStatus === 'paused'
@@ -2175,10 +2471,23 @@ export default function UsageScreen() {
               ) : seriesQuery.isPlaceholderData && !series.hasValue && metricColumn.length > 0 ? (
                 // Placeholder rows carry the previous column name while meta
                 // renegotiates metrics: a skeleton, not a settled "no data" claim.
-                <SkeletonChart
-                  height={190}
-                  accessibilityLabel={`Loading ${def.label.toLowerCase()} over time`}
-                />
+                // Paused offline the placeholder persists indefinitely, so
+                // the same offline ErrorState as the pending branch stands
+                // in — never the "reported no…" empty state below, which
+                // would also be wrong for placeholder rows.
+                heroPausedOffline ? (
+                  <ErrorState
+                    compact
+                    announceOnMount
+                    error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
+                    paused={seriesQuery.fetchStatus === 'paused'}
+                  />
+                ) : (
+                  <SkeletonChart
+                    height={190}
+                    accessibilityLabel={`Loading ${def.label.toLowerCase()} over time`}
+                  />
+                )
               ) : metricColumn.length === 0 || !series.hasValue ? (
                 <EmptyState
                   compact
@@ -2239,11 +2548,16 @@ export default function UsageScreen() {
                 <EmptyState
                   compact
                   icon="usage"
-                  title={def.empty}
+                  // Net-zero spend (refunds cancelling charges over real
+                  // activity) is not "recorded nothing": that sentence is
+                  // reserved for zero-activity windows below.
+                  title={netZeroSpend ? 'No net spend in this window' : def.empty}
                   body={
-                    nextWiderRange
-                      ? 'OpenRouter answered for this range and recorded nothing. That is a measurement, not a failed load — widen the range, or send a request through OpenRouter.'
-                      : 'OpenRouter answered for this range and recorded nothing. That is a measurement, not a failed load — send a request through OpenRouter.'
+                    netZeroSpend
+                      ? 'Charges and refunds cancelled out in this window.'
+                      : nextWiderRange
+                        ? 'OpenRouter answered for this range and recorded nothing. That is a measurement, not a failed load — widen the range, or send a request through OpenRouter.'
+                        : 'OpenRouter answered for this range and recorded nothing. That is a measurement, not a failed load — send a request through OpenRouter.'
                   }
                   action={
                     nextWiderRange ? (
@@ -2284,13 +2598,13 @@ export default function UsageScreen() {
                   variant="caption"
                   tone="tertiary"
                   style={{ marginTop: theme.spacing.md }}
-                  accessibilityLabel={`${chartCaption.shape}, ${trendWord(chartCaption.trend)}, peak ${def.format(peak?.v ?? series.peak)}${peak && peakTies === 1 ? ` on ${peakDateLabel}` : ''}`}
+                  accessibilityLabel={`${chartCaption.shape}, ${trendWord(chartCaption.trend)}, peak ${def.format(peak?.v ?? series.peak)}${peak && peakTies === 1 ? ` ${displayedRange.granularity === 'week' ? 'in' : 'on'} ${peakDateLabel}` : ''}`}
                 >
                   {[
                     chartCaption.shape,
                     trendWord(chartCaption.trend),
                     peak
-                      ? `peak ${def.format(peak.v ?? series.peak)}${peakTies === 1 ? ` ${peakDateLabel}` : ''}`
+                      ? `peak ${def.format(peak.v ?? series.peak)}${peakTies === 1 ? ` ${displayedRange.granularity === 'week' ? 'in' : 'on'} ${peakDateLabel}` : ''}`
                       : null,
                   ]
                     .filter(Boolean)
@@ -2300,7 +2614,7 @@ export default function UsageScreen() {
             </Surface>
           </View>
 
-          {isWeeklyRange ? (
+          {range === '90d' && isWeeklyRange ? (
             <Notice
               tone="info"
               level="sunken"
@@ -2317,8 +2631,13 @@ export default function UsageScreen() {
                   modelShowFrozen || modelQuery.isPlaceholderData
                     ? 'Previous window'
                     : modelShowRequestedScope
-                      ? timeRange.label
+                      ? timeRange.shortLabel
                       : undefined
+                }
+                spokenScope={
+                  !modelShowFrozen && !modelQuery.isPlaceholderData && modelShowRequestedScope
+                    ? timeRange.label
+                    : undefined
                 }
               />
               {modelFailureNotice}
@@ -2332,6 +2651,7 @@ export default function UsageScreen() {
                 isOfflinePending(modelQuery.isPending, modelQuery.fetchStatus, online) ? (
                   <ErrorState
                     compact
+                    announceOnMount
                     error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                     paused={modelQuery.fetchStatus === 'paused'}
                   />
@@ -2342,6 +2662,7 @@ export default function UsageScreen() {
                 modelQuery.error ? (
                   <ErrorState
                     compact
+                    announceOnMount
                     error={toApiError(modelQuery.error)}
                     onRetry={modelQuery.fetchStatus === 'paused' ? undefined : refresh}
                     busy={modelQuery.isFetching}
@@ -2395,6 +2716,7 @@ export default function UsageScreen() {
                   colors={theme.series}
                   centerLabel={displayedModelTruncated ? 'partial total' : 'total'}
                   onPressItem={openModelByKey}
+                  isItemPressable={isModelPressable}
                 />
               )}
               {modelHasNegatives && modelPositiveTotal > 0 ? (
@@ -2406,64 +2728,77 @@ export default function UsageScreen() {
             </View>
           </Section>
 
-          <Section>
-            <View style={{ gap: theme.spacing.md }}>
-              <SectionHeader
-                title={modelSectionTitle}
-                scope={
-                  modelShowFrozen || modelQuery.isPlaceholderData
-                    ? 'Previous window'
-                    : modelShowRequestedScope
+          {/* Hidden entirely while the bars body is one of its two
+              nothing-rendering states (offline-pending / no-data): the
+              donut above owns that failure as the single ErrorState, and
+              a header stranded over a blank body reads as the provider
+              section's heading. */}
+          {modelBarsBodyHidden ? null : (
+            <Section>
+              <View style={{ gap: theme.spacing.md }}>
+                <SectionHeader
+                  title={modelSectionTitle}
+                  scope={
+                    modelShowFrozen || modelQuery.isPlaceholderData
+                      ? 'Previous window'
+                      : modelShowRequestedScope
+                        ? timeRange.shortLabel
+                        : undefined
+                  }
+                  spokenScope={
+                    !modelShowFrozen && !modelQuery.isPlaceholderData && modelShowRequestedScope
                       ? timeRange.label
                       : undefined
-                }
-              />
-              {modelAllZero ? (
-                <Text variant="caption" tone="tertiary">
-                  {`All $0 · ranked by ${modelDisplay.metric ?? 'tokens'}`}
-                </Text>
-              ) : !modelSpendReported && modelBars.length > 0 ? (
-                <Text variant="caption" tone="tertiary">
-                  Spend not reported — ranked by tokens
-                </Text>
-              ) : null}
-              {columns.spend.length === 0 ? (
-                <EmptyState
-                  compact
-                  title="No spend to split"
-                  body="This account does not report spend, so there is nothing to break down. The other metrics are unaffected."
+                  }
                 />
-              ) : modelQuery.isPending && !modelShowFrozen ? (
-                isOfflinePending(modelQuery.isPending, modelQuery.fetchStatus, online) ? null : (
+                {modelAllZero ? (
+                  <Text variant="caption" tone="tertiary">
+                    {`All $0 · ranked by ${modelDisplay.metric ?? 'tokens'}`}
+                  </Text>
+                ) : modelUnreportedCaption ? (
+                  <Text variant="caption" tone="tertiary">
+                    {modelUnreportedCaption}
+                  </Text>
+                ) : null}
+                {columns.spend.length === 0 ? (
+                  <EmptyState
+                    compact
+                    title="No spend to split"
+                    body="This account does not report spend, so there is nothing to break down. The other metrics are unaffected."
+                  />
+                ) : modelQuery.isPending && !modelShowFrozen ? (
+                  isOfflinePending(modelQuery.isPending, modelQuery.fetchStatus, online) ? null : (
+                    <SkeletonBars rows={4} accessibilityLabel="Loading top models" />
+                  )
+                ) : modelQuery.data === undefined &&
+                  !modelShowFrozen ? null : modelHeldForHeroWindow ? (
+                  // Held for the hero window (see the donut section): the
+                  // skeleton stands until the hero lands.
                   <SkeletonBars rows={4} accessibilityLabel="Loading top models" />
-                )
-              ) : modelQuery.data === undefined &&
-                !modelShowFrozen ? null : modelHeldForHeroWindow ? (
-                // Held for the hero window (see the donut section): the
-                // skeleton stands until the hero lands.
-                <SkeletonBars rows={4} accessibilityLabel="Loading top models" />
-              ) : // Donut owns the model read's failure (#46).
-              modelBars.length === 0 ? (
-                <EmptyState
-                  compact
-                  title="Nothing to rank"
-                  body="No model recorded spend in this range."
-                />
-              ) : (
-                <RankedBars
-                  items={modelDisplay.items}
-                  maxRows={BAR_LIMIT + 1}
-                  accessibilityLabel={modelSectionTitle}
-                  accessibilityHint="Opens the model detail page"
-                  formatValue={modelFormatValue}
-                  formatDetail={modelFormatDetail}
-                  leading={modelLeading}
-                  onPressItem={openModel}
-                  isItemPressable={isModelPressable}
-                />
-              )}
-            </View>
-          </Section>
+                ) : // Donut owns the model read's failure (#46).
+                modelBars.length === 0 ? (
+                  <EmptyState
+                    compact
+                    title="Nothing to rank"
+                    body="No model recorded spend in this range."
+                  />
+                ) : (
+                  <RankedBars
+                    items={modelDisplay.items}
+                    maxRows={BAR_LIMIT + 1}
+                    accessibilityLabel={modelSectionTitle}
+                    accessibilityHint="Opens the model detail page"
+                    rankedBy={modelRankedBy}
+                    formatValue={modelFormatValue}
+                    formatDetail={modelFormatDetail}
+                    leading={modelLeading}
+                    onPressItem={openModel}
+                    isItemPressable={isModelPressable}
+                  />
+                )}
+              </View>
+            </Section>
+          )}
 
           <Section>
             <View style={{ gap: theme.spacing.md }}>
@@ -2473,8 +2808,15 @@ export default function UsageScreen() {
                   providerShowFrozen || providerQuery.isPlaceholderData
                     ? 'Previous window'
                     : providerShowRequestedScope
-                      ? timeRange.label
+                      ? timeRange.shortLabel
                       : undefined
+                }
+                spokenScope={
+                  !providerShowFrozen &&
+                  !providerQuery.isPlaceholderData &&
+                  providerShowRequestedScope
+                    ? timeRange.label
+                    : undefined
                 }
               />
               {providerFailureNotice}
@@ -2482,12 +2824,16 @@ export default function UsageScreen() {
                 <Text variant="caption" tone="tertiary">
                   {`All $0 · ranked by ${providerDisplay.metric ?? 'tokens'}`}
                 </Text>
-              ) : !providerSpendReported && providerBars.length > 0 ? (
+              ) : providerUnreportedCaption ? (
                 <Text variant="caption" tone="tertiary">
-                  Spend not reported — ranked by tokens
+                  {providerUnreportedCaption}
                 </Text>
               ) : null}
-              {displayedWithin31Days ? (
+              {/* The 90-day empty panel keys on *both* windows: switching
+                  90D→30D (pending, or retained after failure) must show the
+                  requested window's skeleton/rows/error, never "Switch to
+                  30D…" advice to a user who just switched to 30D. */}
+              {displayedWithin31Days || (within31Days && previousWindow) ? (
                 columns.spend.length === 0 ? (
                   <EmptyState
                     compact
@@ -2498,6 +2844,7 @@ export default function UsageScreen() {
                   isOfflinePending(providerQuery.isPending, providerQuery.fetchStatus, online) ? (
                     <ErrorState
                       compact
+                      announceOnMount
                       error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                       paused={providerQuery.fetchStatus === 'paused'}
                     />
@@ -2508,6 +2855,7 @@ export default function UsageScreen() {
                   providerQuery.error ? (
                     <ErrorState
                       compact
+                      announceOnMount
                       error={toApiError(providerQuery.error)}
                       onRetry={providerQuery.fetchStatus === 'paused' ? undefined : refresh}
                       busy={providerQuery.isFetching}
@@ -2530,7 +2878,7 @@ export default function UsageScreen() {
                     items={providerDisplay.items}
                     maxRows={BAR_LIMIT + 1}
                     accessibilityLabel={providerSectionTitle}
-                    rankedBy={providerDisplay.metric ?? 'spend'}
+                    rankedBy={providerRankedBy}
                     formatValue={providerFormatValue}
                     formatDetail={providerFormatDetail}
                   />
@@ -2553,8 +2901,13 @@ export default function UsageScreen() {
                   keyShowFrozen || keyQuery.isPlaceholderData
                     ? 'Previous window'
                     : keyShowRequestedScope
-                      ? timeRange.label
+                      ? timeRange.shortLabel
                       : undefined
+                }
+                spokenScope={
+                  !keyShowFrozen && !keyQuery.isPlaceholderData && keyShowRequestedScope
+                    ? timeRange.label
+                    : undefined
                 }
               />
               {keyFailureNotice}
@@ -2562,9 +2915,9 @@ export default function UsageScreen() {
                 <Text variant="caption" tone="tertiary">
                   All $0 · ranked by requests
                 </Text>
-              ) : !keySpendReported && keyBars.length > 0 ? (
+              ) : keyUnreportedCaption ? (
                 <Text variant="caption" tone="tertiary">
-                  Spend not reported — ranked by requests
+                  {keyUnreportedCaption}
                 </Text>
               ) : null}
               {columns.spend.length === 0 ? (
@@ -2577,6 +2930,7 @@ export default function UsageScreen() {
                 isOfflinePending(keyQuery.isPending, keyQuery.fetchStatus, online) ? (
                   <ErrorState
                     compact
+                    announceOnMount
                     error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                     paused={keyQuery.fetchStatus === 'paused'}
                   />
@@ -2587,6 +2941,7 @@ export default function UsageScreen() {
                 keyQuery.error ? (
                   <ErrorState
                     compact
+                    announceOnMount
                     error={toApiError(keyQuery.error)}
                     onRetry={keyQuery.fetchStatus === 'paused' ? undefined : refresh}
                     busy={keyQuery.isFetching}
@@ -2610,7 +2965,7 @@ export default function UsageScreen() {
                     items={keyDisplay.items}
                     maxRows={BAR_LIMIT + 1}
                     accessibilityLabel={keySectionTitle}
-                    rankedBy={keyDisplay.metric ?? 'spend'}
+                    rankedBy={keyRankedBy}
                     formatValue={keyFormatValue}
                     formatDetail={keyFormatDetail}
                   />
@@ -2668,11 +3023,13 @@ function DonutChartBox({
   colors,
   centerLabel,
   onPressItem,
+  isItemPressable,
 }: {
   items: readonly RankedItem[];
   colors: readonly string[];
   centerLabel: string;
   onPressItem: (key: string) => void;
+  isItemPressable?: (item: RankedItem) => boolean;
 }) {
   const [boxWidth, setBoxWidth] = useState(0);
   return (
@@ -2698,6 +3055,7 @@ function DonutChartBox({
           formatValue={formatMoney}
           legend
           onPressItem={onPressItem}
+          isItemPressable={isItemPressable}
           accessibilityHint="Opens the model detail page"
         />
       </View>
@@ -2885,8 +3243,11 @@ const styles = StyleSheet.create({
    * Requests/tokens promoted beside a demoted zero-spend hero. Wraps like
    * Overview's stat grid: at large Dynamic Type a 7-digit request count and
    * a compact token figure exceed one row, so each Stat yields to the next
-   * line instead of being pushed off the right padding. The 32pt gap is
-   * `theme.spacing.xxxl`, applied inline where the theme is in scope.
+   * line instead of being pushed off the right padding. The 16pt gap is
+   * `theme.spacing.lg` (Overview's stat-grid parity), applied inline where
+   * the theme is in scope: 47% + 47% + 16 fits a 328pt phone column
+   * (2×154+16=324), where the old 32pt gutter needed 533pt and stacked the
+   * pair on every phone.
    */
   promotedRow: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 8 },
   promotedStat: { flexBasis: '47%', flexGrow: 1, minWidth: 0 },

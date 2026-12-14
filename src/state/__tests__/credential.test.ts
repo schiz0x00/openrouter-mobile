@@ -15,6 +15,7 @@ import { onlineManager, QueryClient } from '@tanstack/react-query';
 
 import {
   CLIPBOARD_CLEAR_ERROR_MESSAGE,
+  isCredentialDisconnectInFlight,
   useCredentialPending,
   useCredentialStore,
   setQueryClient,
@@ -895,6 +896,57 @@ describe('vault read unavailable: hydrate/verify stay retryable, never disconnec
   });
 });
 
+describe('hydrate: the optimistic profile label is masked at the store boundary', () => {
+  it('masks a stored label that is the secret itself', async () => {
+    const route = stubKeyRoute();
+    // A legacy stored label carrying the raw key: the vault's run-only
+    // mask cannot catch it (no 64-hex run), so the store-boundary mask
+    // against the just-loaded secret is what keeps it out of the store.
+    await saveCredential(KEY_A, { label: KEY_A, tier: 'regular' as const, userId: 'user-a' });
+
+    const hydrating = useCredentialStore.getState().hydrate();
+    // Wait until the background verify probe is in flight: by then the
+    // optimistic connected profile is installed.
+    for (let i = 0; i < 20 && route.peek().length === 0; i += 1) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect(route.peek()).toHaveLength(1);
+    expect(useCredentialStore.getState().status).toBe('connected');
+    expect(useCredentialStore.getState().profile?.label).toBe('Key ••••aaaa');
+
+    route.drain().forEach((probe) =>
+      probe.succeed({
+        data: { label: 'renamed', is_management_key: false, creator_user_id: 'user-a' },
+      })
+    );
+    await hydrating;
+  });
+
+  it('masks a raw-hash label in the VaultReadUnavailable branch', async () => {
+    const rawHash = '0123456789abcdef'.repeat(4);
+    // Seeded directly (not via `saveCredential`) so no in-memory vault
+    // mirror answers the reads: the secret read fails once, the profile
+    // read succeeds, and hydrate settles connected+error from the stored
+    // profile — with its raw-hash label masked at the store boundary.
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    secure.__store.set('or.credential.v1', KEY_A);
+    await AsyncStorage.setItem(
+      'or.credentialProfile.v1',
+      JSON.stringify({ label: rawHash, tier: 'regular', userId: 'user-a' })
+    );
+    (SecureStore.getItemAsync as jest.Mock).mockImplementationOnce(() =>
+      Promise.reject(new Error('keystore locked'))
+    );
+
+    await useCredentialStore.getState().hydrate();
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('connected');
+    expect(state.profile?.label).toBe('Key ••••cdef');
+    expect(state.profile?.label).not.toContain(rawHash);
+  });
+});
+
 describe('verify: a settled checking error is pending (its screens gate on pending && error), and keeps its message', () => {
   it('maps a vault-read failure to a retryable Secure store error, not generic unknown copy', async () => {
     useCredentialStore.setState({ status: 'checking', profile: null, hydrated: true });
@@ -1156,7 +1208,7 @@ describe('disconnect: a failed keychain delete is not a clean disconnect', () =>
     expect(state.status).toBe('connected');
     expect(state.profile?.userId).toBe('user-a');
     expect(state.error?.message).toMatch(/could not be removed from this device/);
-    expect(state.error?.remedy).toMatch(/Delete all local data/);
+    expect(state.error?.remedy).toMatch(/Try Disconnect again first/);
     expect(state.error?.retryable).toBe(true);
   });
 
@@ -2058,26 +2110,25 @@ describe('visibility: a settled disconnect/rejection resets the previous account
     expect(await loadCredential()).toBe(KEY_B);
   });
 
-  it('disconnect resets with origin reset: it does not arm hasToggled', async () => {
+  it('disconnect resets with origin reset', async () => {
     await saveCredential(KEY_A, PROFILE_A);
     useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
-    // Primed directly (not via the user toggle, which would arm the flag
-    // itself): the programmatic reset must leave hasToggled false so a
-    // reset-origin save failure never reserves/announces like a user choice.
-    useAppVisibilityStore.setState({ hidden: true, hasToggled: false, saveFailedOrigin: null });
+    // Primed directly (not via the user toggle): the programmatic reset
+    // must stay silent — a reset-origin save failure must never announce
+    // like a user choice.
+    useAppVisibilityStore.setState({ hidden: true, saveFailedOrigin: null });
 
     await expect(useCredentialStore.getState().disconnect()).resolves.toBe(true);
 
     const visibility = useAppVisibilityStore.getState();
     expect(visibility.hidden).toBe(false);
-    expect(visibility.hasToggled).toBe(false);
   });
 
-  it('a verify rejection resets with origin reset: it does not arm hasToggled', async () => {
+  it('a verify rejection resets with origin reset', async () => {
     const route = stubKeyRoute();
     await saveCredential(KEY_A, PROFILE_A);
     useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
-    useAppVisibilityStore.setState({ hidden: true, hasToggled: false, saveFailedOrigin: null });
+    useAppVisibilityStore.setState({ hidden: true, saveFailedOrigin: null });
 
     const verifying = useCredentialStore.getState().verify();
     await route.settle();
@@ -2087,7 +2138,6 @@ describe('visibility: a settled disconnect/rejection resets the previous account
     expect(useCredentialStore.getState().status).toBe('invalid');
     const visibility = useAppVisibilityStore.getState();
     expect(visibility.hidden).toBe(false);
-    expect(visibility.hasToggled).toBe(false);
   });
 });
 
@@ -2162,6 +2212,40 @@ describe('revocation: disconnect/auth-failure claim and settle the write revocat
     await expect(verifying).resolves.toBe('failed');
 
     expect(useCredentialStore.getState().status).toBe('invalid');
+    const generation = currentCredentialWriteRevocation();
+    expect(generation).toBeGreaterThan(before);
+    expect(isCredentialWriteRevocationCurrent(generation)).toBe(true);
+  });
+
+  it('an auth-failure verify settles the revocation even when a throw lands between claim and settle', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+    useAppVisibilityStore.setState({ hidden: true, saveFailedOrigin: null });
+    const before = currentCredentialWriteRevocation();
+
+    // A throwing store subscriber: `verify()`'s auth-failure path calls
+    // `setHidden(false, { origin: 'reset' })` after claiming the revocation
+    // and before the old inline settles, so this throw lands exactly in the
+    // claim→settle window. (The vault's `clearCredential()`/`dropAccountCache()`
+    // never reject by contract, so the subscriber is the reachable throw.)
+    const unsubscribe = useAppVisibilityStore.subscribe((state, prevState) => {
+      if (prevState.hidden && !state.hidden) throw new Error('subscriber boom');
+    });
+
+    const verifying = useCredentialStore.getState().verify();
+    await route.settle();
+    route.drain().forEach((probe) => probe.rejectWith401());
+
+    try {
+      await expect(verifying).rejects.toThrow('subscriber boom');
+    } finally {
+      unsubscribe();
+    }
+
+    // Settled in the `finally`, not stranded active: a missed settle would
+    // leave `revocationActive` latched and abort every later credential
+    // write (key/BYOK/guardrail/budget) as cancelled until relaunch.
     const generation = currentCredentialWriteRevocation();
     expect(generation).toBeGreaterThan(before);
     expect(isCredentialWriteRevocationCurrent(generation)).toBe(true);
@@ -2306,7 +2390,7 @@ describe('disconnect: a failed keychain delete names the tier keys page', () => 
     await expect(useCredentialStore.getState().disconnect()).resolves.toBe(false);
 
     expect(useCredentialStore.getState().error?.remedy).toBe(
-      'Use Delete all local data in Settings, or revoke the key at openrouter.ai/settings/management-keys.'
+      'Try Disconnect again first. Revoking the key at openrouter.ai/settings/management-keys stops it working, but does not remove the copy stored here.'
     );
     expect(useCredentialStore.getState().error?.remedyUrl).toBe(MANAGEMENT_KEYS_URL);
   });
@@ -2319,9 +2403,28 @@ describe('disconnect: a failed keychain delete names the tier keys page', () => 
     await expect(useCredentialStore.getState().disconnect()).resolves.toBe(false);
 
     expect(useCredentialStore.getState().error?.remedy).toBe(
-      'Use Delete all local data in Settings, or revoke the key at openrouter.ai/settings/keys.'
+      'Try Disconnect again first. Revoking the key at openrouter.ai/settings/keys stops it working, but does not remove the copy stored here.'
     );
     expect(useCredentialStore.getState().error?.remedyUrl).toBe(KEYS_URL);
+  });
+
+  it('unknown tier names both pages with no link, instead of defaulting to the regular-keys page', async () => {
+    await saveCredential(KEY_A, PROFILE_A);
+    // No profile retained on this branch, so `get().profile?.tier` is
+    // `undefined`: the tier is genuinely unknown and neither page can be
+    // picked for it.
+    useCredentialStore.setState({ status: 'connected', profile: null });
+    (SecureStore.deleteItemAsync as jest.Mock).mockRejectedValue(new Error('keystore locked'));
+
+    await expect(useCredentialStore.getState().disconnect()).resolves.toBe(false);
+
+    const error = useCredentialStore.getState().error;
+    expect(error?.remedy).toBe(
+      'Try Disconnect again first. Revoking the key at openrouter.ai/settings/keys or openrouter.ai/settings/management-keys stops it working, but does not remove the copy stored here.'
+    );
+    // Mirroring `withUnauthorizedTierRemedy`'s null case: both destinations
+    // are named in prose and neither is offered as the one tappable link.
+    expect(error?.remedyUrl).toBeNull();
   });
 });
 
@@ -2898,6 +3001,41 @@ describe('disconnect in flight: verify yields instead of superseding it', () => 
     expect(useCredentialStore.getState().profile).toBeNull();
     expect(await loadCredential()).toBeNull();
   });
+
+  it('a concurrent disconnect joins the in-flight promise instead of claiming a new token', async () => {
+    const route = stubKeyRoute();
+    await saveCredential(KEY_A, PROFILE_A);
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: PROFILE_A,
+      hydrated: true,
+    });
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    const gate = defer<void>();
+    (SecureStore.deleteItemAsync as jest.Mock).mockImplementationOnce(async (k: string) => {
+      await gate.promise;
+      secure.__store.delete(k);
+    });
+    const first = useCredentialStore.getState().disconnect();
+    await route.settle();
+    expect(isCredentialDisconnectInFlight()).toBe(true);
+
+    // The second caller (another screen, a programmatic wipe) must join
+    // the first disconnect, not claim the newest token and turn the
+    // first caller's settle into a spurious failure.
+    const second = useCredentialStore.getState().disconnect();
+    expect(second).toBe(first);
+
+    gate.resolve();
+    await expect(first).resolves.toBe(true);
+    await expect(second).resolves.toBe(true);
+    expect(isCredentialDisconnectInFlight()).toBe(false);
+    (SecureStore.deleteItemAsync as jest.Mock).mockImplementation(async (k: string) => {
+      secure.__store.delete(k);
+    });
+    expect(useCredentialStore.getState().status).toBe('disconnected');
+    expect(await loadCredential()).toBeNull();
+  });
 });
 
 describe('verify recency: a future lastVerifiedAt is stale, not fresh', () => {
@@ -2981,6 +3119,39 @@ describe('disconnect: a failed secret capture is unverified, not a clean clipboa
     // over a clipboard still holding the deleted key.
     expect(state.error?.message).toBe(CLIPBOARD_CLEAR_ERROR_MESSAGE);
     expect(clipboardState.current).toBe(KEY_A);
+    resetClipboardSecretRegistry();
+  });
+
+  it('does not report failure when the capture failed but the pre-capture sweep already matched-and-blanked', async () => {
+    const secure = SecureStore as unknown as { __store: Map<string, string> };
+    (SecureStore.deleteItemAsync as jest.Mock).mockImplementation(async (k: string) => {
+      secure.__store.delete(k);
+    });
+    // The connected key is live on the clipboard under a registered
+    // secondary entry, and the vault read that would capture it keeps
+    // failing (prior-process copy: keychain holds A, no in-memory mirror).
+    secure.__store.set('or.credential.v1', KEY_A);
+    useCredentialStore.setState({ status: 'connected', profile: PROFILE_A, hydrated: true });
+    clipboardState.current = KEY_A;
+    rememberCopiedSecretSecondary(KEY_A);
+    (SecureStore.getItemAsync as jest.Mock).mockRejectedValue(new Error('keystore wedged'));
+
+    try {
+      await expect(useCredentialStore.getState().disconnect()).resolves.toBe(true);
+    } finally {
+      (SecureStore.getItemAsync as jest.Mock).mockImplementation(
+        async (k: string) => secure.__store.get(k) ?? null
+      );
+    }
+
+    const state = useCredentialStore.getState();
+    expect(state.status).toBe('disconnected');
+    // The pre-capture sweep matched-and-blanked the registered secret, so
+    // the clipboard provably held that one thing — and holds nothing now.
+    // The failed capture must not resurrect a "could not be cleared"
+    // verdict over a verifiably blank clipboard.
+    expect(clipboardState.current).toBe('');
+    expect(state.error).toBeNull();
     resetClipboardSecretRegistry();
   });
 });

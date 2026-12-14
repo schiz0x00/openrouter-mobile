@@ -195,6 +195,20 @@ let connectsInFlight = 0;
 let disconnectsInFlight = 0;
 
 /**
+ * The one in-flight `disconnect()` promise, or `null` when none is running.
+ * A second concurrent caller joins it (returns it verbatim) instead of
+ * claiming the newest supersession token and turning the first caller's
+ * settle into a spurious failure. Set at entry by the owning call, cleared
+ * in its `finally` only when it is still the recorded promise.
+ */
+let inFlightDisconnectPromise: Promise<boolean> | null = null;
+
+/** Whether a `disconnect()` is currently in flight (see the counter above). */
+export function isCredentialDisconnectInFlight(): boolean {
+  return disconnectsInFlight > 0;
+}
+
+/**
  * Drops every *account-scoped* cached response (public catalog/detail/icon
  * queries are preserved — see `isPublicCacheKey` below).
  *
@@ -580,7 +594,13 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         // first-check state screens render their ErrorState from.
         set({
           status: loadedProfile ? 'connected' : 'checking',
-          profile: loadedProfile,
+          // No secret was readable, so mask with an empty key: the
+          // unconditional raw-hash-run clause still strips a stored hash
+          // label, and store truth never carries one even before a verify
+          // can re-persist a masked label.
+          profile: loadedProfile
+            ? { ...loadedProfile, label: maskApiKeyLabel('', loadedProfile.label) }
+            : null,
           hydrated: true,
           invalidOrigin: null,
           isRevalidating: false,
@@ -623,9 +643,14 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // status moves to `invalid`. Without a profile there is nothing to start
     // from, and `checking` is the honest first state.
     if (profile) {
+      // Mask against the just-loaded secret at the store boundary: a
+      // stored label that *is* (or carries) the key must never reach the
+      // store verbatim, even though the vault parse already run-masks
+      // raw hashes — store truth should never carry a raw key/hash.
+      const maskedProfile = { ...profile, label: maskApiKeyLabel(secret, profile.label) };
       set({
         status: 'connected',
-        profile,
+        profile: maskedProfile,
         hydrated: true,
         invalidOrigin: null,
         isRevalidating: true,
@@ -926,6 +951,13 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     // belong on the management-keys page, not the inference-keys page). Null
     // until the tier is known, so an earlier failure stays tier-neutral.
     let probeTier: CredentialTier | null = null;
+    // Hoisted to this outer scope (only claimed on the auth-failure path in
+    // the catch below) so the `finally` can settle it on *every* exit —
+    // including a throw from `clearCredential()`, `dropAccountCache()` or a
+    // store subscriber between the claim and the old inline settles. A
+    // settle is generation-guarded, so settling here for a verify a newer
+    // operation has superseded is a no-op and cannot lift the newer claim.
+    let verifyRevocation: number | null = null;
     try {
       const secret = await loadCredential();
       if (superseded(mine)) return 'skipped';
@@ -1051,12 +1083,13 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         // only on this auth-failure path — never on ordinary probes or
         // transport failures): a retried write replaying the rejected key
         // under an older generation aborts on its next backoff tick instead
-        // of landing after the revocation. Every exit below settles it; a
+        // of landing after the revocation. Settled in the outer `finally`
+        // below, on every exit (a superseded return, the invalid settle, or
+        // a throw from the awaits/`setHidden` between claim and settle); a
         // settle for a superseded generation is a no-op.
-        const verifyRevocation = claimCredentialWriteRevocation();
+        verifyRevocation = claimCredentialWriteRevocation();
         await clearCredential();
         if (superseded(mine)) {
-          settleCredentialWriteRevocation(verifyRevocation);
           return 'skipped';
         }
         await dropAccountCache();
@@ -1065,7 +1098,6 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
         // the cache was being torn down would be described as 'invalid' by a
         // verify that no longer owns the credential.
         if (superseded(mine)) {
-          settleCredentialWriteRevocation(verifyRevocation);
           return 'skipped';
         }
         // The rejected key is gone, so the previous account's marketplace
@@ -1089,7 +1121,6 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
           epoch: get().epoch + 1,
           lastVerifiedAt: null,
         });
-        settleCredentialWriteRevocation(verifyRevocation);
       } else {
         // Transport failures are inconclusive, never 'invalid' (which means
         // rejected): without a profile return to 'checking' with the error
@@ -1105,6 +1136,16 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
       }
       return 'failed';
     } finally {
+      // Settle the auth-failure write revocation first, before the store
+      // write below: every exit must settle it — a superseded return, the
+      // invalid settle, or a throw from `clearCredential()` /
+      // `dropAccountCache()` / a store subscriber between the claim and the
+      // invalid settle — or `revocationActive` would stay latched for the
+      // life of the process and abort every later credential write. The
+      // generation guard makes a superseded verify's settle a no-op, so it
+      // cannot lift a newer claim. (This is `disconnect()`'s finally-settle
+      // contract, applied to the path that previously settled inline only.)
+      if (verifyRevocation !== null) settleCredentialWriteRevocation(verifyRevocation);
       // Only when this call still owns the store. A superseded verify that
       // cleared the flag would switch off the spinner belonging to the verify
       // that replaced it, which is the one case where leaving it set would be
@@ -1113,171 +1154,213 @@ export const useCredentialStore = create<CredentialState>((set, get) => ({
     }
   },
 
-  disconnect: async () => {
-    // Claimed synchronously, before the token below: `verify()` checks this
-    // counter before claiming, and no await intervenes, so no probe can
-    // slip between the two and supersede this disconnect.
-    disconnectsInFlight += 1;
-    // Claimed just below, settled in the `finally`: every exit (including a
-    // superseded abort or a throw) must settle, or a stuck active revocation
-    // would abort all future credential writes.
-    let revocation: number | null = null;
-    try {
-      // Disconnect claims the newest token so every verify/connect already in
-      // flight is invalidated — but a connect claimed *after* this disconnect
-      // started owns the credential from that moment. Ownership is therefore
-      // re-checked after every await below: if superseded, this disconnect
-      // aborts (the vault queue already ordered the newer connect's save after
-      // this disconnect's clear, so the new key survives — for a clear already
-      // claimed; the retry below re-checks before claiming a second one) and
-      // reports false.
-      const mine = claimEpoch();
-      // Revoke in-flight credential writes synchronously, before the
-      // `loadCredential()` capture await below: a retried write replaying
-      // the disconnected key under an older generation aborts on its next
-      // backoff tick instead of landing after the user tapped Disconnect.
-      revocation = claimCredentialWriteRevocation();
-      // Capture the connected secret *before* the delete, for the clipboard
-      // sweep below: a copy of this key made in an earlier process (or before
-      // any in-session registration existed) has no live registry entry to
-      // compare against, and the empty-registry path's `true` is no evidence
-      // the clipboard is clean — it never looked. Registering the captured
-      // secret after a successful delete gives `clearCopiedSecretNow()` a
-      // live entry to compare-then-clear, so a prior-process copy is cleared
-      // or honestly reported, never silently waved through. A *failed* read
-      // is tracked separately (`captureFailed`): it is inconclusive, not
-      // evidence of absence, and must not let the empty-registry path's
-      // `true` settle this disconnect as a clean clipboard (see the sweep
-      // verdict below). One retry before giving up — the read already waits
-      // on the mutation queue bounded, so a second attempt only spends that
-      // bound again in the wedged-keystore case it exists for.
-      let connectedSecret: string | null = null;
-      let captureFailed = false;
+  disconnect: () => {
+    // Join, don't re-enter: a second concurrent caller must not claim the
+    // newest supersession token (which would supersede the first caller's
+    // disconnect and turn its settle into a spurious `false`), so it
+    // returns the in-flight promise verbatim. The owner records its promise
+    // below and clears the slot in its `finally`, only if still its own.
+    if (inFlightDisconnectPromise !== null) return inFlightDisconnectPromise;
+    let promise: Promise<boolean> | null = null;
+    promise = (async (): Promise<boolean> => {
+      // Claimed synchronously, before the token below: `verify()` checks this
+      // counter before claiming, and no await intervenes, so no probe can
+      // slip between the two and supersede this disconnect.
+      disconnectsInFlight += 1;
+      // Claimed just below, settled in the `finally`: every exit (including a
+      // superseded abort or a throw) must settle, or a stuck active revocation
+      // would abort all future credential writes.
+      let revocation: number | null = null;
       try {
-        connectedSecret = await loadCredential();
-      } catch {
+        // Disconnect claims the newest token so every verify/connect already in
+        // flight is invalidated — but a connect claimed *after* this disconnect
+        // started owns the credential from that moment. Ownership is therefore
+        // re-checked after every await below: if superseded, this disconnect
+        // aborts (the vault queue already ordered the newer connect's save after
+        // this disconnect's clear, so the new key survives — for a clear already
+        // claimed; the retry below re-checks before claiming a second one) and
+        // reports false.
+        const mine = claimEpoch();
+        // Revoke in-flight credential writes synchronously, before the
+        // `loadCredential()` capture await below: a retried write replaying
+        // the disconnected key under an older generation aborts on its next
+        // backoff tick instead of landing after the user tapped Disconnect.
+        revocation = claimCredentialWriteRevocation();
+        // Capture the connected secret *before* the delete, for the clipboard
+        // sweep below: a copy of this key made in an earlier process (or before
+        // any in-session registration existed) has no live registry entry to
+        // compare against, and the empty-registry path's `true` is no evidence
+        // the clipboard is clean — it never looked. Registering the captured
+        // secret after a successful delete gives `clearCopiedSecretNow()` a
+        // live entry to compare-then-clear, so a prior-process copy is cleared
+        // or honestly reported, never silently waved through. A *failed* read
+        // is tracked separately (`captureFailed`): it is inconclusive, not
+        // evidence of absence, and must not let the empty-registry path's
+        // `true` settle this disconnect as a clean clipboard (see the sweep
+        // verdict below). One retry before giving up — the read already waits
+        // on the mutation queue bounded, so a second attempt only spends that
+        // bound again in the wedged-keystore case it exists for.
+        let connectedSecret: string | null = null;
+        let captureFailed = false;
         try {
           connectedSecret = await loadCredential();
         } catch {
-          captureFailed = true;
+          try {
+            connectedSecret = await loadCredential();
+          } catch {
+            captureFailed = true;
+          }
         }
-      }
-      // The capture awaited, so re-check ownership before claiming anything
-      // in the vault: a connect that landed during it has queued (or will
-      // queue) its save, and a clear claimed now — after that save was
-      // requested — would delete the just-connected credential while the
-      // store still describes it. Superseded: abort without touching the
-      // vault, exactly as the delete retry below re-checks before claiming.
-      if (superseded(mine)) return false;
-      // Credential first, clipboard last (matching the wipe's ordering): a hung
-      // clipboard call must never stand between the user and removing the key.
-      // One retry on a failed keychain delete before declaring failure — a
-      // single transient SecureStore throw must not strand the sign-out.
-      let keychainCleared = await clearCredential();
-      if (!keychainCleared) {
-        // Re-check *before* claiming the retry's vault generation. The queue
-        // guarantee above only holds for a clear already claimed: a connect
-        // that claimed (and queued) its save while this first delete was
-        // failing would be overtaken by a retry claimed now — the save would
-        // land, then the retry would delete the just-connected credential
-        // while the store still says 'connected'. Superseded: abort without
-        // the second delete.
+        // The capture awaited, so re-check ownership before claiming anything
+        // in the vault: a connect that landed during it has queued (or will
+        // queue) its save, and a clear claimed now — after that save was
+        // requested — would delete the just-connected credential while the
+        // store still describes it. Superseded: abort without touching the
+        // vault, exactly as the delete retry below re-checks before claiming.
         if (superseded(mine)) return false;
-        keychainCleared = await clearCredential();
-      }
-      if (superseded(mine)) return false;
-      if (!keychainCleared) {
-        // The secret may still be in the keychain: this is NOT a clean
-        // disconnect. Keep describing the still-stored credential, surface a
-        // retryable error, and leave the cache/navigation to the caller, who
-        // gates on this return value (and the error) exactly as the wipe gates
-        // on `keychainCleared`. Reporting 'disconnected' here silently
-        // reconnected the key at next launch.
-        const tier = get().profile?.tier;
+        // Credential first, clipboard last (matching the wipe's ordering): a hung
+        // clipboard call must never stand between the user and removing the key.
+        // One retry on a failed keychain delete before declaring failure — a
+        // single transient SecureStore throw must not strand the sign-out.
+        let keychainCleared = await clearCredential();
+        if (!keychainCleared) {
+          // Re-check *before* claiming the retry's vault generation. The queue
+          // guarantee above only holds for a clear already claimed: a connect
+          // that claimed (and queued) its save while this first delete was
+          // failing would be overtaken by a retry claimed now — the save would
+          // land, then the retry would delete the just-connected credential
+          // while the store still says 'connected'. Superseded: abort without
+          // the second delete.
+          if (superseded(mine)) return false;
+          keychainCleared = await clearCredential();
+        }
+        if (superseded(mine)) return false;
+        if (!keychainCleared) {
+          // The secret may still be in the keychain: this is NOT a clean
+          // disconnect. Keep describing the still-stored credential, surface a
+          // retryable error, and leave the cache/navigation to the caller, who
+          // gates on this return value (and the error) exactly as the wipe gates
+          // on `keychainCleared`. Reporting 'disconnected' here silently
+          // reconnected the key at next launch.
+          const tier = get().profile?.tier;
+          set({
+            error: new ApiError({
+              kind: 'unknown',
+              message:
+                'The key could not be removed from this device. It may still be stored here.',
+              // Retry-first: the Disconnect control is still live and this
+              // operation already spent its one retry, so trying Disconnect
+              // again is the obvious next step — it neither destroys other
+              // local data (as Delete all local data would, while running the
+              // same single keychain delete that just failed) nor leaves the
+              // local copy behind (as server-side revocation does). The
+              // revocation named second is honest about that limit: it stops
+              // the key working, it does not remove the stored copy.
+              // Tier-specific keys page when the tier is known (the retained
+              // profile is still in the store on this branch — it is not
+              // cleared here): a Management key is revoked under Management
+              // Keys, a regular key under API Keys, and the tappable link
+              // carries the same tier choice as the text. Tier unknown
+              // (`undefined` — no profile to read) names *both* pages with no
+              // link, mirroring `withUnauthorizedTierRemedy`'s null case,
+              // instead of silently defaulting to the regular-keys page.
+              remedy:
+                tier === 'management'
+                  ? 'Try Disconnect again first. Revoking the key at openrouter.ai/settings/management-keys stops it working, but does not remove the copy stored here.'
+                  : tier === 'regular'
+                    ? 'Try Disconnect again first. Revoking the key at openrouter.ai/settings/keys stops it working, but does not remove the copy stored here.'
+                    : 'Try Disconnect again first. Revoking the key at openrouter.ai/settings/keys or openrouter.ai/settings/management-keys stops it working, but does not remove the copy stored here.',
+              remedyUrl:
+                tier === 'management' ? MANAGEMENT_KEYS_URL : tier === 'regular' ? KEYS_URL : null,
+              retryable: true,
+            }),
+            // This disconnect claimed the supersession token, so an in-flight
+            // verify it interrupted will never clear the flag it set (its
+            // `finally` is ownership-guarded). Clearing it here — synchronously,
+            // right after the superseded check above, where no newer verify can
+            // own it yet — keeps every screen's busy spinner from sticking on
+            // until some later probe happens to run.
+            isRevalidating: false,
+          });
+          return false;
+        }
+        // Secondary slot, never the primary: a live primary registration is an
+        // earlier in-app copy with coverage of its own, and the sweep below
+        // compares both slots. Registration happens only on this
+        // keychain-cleared path — a failed delete retains the session above,
+        // and the still-connected key's clipboard copy is the user's to manage
+        // until a disconnect actually lands.
+        // Pre-capture sweep, AND-ed into the verdict below: it compares/clears
+        // while a live pasted-BYOK secondary registration (and its persisted
+        // comparator) is still the slot owner, before the capture registration
+        // evicts it. Without it, a first sweep that never actually compared
+        // could read clean against the evicted owner's comparator alone.
+        const preCaptureOutcome = await clearCopiedSecretNowDetailed().catch(
+          () => 'failed' as const
+        );
+        if (connectedSecret) rememberCopiedSecretSecondary(connectedSecret);
+        const sweepOutcome = await clearCopiedSecretNowDetailed().catch(() => 'failed' as const);
+        // A failed capture is unverified, not clean: with no captured secret
+        // and no live registration, the sweep's empty path reports 'none'
+        // without ever comparing, and the just-deleted key may still be
+        // pasteable. Force the honest error unless a sweep actually
+        // matched-and-blanked the copied secret — a wedged keystore must not
+        // false-alarm over a clipboard that provably no longer holds it. The
+        // pre-capture sweep counts for that excuse too: when it returns
+        // 'matched-cleared' it proved the clipboard held a registered secret
+        // and blanked it, and the clipboard holds at most one thing, so the
+        // un-captured connected key provably is not there either (the
+        // post-capture sweep then necessarily reads empty/mismatch, which
+        // must not resurrect the failure the first sweep already settled).
+        // Deliberately no re-capture after the delete: the mirror is
+        // synchronously dropped, so a post-delete `null` says nothing about
+        // the pre-delete clipboard.
+        const clipboardCleared =
+          preCaptureOutcome !== 'failed' &&
+          sweepOutcome !== 'failed' &&
+          !(
+            captureFailed &&
+            sweepOutcome !== 'matched-cleared' &&
+            preCaptureOutcome !== 'matched-cleared'
+          );
+        if (superseded(mine)) return false;
+        await dropAccountCache();
+        if (superseded(mine)) return false;
+        // The signed-out account's marketplace-hiding choice must not leak
+        // into the next account on this device. Placed after every
+        // supersession check: a superseded disconnect returns `false` above
+        // without touching a newer account's visibility choice.
+        useAppVisibilityStore.getState().setHidden(false, { origin: 'reset' });
         set({
-          error: new ApiError({
-            kind: 'unknown',
-            message: 'The key could not be removed from this device. It may still be stored here.',
-            // Tier-specific keys page (the retained profile is still in the
-            // store on this branch — it is not cleared here): a Management key
-            // is revoked under Management Keys, a regular key under API Keys.
-            // The tappable link carries the same tier choice as the text.
-            remedy:
-              tier === 'management'
-                ? 'Use Delete all local data in Settings, or revoke the key at openrouter.ai/settings/management-keys.'
-                : 'Use Delete all local data in Settings, or revoke the key at openrouter.ai/settings/keys.',
-            remedyUrl: tier === 'management' ? MANAGEMENT_KEYS_URL : KEYS_URL,
-            retryable: true,
-          }),
-          // This disconnect claimed the supersession token, so an in-flight
-          // verify it interrupted will never clear the flag it set (its
-          // `finally` is ownership-guarded). Clearing it here — synchronously,
-          // right after the superseded check above, where no newer verify can
-          // own it yet — keeps every screen's busy spinner from sticking on
-          // until some later probe happens to run.
+          status: 'disconnected',
+          profile: null,
+          // A disconnect is a settled vault read by definition — and it bumps
+          // `epoch`, which is what keeps a post-disconnect /connect mount from
+          // mistaking itself for a first run.
+          hydrated: true,
+          // Surface a failed clipboard clear via the store error rather than
+          // discarding it: disconnect has no other result channel, and a copied
+          // key left pasteable must not be silently reported as wiped.
+          error: clipboardCleared ? null : clipboardClearError(),
+          invalidOrigin: null,
           isRevalidating: false,
+          epoch: get().epoch + 1,
+          lastVerifiedAt: null,
         });
-        return false;
+        return true;
+      } finally {
+        // A settle for a superseded generation is a no-op, so settling here is
+        // safe on superseded returns too — and required: the newer claim owns
+        // the active flag now, and this stale settle must not lift it.
+        if (revocation !== null) settleCredentialWriteRevocation(revocation);
+        disconnectsInFlight -= 1;
+        // Owner-only clear: a stale settle must not drop a newer disconnect's
+        // recorded promise (joiners would then re-enter instead of joining).
+        if (inFlightDisconnectPromise === promise) inFlightDisconnectPromise = null;
       }
-      // Secondary slot, never the primary: a live primary registration is an
-      // earlier in-app copy with coverage of its own, and the sweep below
-      // compares both slots. Registration happens only on this
-      // keychain-cleared path — a failed delete retains the session above,
-      // and the still-connected key's clipboard copy is the user's to manage
-      // until a disconnect actually lands.
-      // Pre-capture sweep, AND-ed into the verdict below: it compares/clears
-      // while a live pasted-BYOK secondary registration (and its persisted
-      // comparator) is still the slot owner, before the capture registration
-      // evicts it. Without it, a first sweep that never actually compared
-      // could read clean against the evicted owner's comparator alone.
-      const preCaptureOutcome = await clearCopiedSecretNowDetailed().catch(() => 'failed' as const);
-      if (connectedSecret) rememberCopiedSecretSecondary(connectedSecret);
-      const sweepOutcome = await clearCopiedSecretNowDetailed().catch(() => 'failed' as const);
-      // A failed capture is unverified, not clean: with no captured secret
-      // and no live registration, the sweep's empty path reports 'none'
-      // without ever comparing, and the just-deleted key may still be
-      // pasteable. Force the honest error unless the sweep actually
-      // matched-and-blanked the copied secret — a wedged keystore must not
-      // false-alarm over a clipboard that provably no longer holds it.
-      // Deliberately no re-capture after the delete: the mirror is
-      // synchronously dropped, so a post-delete `null` says nothing about
-      // the pre-delete clipboard.
-      const clipboardCleared =
-        preCaptureOutcome !== 'failed' &&
-        sweepOutcome !== 'failed' &&
-        !(captureFailed && sweepOutcome !== 'matched-cleared');
-      if (superseded(mine)) return false;
-      await dropAccountCache();
-      if (superseded(mine)) return false;
-      // The signed-out account's marketplace-hiding choice must not leak
-      // into the next account on this device. Placed after every
-      // supersession check: a superseded disconnect returns `false` above
-      // without touching a newer account's visibility choice.
-      useAppVisibilityStore.getState().setHidden(false, { origin: 'reset' });
-      set({
-        status: 'disconnected',
-        profile: null,
-        // A disconnect is a settled vault read by definition — and it bumps
-        // `epoch`, which is what keeps a post-disconnect /connect mount from
-        // mistaking itself for a first run.
-        hydrated: true,
-        // Surface a failed clipboard clear via the store error rather than
-        // discarding it: disconnect has no other result channel, and a copied
-        // key left pasteable must not be silently reported as wiped.
-        error: clipboardCleared ? null : clipboardClearError(),
-        invalidOrigin: null,
-        isRevalidating: false,
-        epoch: get().epoch + 1,
-        lastVerifiedAt: null,
-      });
-      return true;
-    } finally {
-      // A settle for a superseded generation is a no-op, so settling here is
-      // safe on superseded returns too — and required: the newer claim owns
-      // the active flag now, and this stale settle must not lift it.
-      if (revocation !== null) settleCredentialWriteRevocation(revocation);
-      disconnectsInFlight -= 1;
-    }
+    })();
+    inFlightDisconnectPromise = promise;
+    return promise;
   },
 
   retryClipboardClear: async () => {
@@ -1350,12 +1433,16 @@ let pendingCrossTabAnnouncement: string | null = null;
 let crossTabAnnouncementVisibilityInstalled = false;
 
 /**
- * Speaks the settle announcement now, or — when this tab is hidden —
- * holds it for the next `visibilitychange` to visible. Speaking into a
- * background tab's live region nobody is listening to loses the news
- * entirely; the message is still true when the user returns.
+ * Claims the one settle announcement, then speaks it now — or, when this
+ * tab is hidden, holds it for the next `visibilitychange` to visible.
+ * Speaking into a background tab's live region nobody is listening to
+ * loses the news entirely; the message is still true when the user
+ * returns. Claim+defer in one export so every transport (the vault
+ * listener below, the root layout's receipt) dedupes onto the single
+ * token without each re-implementing the deferral.
  */
-function announceCrossTabSettle(message: string): void {
+export function announceCrossTabSettle(message: string): void {
+  if (!claimCrossTabSettleAnnouncement()) return;
   const doc = (
     globalThis as {
       document?: {
@@ -1416,7 +1503,7 @@ onCredentialClearedExternally(() => {
   // say so (once — see `claimCrossTabSettleAnnouncement`), deferred
   // while hidden, rather than leaving them on a silently unmounted
   // focused element.
-  if (hadSession && claimCrossTabSettleAnnouncement()) {
+  if (hadSession) {
     announceCrossTabSettle(CROSS_TAB_SETTLED_MESSAGE);
   }
   void dropAccountCache();

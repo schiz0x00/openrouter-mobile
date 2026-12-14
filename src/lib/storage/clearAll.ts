@@ -83,6 +83,7 @@ import {
   rememberCopiedSecretSecondary,
 } from './clipboardSecret';
 import { claimCredentialSupersession } from './credentialSupersession';
+import { whenAppVisibilityWritesSettled } from './preferences';
 import { clearPublicQueryCache } from './queryCache';
 import { suppressAppStorageWrites } from './storageWriteSuppression';
 import { clearCredential, loadCredential } from './vault';
@@ -386,9 +387,31 @@ export interface ClearAllResult {
  * @param queryClient The app's `QueryClient`. Omit it only in tests; without
  *   one, account data already in the cache survives and `ok` stays false.
  */
-export async function clearAllLocalData(
-  queryClient?: QueryCacheLike | null
-): Promise<ClearAllResult> {
+/**
+ * The wipe currently running, if any. A concurrent call joins it (returns
+ * the same promise) instead of running a second unconditional keychain
+ * clear plus follow-up disconnect — the mirror of `disconnect()`'s
+ * in-flight join in `state/credential.ts`, and for the same reason: a
+ * second caller must not re-claim the wipe/supersession generations and
+ * turn the first caller's settle into a spurious failure, nor delete
+ * under a credential a racing connect just installed. Settings-side refs
+ * already prevent UI double-entry; this closes programmatic and
+ * other-screen callers.
+ */
+let clearAllInFlight: Promise<ClearAllResult> | null = null;
+
+export function clearAllLocalData(queryClient?: QueryCacheLike | null): Promise<ClearAllResult> {
+  if (clearAllInFlight) return clearAllInFlight;
+  const run = runClearAllLocalData(queryClient);
+  clearAllInFlight = run;
+  const release = () => {
+    if (clearAllInFlight === run) clearAllInFlight = null;
+  };
+  void run.then(release, release);
+  return run;
+}
+
+async function runClearAllLocalData(queryClient?: QueryCacheLike | null): Promise<ClearAllResult> {
   const errors: string[] = [];
 
   // 0a. Claim the wipe generation before anything settles: a mutation
@@ -474,6 +497,15 @@ export async function clearAllLocalData(
   let keychainCleared = true;
   try {
     keychainCleared = await clearCredential();
+    // One retry before declaring failure, mirroring `disconnect()` in
+    // `state/credential.ts`: a single transient SecureStore failure must
+    // not strand the secret after every other surface has already been
+    // destroyed — Delete-all gets the same retry-first remedy disconnect
+    // now shows, instead of reporting "may still be on this device" over
+    // one refused delete.
+    if (!keychainCleared) {
+      keychainCleared = await clearCredential();
+    }
     if (!keychainCleared) {
       errors.push('The secure store refused the delete. The key may still be on this device.');
     }
@@ -529,6 +561,11 @@ export async function clearAllLocalData(
     // A failed capture is likewise a failure unless a sweep actually
     // matched-and-blanked the copied secret: with no captured secret, the
     // empty path reports 'none' without ever looking at the connected key.
+    // The pre-capture sweep counts for that excuse too (mirroring
+    // `disconnect()`): when it returns 'matched-cleared' it proved the
+    // clipboard held a registered secret and blanked it, and the clipboard
+    // holds at most one thing — now provably blank — so the un-captured
+    // connected key cannot still be there.
     const outcomeBeforeCapture = await clearCopiedSecretNowDetailed().catch(
       () => 'failed' as const
     );
@@ -537,7 +574,9 @@ export async function clearAllLocalData(
     if (
       outcomeBeforeCapture === 'failed' ||
       outcomeAfterCapture === 'failed' ||
-      (captureFailed && outcomeAfterCapture !== 'matched-cleared')
+      (captureFailed &&
+        outcomeAfterCapture !== 'matched-cleared' &&
+        outcomeBeforeCapture !== 'matched-cleared')
     ) {
       errors.push('A copied key could not be cleared from the clipboard.');
     }
@@ -703,6 +742,27 @@ async function removeAppStorage(errors: string[], baseline: StorageInventory): P
   const targets = [...targetSet].filter(
     (key) => key.startsWith(STORAGE_NAMESPACE) || PERSISTED_STORAGE_KEYS.includes(key)
   );
+
+  // Drain in-flight app-visibility writes before the sweep: suppression
+  // (step 0c) refuses *new* writes at their writers, and queued callbacks
+  // re-check it when they run — but a raw `setItem` that already passed its
+  // callback check before suppression was claimed can still be in flight
+  // here, and landing after `multiRemove` would resurrect
+  // `or.appVisibility.v1` on a store this wipe reports clean. The drain is
+  // the tail settled at call time (no new writes start during it:
+  // suppression is already set, and queued callbacks remain
+  // suppression-skipped), bounded by the same 5s pattern as every other
+  // store call in the wipe — on timeout the failure is reported in the
+  // existing style and the sweep proceeds.
+  try {
+    await withStorageTimeout(whenAppVisibilityWritesSettled());
+  } catch (err) {
+    errors.push(
+      err instanceof StorageTimeoutError
+        ? 'Could not remove stored app data in time. It may still be on this device.'
+        : describe('Could not remove stored app data', err)
+    );
+  }
 
   if (targets.length > 0) {
     try {

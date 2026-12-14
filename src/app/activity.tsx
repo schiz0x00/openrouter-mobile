@@ -37,6 +37,7 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from '
 import { TextInput, View } from 'react-native';
 
 import { RankedBars } from '../components/charts';
+import { isPressableModelKey } from '../components/charts/DonutChart';
 import { VendorLogo } from '../components/VendorLogo';
 import { FreshnessNote } from '../components/FreshnessNote';
 import { ManagementGate } from '../components/ManagementGate';
@@ -71,16 +72,11 @@ import { Icon } from '../components/ui/Icon';
 import { ApiError, toApiError } from '../lib/api/errors';
 import { validGenerationId, type ActivityItem } from '../lib/api/schemas';
 import type { RankedItem } from '../lib/analytics/series';
-import { summarizeActivity, validCalendarDay } from '../lib/analytics/summary';
+import { saturatedAdd, summarizeActivity, validCalendarDay } from '../lib/analytics/summary';
 import { formatDayLabel, formatLastUpdated } from '../lib/format/dates';
 import { formatInteger, formatMoney, formatPercent, formatTokens } from '../lib/format/numbers';
-import {
-  useActivity,
-  useGeneration,
-  useProviderIcons,
-  useProviderIconsUpdatedAt,
-} from '../hooks/queries';
-import { useIsOnline } from '../hooks/useTabWarm';
+import { useActivity, useGeneration, useProviderIconsWithMeta } from '../hooks/queries';
+import { useIsAppActive, useIsOnline, useTabFocused } from '../hooks/useTabWarm';
 import { LOGS_URL as LOGS } from '../lib/api/capabilities';
 import { openExternalOrSay } from '../lib/external';
 import {
@@ -109,7 +105,11 @@ export default function ActivityScreen() {
   const credentialPending = useCredentialPending();
   const credentialStatus = useCredentialStore((s) => s.status);
   const credentialError = useCredentialStore((s) => s.error);
-  const credentialVerifying = useCredentialStore((s) => s.isRevalidating);
+  // `isRevalidating` is deliberately NOT subscribed here: its only consumer
+  // is the checking+error retry's `busy`, and a root subscription re-rendered
+  // this whole screen twice on every foreground probe for a value the
+  // connected path never reads. `CredentialCheckingError` below subscribes
+  // locally instead (the Overview/Keys fix).
   const verifyCredential = useCredentialStore((s) => s.verify);
   const tier = useCredentialTier();
   const canReadActivity = useCan('activity.rollup');
@@ -141,14 +141,25 @@ export default function ActivityScreen() {
     );
   }, []);
   const canRefresh = connected && (canReadActivity || lookupRefreshState.present);
+  // Server `Retry-After` wait on the retained rollup error: the pull control
+  // disables until it expires (`Screen` owns the wake), and the handler
+  // below re-checks the deadline in code — on iOS `Screen` strips the
+  // native `RefreshControl.enabled`, so the in-handler gate is the layer
+  // that actually stops a pull inside the wait re-earning a fresh 429.
+  const refreshDisabledUntil = activityQuery.error
+    ? toApiError(activityQuery.error).retryAfterUntil
+    : undefined;
 
   return (
     <Screen
       testID="activity-screen"
+      refreshDisabledUntil={refreshDisabledUntil}
       onRefresh={
         canRefresh
           ? () => {
-              if (canReadActivity) void activityQuery.refetch();
+              const waiting =
+                refreshDisabledUntil !== undefined && Date.now() < refreshDisabledUntil;
+              if (canReadActivity && !waiting) void activityQuery.refetch();
               if (lookupRefreshState.present) lookupRefetchRef.current?.();
             }
           : undefined
@@ -179,13 +190,18 @@ export default function ActivityScreen() {
           renders its retry instead of a skeleton; a `checking` credential
           with no verdict yet keeps the skeleton instead of flashing the
           definitive disconnected headline. */}
+      <CredentialSettleAnnouncer
+        pending={!connected && (credentialPending || credentialStatus === 'checking')}
+        copy={
+          !connected && credentialStatus !== 'checking' && !credentialPending
+            ? credentialStatus === 'invalid'
+              ? `${NO_KEY_HEADLINES.invalid}. OpenRouter did not accept the stored key. Connect a different key to look up a request; the 30-day rollup needs a Management key.`
+              : `${NO_KEY_HEADLINES.disconnected}. Connect a key to look up a request. Reading the 30-day rollup needs a Management key.`
+            : null
+        }
+      />
       {!connected && credentialStatus === 'checking' && credentialError ? (
-        <ErrorState
-          announceOnMount
-          error={credentialError}
-          onRetry={() => void verifyCredential()}
-          busy={credentialVerifying}
-        />
+        <CredentialCheckingError error={credentialError} onRetry={() => void verifyCredential()} />
       ) : !connected && (credentialPending || credentialStatus === 'checking') ? (
         <SkeletonList rows={4} />
       ) : connected ? (
@@ -194,8 +210,9 @@ export default function ActivityScreen() {
         // explaining the missing rollup follows below it.
         canReadActivity ? (
           <>
-            <RollupSection query={activityQuery} enabled={canReadActivity} />
+            <RollupSection key="rollup" query={activityQuery} enabled={canReadActivity} />
             <LookupSection
+              key="lookup"
               onRegisterRefetch={registerLookupRefetch}
               onRefreshStateChange={reportLookupRefreshState}
             />
@@ -203,10 +220,11 @@ export default function ActivityScreen() {
         ) : (
           <>
             <LookupSection
+              key="lookup"
               onRegisterRefetch={registerLookupRefetch}
               onRefreshStateChange={reportLookupRefreshState}
             />
-            <RollupSection query={activityQuery} enabled={canReadActivity} />
+            <RollupSection key="rollup" query={activityQuery} enabled={canReadActivity} />
           </>
         )
       ) : (
@@ -235,6 +253,41 @@ export default function ActivityScreen() {
       </Text>
     </Screen>
   );
+}
+
+/**
+ * The checking+error retry, as a leaf owning the `isRevalidating`
+ * subscription: the root never reads it (the connected path ignores it),
+ * so subscribing at the root re-rendered the whole screen twice on every
+ * credential foreground probe. Here only this card re-renders.
+ */
+function CredentialCheckingError({ error, onRetry }: { error: ApiError; onRetry: () => void }) {
+  const busy = useCredentialStore((s) => s.isRevalidating);
+  return <ErrorState announceOnMount error={error} onRetry={onRetry} busy={busy} />;
+}
+
+/**
+ * Announces the credential-settle edge into `NoKeyState`: the labelled
+ * "Loading" pulse unmounts into a headline-only card with no live region,
+ * so a screen-reader user who opened the tab cold (or deep-linked in)
+ * heard the pulse vanish and got no verdict. Mounted already settled is
+ * silent (the ref seeds from the mount value — there was no pulse to
+ * replace); the pending→settled edge speaks once, gated on tab focus +
+ * app-active WITHOUT advancing the ref while inactive, so a settle made
+ * blurred/backgrounded announces exactly once on return (the house
+ * announcer pattern). Renders nothing.
+ */
+function CredentialSettleAnnouncer({ pending, copy }: { pending: boolean; copy: string | null }) {
+  const focused = useTabFocused();
+  const appActive = useIsAppActive();
+  const wasPendingRef = useRef(pending);
+  useEffect(() => {
+    if (!focused || !appActive) return;
+    const wasPending = wasPendingRef.current;
+    wasPendingRef.current = pending;
+    if (wasPending && !pending && copy) announce(copy);
+  }, [focused, appActive, pending, copy]);
+  return null;
 }
 
 /* ---------------------------------------------------------------- lookup -- */
@@ -315,15 +368,29 @@ const LookupSection = memo(function LookupSection({
   const { refetch } = query;
   const isFetching = query.isFetching;
 
+  // The lookup error's `Retry-After` deadline, captured by the registered
+  // pull-to-refresh fn below: the registration effect re-runs when the
+  // deadline changes, so the fn never gates on a stale wait.
+  const lookupRetryAfterUntil = query.isError ? toApiError(query.error).retryAfterUntil : undefined;
   useEffect(() => {
     if (!onRegisterRefetch) return;
-    const fn = () => void refetch();
+    const fn = () => {
+      // In-handler gate (the root `Screen` pattern): on iOS the native
+      // pull control's disabled state is stripped, so a pull inside the
+      // server's wait must not re-earn a fresh 429 here either.
+      if (lookupRetryAfterUntil !== undefined && Date.now() < lookupRetryAfterUntil) return;
+      void refetch();
+    };
     onRegisterRefetch(fn);
     return () => onRegisterRefetch(null);
-  }, [onRegisterRefetch, refetch]);
+  }, [onRegisterRefetch, refetch, lookupRetryAfterUntil]);
   useEffect(() => {
-    onRefreshStateChange?.(lookup !== null, query.isFetching);
-  }, [onRefreshStateChange, lookup, query.isFetching]);
+    // Gated on `!isPending`, like the rollup term at the root: on a
+    // first-ever lookup the button's own spinner already answers the
+    // press, and reporting the raw fetch also lit the top RefreshLine /
+    // pull spinner for a fetch nobody pulled.
+    onRefreshStateChange?.(lookup !== null, query.isFetching && !query.isPending);
+  }, [onRefreshStateChange, lookup, query.isFetching, query.isPending]);
 
   const open = useCallback(
     (id: string, data: { id?: string | null } | undefined) => {
@@ -446,6 +513,16 @@ const LookupSection = memo(function LookupSection({
           );
           return;
         }
+        // Defense in depth: `extractGenerationId` truncates glued forms and
+        // `handleChange` already guards the store path, but a
+        // credential-shaped extraction must never reach the field or a
+        // lookup — belt-and-braces against future extraction changes.
+        if (looksLikeCredential(extracted)) {
+          setFormatError(
+            'That looks like an API key, not a generation id — nothing was pasted. Paste the gen-… id exactly as in the response header or Logs dashboard.'
+          );
+          return;
+        }
         if (extracted.length > GENERATION_ID_MAX_LENGTH) {
           setFormatError(
             `That gen-… id is longer than a generation id can be (max ${GENERATION_ID_MAX_LENGTH} characters). Paste the complete id exactly as in the response header or Logs dashboard.`
@@ -478,6 +555,16 @@ const LookupSection = memo(function LookupSection({
       // it" is a server answer, and this is not a server question).
       setFormatError(
         'That does not contain a gen-… id. Paste the id exactly as in the response header or Logs dashboard.'
+      );
+      return;
+    }
+    // Defense in depth: `extractGenerationId` truncates glued forms and the
+    // field's change handler already guards the store path, but a
+    // credential-shaped extraction must never reach `setInput`/`setLookup`
+    // — belt-and-braces against future extraction changes.
+    if (looksLikeCredential(extracted)) {
+      setFormatError(
+        'That looks like an API key, not a generation id — nothing was looked up. Paste the gen-… id exactly as in the response header or Logs dashboard.'
       );
       return;
     }
@@ -546,12 +633,13 @@ const LookupSection = memo(function LookupSection({
       <SectionHeader title="Look up a request" />
       <Surface level="base" padding={theme.spacing.lg}>
         <Text variant="caption" tone="secondary">
-          Enter a gen-… id — from a completion stream or header, or the Logs dashboard.
+          Enter a gen-… id — from a completion response or header, or the Logs dashboard.
         </Text>
         <Disclosure title="Where the id appears">
           <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.xs }}>
-            The same id is on every chunk of a chat completion (present on the first one), in the
-            X-Generation-Id response header, and in the body of /generation.
+            The id is in the `id` field of the completion response body and in the X-Generation-Id
+            response header, whether the response was streamed or not. In a stream it repeats on
+            every chunk. It is also shown for each request in the Logs dashboard.
           </Text>
         </Disclosure>
 
@@ -619,30 +707,58 @@ const LookupSection = memo(function LookupSection({
           />
         </View>
 
-        {lookup && query.isError ? (
-          <View style={{ marginTop: theme.spacing.lg }}>
-            <ErrorState
-              announceOnMount
-              compact
-              align="start"
-              error={toApiError(query.error)}
-              onRetry={() => void query.refetch()}
-              busy={query.isFetching}
-              paused={query.fetchStatus === 'paused'}
-            />
-            <Text variant="micro" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
-              {[
-                'not_found',
-                'forbidden',
-                'forbidden_management_key',
-                'unauthorized',
-                'bad_request',
-              ].includes(toApiError(query.error).kind)
-                ? 'Nothing was opened. The id was not found, or this key cannot see it.'
-                : 'Nothing was opened.'}
-            </Text>
-          </View>
-        ) : null}
+        {lookup && query.isError
+          ? (() => {
+              const rawError = toApiError(query.error);
+              // `GET /generation` is readable by BOTH key classes
+              // (`capabilities.ts` lists `generation.detail` for regular and
+              // management keys), so the shared `forbidden_management_key`
+              // headline/remedy ("create a Management key") is false advice
+              // here for a regular key and nonsense for a management key that
+              // already has one — the generation screen's `GenerationErrorCard`
+              // documents and avoids exactly this trap. Rebuild that one kind
+              // as a plain cannot-see-it error with the remedy suppressed
+              // (`remedy: null` survives the kind default), keeping its
+              // retry/wait behaviour; every other kind renders as classified.
+              const displayError =
+                rawError.kind === 'forbidden_management_key'
+                  ? new ApiError({
+                      kind: 'forbidden',
+                      status: rawError.status,
+                      code: rawError.code,
+                      message: 'This key cannot see this request.',
+                      remedy: null,
+                      remedyUrl: null,
+                      retryable: rawError.retryable,
+                      retryAfterUntil: rawError.retryAfterUntil,
+                    })
+                  : rawError;
+              const microcopy =
+                rawError.kind === 'bad_request'
+                  ? 'Nothing was opened. OpenRouter rejected the request — check the id was copied exactly and try again.'
+                  : ['not_found', 'forbidden', 'forbidden_management_key', 'unauthorized'].includes(
+                        rawError.kind
+                      )
+                    ? 'Nothing was opened. The id was not found, or this key cannot see it.'
+                    : 'Nothing was opened.';
+              return (
+                <View style={{ marginTop: theme.spacing.lg }}>
+                  <ErrorState
+                    announceOnMount
+                    compact
+                    align="start"
+                    error={displayError}
+                    onRetry={() => void query.refetch()}
+                    busy={query.isFetching}
+                    paused={query.fetchStatus === 'paused'}
+                  />
+                  <Text variant="micro" tone="tertiary" style={{ marginTop: theme.spacing.sm }}>
+                    {microcopy}
+                  </Text>
+                </View>
+              );
+            })()
+          : null}
 
         {/* Submitted while offline: the query is paused, not failed, and
           will run on reconnect (TanStack resumes paused queries). Say so
@@ -749,6 +865,14 @@ function revalueActivityBars(bars: readonly RankedItem[]): {
   };
 }
 const ROLLUP_WINDOW = 'over the last 30 completed days';
+
+/**
+ * Screen-local sums use `saturatedAdd` from `lib/analytics/summary`
+ * (the same saturating arithmetic `summarizeActivity` applies to every
+ * hero/bar figure): two max-magnitude finite rows (`1e308` + `1e308`)
+ * overflow a plain `+=` to `Infinity`, which every formatter dashes —
+ * reading as "not reported" for a figure that very much was.
+ */
 
 interface DayBucket {
   date: string;
@@ -858,7 +982,7 @@ const RollupPendingSkeleton = memo(function RollupPendingSkeleton() {
   );
 });
 
-function RollupSection({
+function RollupSectionImpl({
   enabled,
   query,
 }: {
@@ -868,8 +992,14 @@ function RollupSection({
   const theme = useTheme();
   const router = useRouter();
   const online = useIsOnline();
-  const providerIcons = useProviderIcons(enabled);
-  const providerIconsUpdatedAt = useProviderIconsUpdatedAt(enabled);
+  const tabFocused = useTabFocused();
+  const appActive = useIsAppActive();
+  // One observer for icons + stamp + error (the `useProviderIconsWithMeta`
+  // prescription in `hooks/queries`): the former `useProviderIcons` +
+  // `useProviderIconsUpdatedAt` pair registered two tab-return refetches
+  // that raced and cancelled each other after the icons went stale.
+  const { icons: providerIcons, dataUpdatedAt: providerIconsUpdatedAt } =
+    useProviderIconsWithMeta(enabled);
 
   const rows = useMemo<ActivityItem[]>(() => query.data ?? [], [query.data]);
   const summary = useMemo(() => summarizeActivity(rows), [rows]);
@@ -886,6 +1016,12 @@ function RollupSection({
   const settledEmpty = summary.isEmpty && query.data !== undefined;
   const emptyIsStale = query.isError || query.fetchStatus === 'paused';
   useEffect(() => {
+    // Focus/active gated WITHOUT advancing `wasPendingRef` while inactive
+    // (every house announcer): this tab stays mounted while blurred, so an
+    // ungated settle spoke over the focused tab — and a settle in the
+    // background fired into the void with the ref already advanced, staying
+    // silent on return. Deferred, it speaks exactly once on return.
+    if (!tabFocused || !appActive) return;
     const wasPending = wasPendingRef.current;
     wasPendingRef.current = query.isPending;
     if (wasPending && !query.isPending && settledEmpty) {
@@ -895,7 +1031,7 @@ function RollupSection({
           : "No activity in the last 30 days. Covers the last 30 completed UTC days — today's requests show up tomorrow."
       );
     }
-  }, [query.isPending, settledEmpty, emptyIsStale]);
+  }, [tabFocused, appActive, query.isPending, settledEmpty, emptyIsStale]);
   const modelDisplay = useMemo(() => revalueActivityBars(summary.topModels), [summary.topModels]);
   const providerDisplay = useMemo(
     () => revalueActivityBars(summary.topProviders),
@@ -948,9 +1084,12 @@ function RollupSection({
       bucket.rowCount += 1;
       if (row.usage == null) bucket.costReported = false;
       if (row.prompt_tokens == null || row.completion_tokens == null) bucket.tokensReported = false;
-      bucket.cost += row.usage ?? 0;
-      bucket.requests += row.requests ?? 0;
-      bucket.tokens += (row.prompt_tokens ?? 0) + (row.completion_tokens ?? 0);
+      bucket.cost = saturatedAdd(bucket.cost, row.usage ?? 0);
+      bucket.requests = saturatedAdd(bucket.requests, row.requests ?? 0);
+      bucket.tokens = saturatedAdd(
+        bucket.tokens,
+        saturatedAdd(row.prompt_tokens ?? 0, row.completion_tokens ?? 0)
+      );
       byDate.set(date, bucket);
     }
     return [...byDate.values()].sort((a, b) => {
@@ -990,7 +1129,14 @@ function RollupSection({
       // padded key must never route with its padding (or look pressable
       // here while the row predicate disagrees).
       const id = item.key.trim();
-      if (id === '__other__' || id === 'unknown' || !id.includes('/')) return;
+      // The strict shared predicate, not merely a slash (Overview's gate):
+      // it excludes the folded sentinels (`__other__`, `__rest__`, `unknown`)
+      // explicitly — `__rest__` was previously excluded only via the slash
+      // check — and rejects ids carrying a lone surrogate (or `%`, `#`,
+      // `?`, whitespace, dot segments) whose percent-encoding makes Expo
+      // Router's `encodeURIComponent` throw synchronously — an uncaught
+      // crash on every tap of that row.
+      if (!isPressableModelKey(id)) return;
       router.push({ pathname: '/model/[id]', params: { id } });
     },
     [router]
@@ -1003,8 +1149,14 @@ function RollupSection({
   // the model leading logo), mirroring Overview's top-models callbacks.
   const modelFormatValue = useCallback(
     (value: number) => {
-      if (modelDisplay.metric === 'tokens') return formatTokens(value);
-      if (modelDisplay.metric === 'requests') return formatInteger(value);
+      // Re-valued rows carry their unit in the value itself: pressable rows
+      // suppress `RankedBars`' summary, so without it a screen-reader user
+      // hears a bare "label, 1,234" under a heading that (pre-fix) still
+      // called the section spend.
+      if (modelDisplay.metric === 'tokens')
+        return `${formatTokens(value)} ${value === 1 ? 'token' : 'tokens'}`;
+      if (modelDisplay.metric === 'requests')
+        return `${formatInteger(value)} ${value === 1 ? 'request' : 'requests'}`;
       return formatMoney(value);
     },
     [modelDisplay.metric]
@@ -1047,14 +1199,21 @@ function RollupSection({
     },
     [providerIcons, providerIconsUpdatedAt]
   );
-  const isModelPressable = useCallback((item: RankedItem) => {
-    const id = item.key.trim();
-    return id !== '__other__' && id !== 'unknown' && id.includes('/');
-  }, []);
+  // The provider list carries no logos, but it sits directly under the
+  // model list on the same uncarded plane: reserving the same 20pt leading
+  // slot (+8pt margin inside `RankedBars`) keeps both label columns
+  // aligned instead of staggering by 28pt between sibling sections.
+  const renderProviderLeading = useCallback(() => <View style={{ width: 20, height: 20 }} />, []);
+  const isModelPressable = useCallback(
+    (item: RankedItem) => isPressableModelKey(item.key.trim()),
+    []
+  );
   const providerFormatValue = useCallback(
     (value: number) => {
-      if (providerDisplay.metric === 'tokens') return formatTokens(value);
-      if (providerDisplay.metric === 'requests') return formatInteger(value);
+      if (providerDisplay.metric === 'tokens')
+        return `${formatTokens(value)} ${value === 1 ? 'token' : 'tokens'}`;
+      if (providerDisplay.metric === 'requests')
+        return `${formatInteger(value)} ${value === 1 ? 'request' : 'requests'}`;
       return formatMoney(value);
     },
     [providerDisplay.metric]
@@ -1113,11 +1272,13 @@ function RollupSection({
         <FreshnessNote timestamp={query.dataUpdatedAt || null} suffix="" />
         {query.isError ? (
           <PartialNotice
+            announceOnMount
             failedCount={1}
             noun="refresh"
             onRetry={() => void query.refetch()}
             paused={query.fetchStatus === 'paused'}
             busy={query.isFetching}
+            disabledUntil={toApiError(query.error).retryAfterUntil}
           />
         ) : query.fetchStatus === 'paused' ? (
           <Text variant="caption" tone="secondary">
@@ -1162,11 +1323,13 @@ function RollupSection({
     <Section gap={theme.spacing.xl}>
       {query.isError && query.data !== undefined ? (
         <PartialNotice
+          announceOnMount
           failedCount={1}
           noun="refresh"
           onRetry={() => void query.refetch()}
           paused={query.fetchStatus === 'paused'}
           busy={query.isFetching}
+          disabledUntil={toApiError(query.error).retryAfterUntil}
         />
       ) : query.fetchStatus === 'paused' ? (
         <Text variant="caption" tone="secondary">
@@ -1174,8 +1337,8 @@ function RollupSection({
         </Text>
       ) : null}
       {/* The header FreshnessNote deliberately gets no `error` prop: the
-          PartialNotice above owns the failed refresh + retry, and stating
-          it again in the header announced one failure twice. */}
+        PartialNotice above owns the failed refresh + retry, and stating
+        it again in the header announced one failure twice. */}
       <View>
         <SectionHeader
           title="Last 30 completed days"
@@ -1285,11 +1448,15 @@ function RollupSection({
               label="Requests"
               value={formatInteger(summary.requests)}
               detail="All endpoints"
+              reserveValueLines
+              detailLines={4}
             />
             <StatGridItem
               style={cellStyleTopRight}
               label="Tokens"
               value={summary.totalTokens !== null ? formatTokens(summary.totalTokens) : '—'}
+              reserveValueLines
+              detailLines={4}
               detail={
                 summary.totalTokens !== null
                   ? summary.hasReasoning
@@ -1304,11 +1471,15 @@ function RollupSection({
               value={`${summary.activeDays}/30`}
               detail="Days with at least one request"
               reserveLabelLines
+              reserveValueLines
+              detailLines={4}
             />
             <StatGridItem
               style={{ width: '50%' as const }}
               label="Cost per request"
               reserveLabelLines
+              reserveValueLines
+              detailLines={4}
               value={formatMoney(anyUsageUnreported ? null : summary.costPerRequest)}
               detail={
                 anyUsageUnreported
@@ -1331,11 +1502,12 @@ function RollupSection({
            * metric does, so this row is the only place the app can show the
            * combined figure without pretending it came from one of them. It is
            * a divided row inside the same card — full width, below the grid —
-           * never another grid cell. Its `detailLines={4}` is raised only on
+           * never another grid cell. Its `detailLines={6}` is raised only on
            * this Stat (the default is 2): the long caveat wraps past two lines
-           * on a narrow phone / at larger type, and the tail a 2-line cap drops
-           * is exactly the "estimated at market rates" qualifier that keeps the
-           * figure honest.
+           * on a narrow phone / at larger type — at 2x Dynamic Type on a
+           * 360dp phone the 117-char variant needs ~6 lines — and the tail a
+           * 2-line cap drops is exactly the "estimated at market rates"
+           * qualifier that keeps the figure honest.
            */}
           {summary.byokCost > 0 ? (
             <View
@@ -1354,7 +1526,7 @@ function RollupSection({
                     ? 'Billed to your provider, not OpenRouter · not reported for every row — reported rows only · estimated at market rates'
                     : 'Billed to your provider, not OpenRouter · estimated at market rates'
                 }
-                detailLines={4}
+                detailLines={6}
               />
             </View>
           ) : null}
@@ -1367,9 +1539,21 @@ function RollupSection({
             {[
               'Reasoning tokens are already counted inside completion tokens.',
               summary.byokCost > 0
-                ? anyUsageUnreported || anyByokUnreported
-                  ? `Spend above is OpenRouter credit only and may be incomplete: some rows did not report spend. Combined across both ledgers for reported rows (BYOK estimated at market rates) it is ${formatMoney(Math.min(Number.MAX_VALUE, summary.totalCost + summary.byokCost))}.`
-                  : `Spend above is OpenRouter credit only. Combined across both ledgers (BYOK estimated at market rates) it is ${formatMoney(Math.min(Number.MAX_VALUE, summary.totalCost + summary.byokCost))}.`
+                ? // Each ledger's incompleteness is named separately: the
+                  // credit hero is complete when usage was reported on
+                  // every row even if BYOK was not, and vice versa — the
+                  // old single "may be incomplete" sentence blamed the
+                  // wrong ledger. The combined figure is then honestly the
+                  // sum of the two reported subtotals (the reported rows of
+                  // the two ledgers need not be the same rows), saturated
+                  // two-sided so `-MAX + -MAX` cannot overflow to a dash.
+                  anyUsageUnreported && anyByokUnreported
+                  ? `Spend above is OpenRouter credit only and may be incomplete: some rows did not report credit spend. BYOK spend is also incomplete: some rows did not report BYOK spend. Combined across both ledgers (BYOK estimated at market rates) the sum of the two reported subtotals is ${formatMoney(saturatedAdd(summary.totalCost, summary.byokCost))}.`
+                  : anyUsageUnreported
+                    ? `Spend above is OpenRouter credit only and may be incomplete: some rows did not report credit spend. Combined across both ledgers (BYOK estimated at market rates) the sum of the two reported subtotals is ${formatMoney(saturatedAdd(summary.totalCost, summary.byokCost))}.`
+                    : anyByokUnreported
+                      ? `Spend above is OpenRouter credit only. BYOK spend is incomplete: some rows did not report BYOK spend. Combined across both ledgers (BYOK estimated at market rates) the sum of the two reported subtotals is ${formatMoney(saturatedAdd(summary.totalCost, summary.byokCost))}.`
+                      : `Spend above is OpenRouter credit only. Combined across both ledgers (BYOK estimated at market rates) it is ${formatMoney(saturatedAdd(summary.totalCost, summary.byokCost))}.`
                 : null,
               // A zero here means "unreported" (the 'unknown' sentinel is
               // excluded from the distinct counts), not "zero ran" — omit
@@ -1419,7 +1603,11 @@ function RollupSection({
       </View>
 
       <View>
-        <SectionHeader title="Spend by model" scope="30D" spokenScope="Last 30 days" />
+        <SectionHeader
+          title={`${modelDisplay.metric === 'tokens' ? 'Tokens' : modelDisplay.metric === 'requests' ? 'Requests' : 'Spend'} by model`}
+          scope="30D"
+          spokenScope="Last 30 days"
+        />
         {modelDisplay.metric ? (
           <Text variant="caption" tone="tertiary" style={{ marginBottom: theme.spacing.xs }}>
             {activitySpendFree
@@ -1429,8 +1617,9 @@ function RollupSection({
         ) : null}
         <RankedBars
           items={modelDisplay.items}
+          rankedBy={modelDisplay.metric ?? 'spend'}
           maxRows={ROLLUP_BAR_LIMIT + 1}
-          accessibilityLabel={`Spend by model, ${ROLLUP_WINDOW}${modelDisplay.metric ? `, ${activitySpendFree ? 'all $0, ' : ''}ranked by ${modelDisplay.metric}` : ''}`}
+          accessibilityLabel={`${modelDisplay.metric === 'tokens' ? 'Tokens' : modelDisplay.metric === 'requests' ? 'Requests' : 'Spend'} by model, ${ROLLUP_WINDOW}${modelDisplay.metric ? `, ${activitySpendFree ? 'all $0, ' : ''}ranked by ${modelDisplay.metric}` : ''}`}
           accessibilityHint="Opens the model detail page"
           formatValue={modelFormatValue}
           formatDetail={modelFormatDetail}
@@ -1441,7 +1630,11 @@ function RollupSection({
       </View>
 
       <View>
-        <SectionHeader title="Spend by provider" scope="30D" spokenScope="Last 30 days" />
+        <SectionHeader
+          title={`${providerDisplay.metric === 'tokens' ? 'Tokens' : providerDisplay.metric === 'requests' ? 'Requests' : 'Spend'} by provider`}
+          scope="30D"
+          spokenScope="Last 30 days"
+        />
         {providerDisplay.metric ? (
           <Text variant="caption" tone="tertiary" style={{ marginBottom: theme.spacing.xs }}>
             {activitySpendFree
@@ -1452,8 +1645,9 @@ function RollupSection({
         <RankedBars
           items={providerDisplay.items}
           rankedBy={providerDisplay.metric ?? 'spend'}
+          leading={renderProviderLeading}
           maxRows={ROLLUP_BAR_LIMIT + 1}
-          accessibilityLabel={`Spend by provider, ${ROLLUP_WINDOW}${providerDisplay.metric ? `, ${activitySpendFree ? 'all $0, ' : ''}ranked by ${providerDisplay.metric}` : ''}`}
+          accessibilityLabel={`${providerDisplay.metric === 'tokens' ? 'Tokens' : providerDisplay.metric === 'requests' ? 'Requests' : 'Spend'} by provider, ${ROLLUP_WINDOW}${providerDisplay.metric ? `, ${activitySpendFree ? 'all $0, ' : ''}ranked by ${providerDisplay.metric}` : ''}`}
           formatValue={providerFormatValue}
           formatDetail={providerFormatDetail}
         />
@@ -1461,6 +1655,26 @@ function RollupSection({
     </Section>
   );
 }
+
+/**
+ * `RollupSectionImpl` memoized on the consumed query slice only — never the
+ * whole query object's identity (fresh every root render, e.g. on each
+ * lookup fetch flip reported up for pull-to-refresh): a flip this section
+ * does not render from must not re-execute the whole rollup (hero formats,
+ * stat grid, day rows). Everything rendered derives from these fields
+ * (`data` is structurally shared, so an unchanged read keeps its ref).
+ */
+const RollupSection = memo(RollupSectionImpl, (prev, next) => {
+  return (
+    prev.enabled === next.enabled &&
+    prev.query.data === next.query.data &&
+    prev.query.error === next.query.error &&
+    prev.query.isPending === next.query.isPending &&
+    prev.query.isFetching === next.query.isFetching &&
+    prev.query.fetchStatus === next.query.fetchStatus &&
+    prev.query.dataUpdatedAt === next.query.dataUpdatedAt
+  );
+});
 
 /**
  * One By-day row, memoized on its primitive inputs so a parent re-render
@@ -1563,6 +1777,8 @@ function StatGridItem({
   detail,
   style,
   reserveLabelLines = false,
+  reserveValueLines = false,
+  detailLines,
 }: {
   label: string;
   value: string;
@@ -1570,10 +1786,23 @@ function StatGridItem({
   style?: React.ComponentProps<typeof View>['style'];
   /** Forwarded to `Stat`: bottom-row tiles share one value baseline. */
   reserveLabelLines?: boolean;
+  /** Forwarded to `Stat`: tiles reserve the two-line value block so a
+   * wrapped value cannot push one tile's detail below its row-mates'. */
+  reserveValueLines?: boolean;
+  /** Forwarded to `Stat`: detail cap (default 2) — grid details such as
+   * "Days with at least one request" need more at 2x Dynamic Type. */
+  detailLines?: number;
 }) {
   return (
     <View style={style}>
-      <Stat label={label} value={value} detail={detail} reserveLabelLines={reserveLabelLines} />
+      <Stat
+        label={label}
+        value={value}
+        detail={detail}
+        reserveLabelLines={reserveLabelLines}
+        reserveValueLines={reserveValueLines}
+        detailLines={detailLines}
+      />
     </View>
   );
 }

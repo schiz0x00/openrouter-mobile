@@ -32,7 +32,7 @@ import { Stack, router, usePathname } from 'expo-router';
 import Head from 'expo-router/head';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import {
   AccessibilityInfo,
   AppState,
@@ -55,7 +55,7 @@ import {
   useScreenCaptureProtection,
 } from '../lib/screenCapture';
 import { subscribeWipeGeneration } from '../lib/storage/clearAll';
-import { clearIfExpired } from '../lib/storage/clipboardSecret';
+import { clearIfExpired, scheduleStoredComparatorSweep } from '../lib/storage/clipboardSecret';
 import {
   clearPublicQueryCache,
   isPublicQueryKey,
@@ -66,7 +66,7 @@ import { suppressAppStorageWrites } from '../lib/storage/storageWriteSuppression
 import { primeVault } from '../lib/storage/vault';
 import { useAppVisibilityStore } from '../state/appVisibility';
 import {
-  claimCrossTabSettleAnnouncement,
+  announceCrossTabSettle,
   setQueryClient,
   useCredentialStore,
   type ConnectionStatus,
@@ -158,13 +158,102 @@ primeVault();
 // comparator) is still alive, then reload: the reload atomically clears the
 // rest of the frozen state; the fresh load starts with no credential and
 // `persisted` is false, so there is no reload loop.
+//
+// The sweep-first order exposes the frozen, fully-painted authenticated
+// tree for the sweep's whole duration (each clipboard op is bounded by a
+// multi-second deadline) — anyone with the unlocked device who presses
+// Back can read or photograph the balance/key screen that was frozen, and
+// the live in-memory key is usable again throughout. So the persisted
+// restore paints a synchronous opaque cover *before* any await: from the
+// first JS task that runs on restore, the account screen is hidden behind
+// a fixed, max-z-index, pointer-blocking layer in the theme ground
+// colour, and only then does the sweep run (under cover) and the reload
+// land in `finally`. The cover colour comes from the computed style of
+// the document roots (what the browser actually painted), falling back to
+// the theme token for the OS scheme when both compute transparent —
+// never a hardcoded hex here. The sweep-before-reload order itself is
+// kept: retained secondary clipboard candidates have no persisted
+// comparator, so only the still-frozen heap can clear them. (The browser
+// may present the frozen frame for the initial presentation before this
+// handler's task runs; eliminating the multi-second sweep window is the
+// achievable win from JS, and this handler now takes it.)
+export function paintBfcacheCover(): void {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  let background = '';
+  for (const el of [document.documentElement, document.body]) {
+    if (!el || typeof window.getComputedStyle !== 'function') continue;
+    let computed = '';
+    try {
+      computed = window.getComputedStyle(el).backgroundColor;
+    } catch {
+      computed = '';
+    }
+    if (computed && computed !== 'transparent' && computed !== 'rgba(0, 0, 0, 0)') {
+      background = computed;
+      break;
+    }
+  }
+  if (!background) {
+    let prefersDark = false;
+    try {
+      prefersDark =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-color-scheme: dark)').matches;
+    } catch {
+      prefersDark = false;
+    }
+    background = themes[prefersDark ? 'dark' : 'light'].colors.background;
+  }
+  let cover: HTMLElement;
+  try {
+    cover = document.createElement('div');
+  } catch {
+    return;
+  }
+  cover.setAttribute('aria-hidden', 'true');
+  cover.setAttribute('data-testid', 'bfcache-cover');
+  cover.style.position = 'fixed';
+  cover.style.top = '0';
+  cover.style.right = '0';
+  cover.style.bottom = '0';
+  cover.style.left = '0';
+  cover.style.zIndex = '2147483647';
+  cover.style.pointerEvents = 'auto';
+  cover.style.backgroundColor = background;
+  try {
+    (document.body ?? document.documentElement).appendChild(cover);
+  } catch {
+    // No live document root to paint into; the reload in the handler's
+    // `finally` still discards the frozen state.
+  }
+}
+
+export function handlePersistedPageshow(event: { persisted: boolean }): void {
+  if (!event.persisted) return;
+  // Synchronous, before the sweep's first await: this is the whole point —
+  // the frozen account tree must never sit painted and interactive while
+  // `clearIfExpired` performs its clipboard reads/writes.
+  paintBfcacheCover();
+  let sweep: Promise<unknown>;
+  try {
+    sweep = Promise.resolve(clearIfExpired());
+  } catch {
+    sweep = Promise.resolve();
+  }
+  void sweep
+    .catch(() => undefined)
+    .finally(() => {
+      try {
+        window.location.reload();
+      } catch {
+        // Navigation already in progress (or a host without reload);
+        // the cover stays painted over the frozen tree either way.
+      }
+    });
+}
+
 if (Platform.OS === 'web' && typeof window !== 'undefined') {
-  window.addEventListener('pageshow', (event) => {
-    if (!event.persisted) return;
-    void clearIfExpired()
-      .catch(() => undefined)
-      .finally(() => window.location.reload());
-  });
+  window.addEventListener('pageshow', handlePersistedPageshow);
 }
 
 let authProbeEpoch: number | null = null;
@@ -239,6 +328,20 @@ function publishCrossTabWipeOnce(kind: CrossTabWipeKind): void {
 }
 
 /**
+ * Deferred cross-tab settle announcement for the layout-receipt transport:
+ * delegates to `announceCrossTabSettle` in `state/credential.ts`, the one
+ * exported claim+defer helper both transports share. Claim first (the
+ * loser — vault listener or this receipt — stays silent), then speak now
+ * or hold for the next transition to visible while the tab is hidden, so
+ * winning the claim in a background tab never speaks it into an unheard
+ * live region and spends the token. The wipe/disconnect wording stays
+ * this receipt's own, passed through as the message.
+ */
+function announceCrossTabWipeSettle(message: string): void {
+  announceCrossTabSettle(message);
+}
+
+/**
  * Acts on another tab's wipe. Returns true only when this tab actually held
  * a credential to drop — a tab that never connected (or a stale sentinel
  * from before its own connection) has nothing to wipe and must not suppress
@@ -278,14 +381,17 @@ function handleCrossTabWipe(at: number, kind: CrossTabWipeKind = 'disconnect'): 
   // Speak the settle here only when this layout receipt is the path that
   // actually drops the session: the credential vault listener announces the
   // kind-neutral settle through the same claim token, so whichever transport
-  // lands first speaks and the other stays silent (no double-speak).
-  if (claimCrossTabSettleAnnouncement()) {
-    announce(
-      kind === 'wipe'
-        ? 'All local data was deleted in another tab. This tab is now disconnected.'
-        : 'Disconnected in another tab. This tab is now disconnected.'
-    );
-  }
+  // lands first speaks and the other stays silent (no double-speak). The
+  // claim+defer helper holds the announcement while this tab is hidden
+  // (the vault path's `visibilitychange` deferral), so winning the claim
+  // in a background tab no longer speaks it into an unheard live region
+  // and spends the token — the wipe/disconnect wording stays this
+  // receipt's own, via the message parameter.
+  announceCrossTabWipeSettle(
+    kind === 'wipe'
+      ? 'All local data was deleted in another tab. This tab is now disconnected.'
+      : 'Disconnected in another tab. This tab is now disconnected.'
+  );
   return true;
 }
 
@@ -479,12 +585,26 @@ export { acquireScreenCaptureProtection, useScreenCaptureProtection };
  * children) — palette and type come straight from `theme/tokens`, keyed
  * off the OS colour scheme. It hides the splash from its own mount effect,
  * so even a first-render throw cannot strand the launch screen. Recovery
- * is offered both ways: retry re-renders the tree as-is (right for a
- * transient throw), and "Back to Overview" first replaces the route with
- * `/` — navigation state lives outside this boundary — then retries, so a
- * throw pinned to one detail route does not have to be re-entered to
- * escape. The thrown error itself is never rendered: its message can
- * carry identifiers from the datum that threw.
+ * is offered both ways: retry re-renders the tree, and "Back to Overview"
+ * replaces the route with `/` — navigation state lives outside this
+ * boundary — immediately before retrying, so a throw pinned to one detail
+ * route does not have to be re-entered to escape. Both paths first
+ * *await* `clearPublicQueryCache()`: for the persisted-datum brick this
+ * boundary exists for, retrying against the still-restored catalog just
+ * rethrows into the same fallback (Overview reads that catalog too), and
+ * a fire-and-forget delete races the retry's rehydration — the deletion
+ * must land first. The copy says so honestly: the key in the keychain is
+ * untouched, but the saved public catalog is cleared (it re-downloads)
+ * and the throwing screen's in-progress state is discarded on remount —
+ * no blanket "everything else is untouched". The thrown error itself is
+ * never rendered: its message can carry identifiers from the datum that
+ * threw. On mount the fallback also moves assistive-technology focus to
+ * its heading (iOS) or announces the failure (Android/web) — the same
+ * platform split as the credential-invalid transition below — because
+ * the crash unmounts whatever held focus and a silent swap reads as
+ * "nothing happened" to a screen-reader user. The boundary instance
+ * persists across a retry, so a mount-once effect announces exactly once
+ * even when the retry rethrows.
  */
 /**
  * RN's `Pressable` state type declares only `pressed` upstream; the web
@@ -497,14 +617,44 @@ type ErrorBoundaryPressState = PressableStateCallbackType & {
   focused?: boolean;
 };
 
+/** Spoken on mount (Android/web) and landed on by focus (iOS) — see below. */
+const ERROR_BOUNDARY_ANNOUNCEMENT = 'Something went wrong. This screen couldn’t be shown.';
+
 export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<void> | void }) {
   const colorScheme = useColorScheme();
   const theme = themes[colorScheme === 'dark' ? 'dark' : 'light'];
+  // The heading `Text` is a genuine accessibility element, so iOS focus
+  // lands on it directly (the `connect` success-heading shape) — never a
+  // wrapper View, which is a silent no-op for `setAccessibilityFocus`.
+  const headingRef = useRef<ComponentRef<typeof Text>>(null);
 
   useEffect(() => {
     void SplashScreen.hideAsync().catch(() => {
       // Already hidden, or unsupported on this platform.
     });
+    // The throw unmounted whatever held assistive-technology focus and
+    // this fallback mounted in its place: move focus to the heading on
+    // iOS (VoiceOver speaks it on landing) or announce on Android/web —
+    // never both on one platform, which double-speaks. Mount-once: this
+    // boundary instance persists across retry, so a retry that rethrows
+    // does not re-announce.
+    if (Platform.OS === 'ios') {
+      try {
+        const node = headingRef.current ? findNodeHandle(headingRef.current) : null;
+        const target = node ?? headingRef.current;
+        if (target != null) {
+          AccessibilityInfo.setAccessibilityFocus(target as never);
+        } else {
+          announce(ERROR_BOUNDARY_ANNOUNCEMENT);
+        }
+      } catch {
+        // No native handle for the heading (a non-host element): speak
+        // the failure rather than leaving focus dropped at nowhere.
+        announce(ERROR_BOUNDARY_ANNOUNCEMENT);
+      }
+    } else {
+      announce(ERROR_BOUNDARY_ANNOUNCEMENT);
+    }
   }, []);
 
   // One-shot latch mirroring `+not-found`'s sole-CTA guard: a fast
@@ -540,19 +690,42 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
       // exactly where the user already is.
     }
   };
+  // Clear the persisted public catalog *before* retrying — awaited, never
+  // fire-and-forget: the disk deletion is async (deadline-bounded inside
+  // `clearPublicQueryCache`, so this cannot hang), and a synchronous retry
+  // could rehydrate the poisoned datum before the delete lands, racing
+  // the very brick being escaped. A failed/timed-out clear still proceeds
+  // to the retry: re-rendering is the best remaining move, and the
+  // boundary simply catches a rethrow. (Clearing also suppresses this
+  // process's catalog persist until a reconnect/relaunch — deliberate:
+  // the still-poisoned in-memory datum must not be re-written to disk
+  // behind the delete.)
+  const clearCacheThen = async (after: () => void): Promise<void> => {
+    try {
+      await clearPublicQueryCache();
+    } catch {
+      // Fall through to the retry below (see above).
+    }
+    after();
+  };
   const runRetry = () => {
     if (!armLatch()) return;
-    retryNow();
+    void clearCacheThen(retryNow);
   };
   const goHome = () => {
     if (!armLatch()) return;
-    try {
-      router.replace('/');
-    } catch {
-      // No navigation container to replace into (the tree itself is down);
-      // the retry below still re-renders whatever route is current.
-    }
-    retryNow();
+    // The route replacement stays adjacent to the retry, after the
+    // awaited clear: replacing first and retrying seconds later would
+    // let the route change paint underneath this still-mounted fallback.
+    void clearCacheThen(() => {
+      try {
+        router.replace('/');
+      } catch {
+        // No navigation container to replace into (the tree itself is down);
+        // the retry below still re-renders whatever route is current.
+      }
+      retryNow();
+    });
   };
 
   // Scrollable, centred by `flexGrow` rather than laid out centred in a
@@ -579,12 +752,20 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
         contentContainerStyle={{
           flexGrow: 1,
           justifyContent: 'center',
+          // The house 640pt cap (Screen's central arrangement): without
+          // it a tablet/desktop crash screen stretches one ~950px measure
+          // edge-to-edge from a 20pt gutter. Pixel-identical on phones.
+          width: '100%',
+          maxWidth: 640,
+          alignSelf: 'center',
           paddingHorizontal: theme.spacing.xl,
           paddingVertical: theme.spacing.xxxl,
           gap: theme.spacing.lg,
         }}
       >
         <Text
+          ref={headingRef}
+          testID="root-error-heading"
           accessibilityRole="header"
           style={{
             color: theme.colors.text,
@@ -602,8 +783,9 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
             lineHeight: theme.type.body.lineHeight,
           }}
         >
-          This screen couldn’t be shown. Try again, or head back to Overview — your key and
-          everything else in the app are untouched.
+          This screen couldn’t be shown. Try again, or head back to Overview. Your key stays stored
+          on this device, but the saved public catalog is cleared (it will download again) and
+          anything you were doing on this screen won’t be kept.
         </Text>
         <Pressable
           testID="root-error-retry"
@@ -1228,6 +1410,11 @@ function useForegroundVerification(): null {
       const onVisibilityChange = () => {
         if (!document.hidden) sweep();
       };
+      // Startup scheduling pass (#18 half 2): a fresh page load runs no
+      // visibility/focus sweep, so without this a stored comparator from a
+      // previous page load would never arm its deadline timer (or fire an
+      // already-expired sweep). No-op when no comparator is stored.
+      scheduleStoredComparatorSweep();
       document.addEventListener('visibilitychange', onVisibilityChange);
       window.addEventListener('focus', sweep);
       return () => {

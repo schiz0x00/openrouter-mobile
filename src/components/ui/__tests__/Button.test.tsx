@@ -120,6 +120,25 @@ const eitherSurfacePressedSunken = [
   themes.light.colors.surfacePressedSunken,
   themes.dark.colors.surfacePressedSunken,
 ];
+const eitherBorderStrong = [themes.light.colors.borderStrong, themes.dark.colors.borderStrong];
+/** The elevated-ground press step (dark borderStrong / light sunkenPressed). */
+const eitherElevatedPressed = [
+  themes.dark.colors.borderStrong,
+  themes.light.colors.surfacePressedSunken,
+];
+
+/** True when the tree holds a node hidden from AT subtree-wide. */
+function treeHasAtHiddenWrapper(node: unknown): boolean {
+  if (!node || typeof node !== 'object') return false;
+  const current = node as { props?: Record<string, unknown>; children?: unknown[] };
+  if (
+    current.props?.accessibilityElementsHidden === true &&
+    current.props?.importantForAccessibility === 'no-hide-descendants'
+  ) {
+    return true;
+  }
+  return (Array.isArray(current.children) ? current.children : []).some(treeHasAtHiddenWrapper);
+}
 
 /** Every `tintColor` in the rendered tree (the leading glyph's `SymbolView`). */
 function collectTints(root: unknown): unknown[] {
@@ -183,6 +202,21 @@ describe('Button loading state', () => {
       expect.objectContaining({ busy: true, disabled: true })
     );
     expect(treeHasActivityIndicator(root)).toBe(true);
+  });
+
+  it('hides the spinner from assistive tech — no unnamed web progressbar stop', async () => {
+    // On web RNW's ActivityIndicator is `role="progressbar"` with no
+    // accessible name: a stray nameless stop nested inside the button, on
+    // top of the busy state the Pressable already exposes. The leading
+    // slot wrapper must hide its subtree (native props + the web
+    // aria-hidden mirror via the spinner slot).
+    const { root } = await renderInTheme(<Button label="Re-verify key" loading testID="btn" />);
+    expect(treeHasActivityIndicator(root)).toBe(true);
+    expect(treeHasAtHiddenWrapper(root)).toBe(true);
+    // Busy is still conveyed by the button itself, not the spinner.
+    expect(screen.getByTestId('btn').props.accessibilityState).toEqual(
+      expect.objectContaining({ busy: true })
+    );
   });
 
   it('keeps the label when loading flips on', async () => {
@@ -748,7 +782,7 @@ describe('Button leading icon tone', () => {
             label="Cancel"
             variant="secondary"
             testID="btn"
-            leading={<Icon name="close" size={16} />}
+            leading={<Icon name="add" size={16} />}
           />
         )
       )[0]
@@ -761,7 +795,7 @@ describe('Button leading icon tone', () => {
         <Button
           label="Save cap"
           testID="btn"
-          leading={<Icon name="check" size={16} color="#123456" />}
+          leading={<Icon name="add" size={16} color="#123456" />}
         />
       )
     ).toEqual(['#123456']);
@@ -806,10 +840,13 @@ describe('IconButton disabled', () => {
     expect(button.props.hitSlop).toBe(4);
   });
 
+  // The tint pins below use `search` (a SymbolView glyph): unlabelled
+  // `close`/`check` now dispatch to static SVG strokes with no tintColor
+  // host for `collectTints` to observe.
   it('re-tones the glyph to textDisabled with no blanket opacity dim', async () => {
     const { root } = await renderInTheme(
       <IconButton label="Close" disabled testID="icon-btn" onPress={jest.fn()}>
-        <Icon name="close" size={18} />
+        <Icon name="search" size={18} />
       </IconButton>
     );
     const button = screen.getByTestId('icon-btn');
@@ -834,7 +871,7 @@ describe('IconButton disabled', () => {
   it('enabled IconButton keeps the glyph secondary tint', async () => {
     const { root } = await renderInTheme(
       <IconButton label="Close" testID="icon-btn" onPress={jest.fn()}>
-        <Icon name="close" size={18} />
+        <Icon name="search" size={18} />
       </IconButton>
     );
     const tints: unknown[] = [];
@@ -886,5 +923,69 @@ describe('IconButton pressed wash follows the enclosing surface level', () => {
     );
     const host = screen.getByTestId('icon-btn');
     expect(eitherPressed).toContain(flatPressableStyle(host, { pressed: true }).backgroundColor);
+  });
+
+  it('inside an elevated surface presses to the elevated step, not surfacePressed', async () => {
+    // The sheet Close case: `surfacePressed` is 1.02:1 (dark) against the
+    // `surfaceElevated` panel, so the wash vanished. Elevated steps out
+    // (dark borderStrong / light surfacePressedSunken), like elevated
+    // secondary Buttons.
+    await renderInTheme(<Surface level="elevated">{eyeButton}</Surface>);
+    const host = screen.getByTestId('icon-btn');
+    const pressed = flatPressableStyle(host, { pressed: true }).backgroundColor;
+    const hovered = flatPressableStyle(host, { pressed: false, hovered: true }).backgroundColor;
+    expect(eitherElevatedPressed).toContain(pressed);
+    expect(eitherPressed).not.toContain(pressed);
+    expect(hovered).toBe(pressed);
+  });
+});
+
+describe('Button on an elevated surface (sheet panel)', () => {
+  it('secondary rests on track with a borderStrong boundary and presses past it', async () => {
+    // The sheet Cancel case: resting `surfacePressed` measured 1.02:1
+    // (dark) / 1.15:1 (light) against `surfaceElevated` and secondary has
+    // no border — the block was fill-identical to the panel. Elevated
+    // secondary rests on `track`, gains the `borderStrong` hairline, and
+    // presses one further step out.
+    await renderInTheme(
+      <Surface level="elevated">
+        <Button label="Cancel" variant="secondary" testID="btn" onPress={jest.fn()} />
+      </Surface>
+    );
+    const host = screen.getByTestId('btn');
+    const resting = flatPressableStyle(host, { pressed: false });
+    const pressed = flatPressableStyle(host, { pressed: true }).backgroundColor;
+    const hovered = flatPressableStyle(host, { pressed: false, hovered: true }).backgroundColor;
+    expect(eitherTrack).toContain(resting.backgroundColor);
+    expect(eitherBorderStrong).toContain(resting.borderColor);
+    expect(eitherPressed).not.toContain(resting.backgroundColor);
+    expect(eitherElevatedPressed).toContain(pressed);
+    expect(pressed).not.toBe(resting.backgroundColor);
+    expect(hovered).toBe(pressed);
+  });
+
+  it('secondary outside an elevated surface keeps the borderless surfacePressed rest', async () => {
+    await renderInTheme(
+      <Button label="Cancel" variant="secondary" testID="btn" onPress={jest.fn()} />
+    );
+    const resting = flatPressableStyle(screen.getByTestId('btn'), { pressed: false });
+    expect(eitherPressed).toContain(resting.backgroundColor);
+    expect(resting.borderColor).toBeUndefined();
+  });
+
+  it('disabled on elevated keeps the surfacePressed fill (textDisabled clears 3:1 there) plus the border', async () => {
+    // The lighter elevated step drops `textDisabled` to 2.57:1 (dark), so
+    // disabled must not take it — it keeps `surfacePressed`, where the
+    // tokens pin 3.32:1 (dark) / 3.28:1 (light), and gets the border for
+    // its boundary instead.
+    await renderInTheme(
+      <Surface level="elevated">
+        <Button label="Cancel" variant="secondary" disabled testID="btn" onPress={jest.fn()} />
+      </Surface>
+    );
+    const resting = flatPressableStyle(screen.getByTestId('btn'), { pressed: false });
+    expect(eitherPressed).toContain(resting.backgroundColor);
+    expect(eitherBorderStrong).toContain(resting.borderColor);
+    expect(eitherDisabledInk).toContain(flatten(screen.getByText('Cancel') as never).color);
   });
 });

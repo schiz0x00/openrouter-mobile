@@ -56,6 +56,15 @@ export interface ToggleRowProps {
    */
   inset?: boolean;
   testID?: string;
+  /**
+   * Ref to the root Pressable (React 19 ref-as-prop), for callers that must
+   * move focus onto the switch after an inline recovery unmounts the control
+   * that had it — e.g. settings' visibility retry, whose successful read
+   * unmounts the pressed Try-again button and would otherwise drop
+   * screen-reader focus to the top of the screen (mirrors `Sheet`'s
+   * return-focus landing).
+   */
+  ref?: React.Ref<View>;
 }
 
 // BYOK's proven geometry, kept: 46×28 track, 22 thumb, 2pt track padding.
@@ -77,6 +86,7 @@ export function ToggleRow({
   disabled = false,
   inset = false,
   testID,
+  ref,
 }: ToggleRowProps) {
   const theme = useTheme();
   const reduceMotion = useReduceMotion();
@@ -89,10 +99,19 @@ export function ToggleRow({
   // no `inset` prop (key detail) gets the stronger fill.
   const surfaceLevel = useContext(SurfaceLevelContext);
   const groupDensity = useContext(GroupedDensityContext);
+  // Elevated grounds (sheets/menus, `surfaceElevated`) wash `surfacePressed`
+  // out almost entirely in dark (~1.02:1), so an elevated row takes the
+  // further-stepped fill: `borderStrong` in dark, `surfacePressedSunken` in
+  // light (where `borderStrong` is the elevated surface's own outline tone
+  // and would read as a border, not a press).
   const pressedFill =
-    inset || surfaceLevel === 'sunken' || groupDensity !== null
-      ? theme.colors.surfacePressedSunken
-      : theme.colors.surfacePressed;
+    surfaceLevel === 'elevated'
+      ? theme.name === 'dark'
+        ? theme.colors.borderStrong
+        : theme.colors.surfacePressedSunken
+      : inset || surfaceLevel === 'sunken' || groupDensity !== null
+        ? theme.colors.surfacePressedSunken
+        : theme.colors.surfacePressed;
   const progress = useSharedValue(value ? 1 : 0);
   // Seeded at the current value above, so scheduling `withTiming` to that
   // same target on mount/recycle/theme-flip is a full-duration no-op per
@@ -155,6 +174,7 @@ export function ToggleRow({
 
   return (
     <Pressable
+      ref={ref}
       testID={testID}
       disabled={disabled}
       onPress={() => {
@@ -199,11 +219,19 @@ export function ToggleRow({
           ...(inset ? { borderRadius: theme.radius.md } : null),
         },
         // Web keyboard focus: the accent outline `Button`/`ListRow` show, so
-        // the switch the keyboard lands on is visibly focused.
+        // the switch the keyboard lands on is visibly focused. The outline
+        // is inset (`outlineOffset: -2`, the `ListRow` precedent in
+        // `Controls.tsx`): this row renders inside `RowGroup` cards whose
+        // inner surface is `overflow: 'hidden'` (`GroupedList.tsx`), so an
+        // outside outline is clipped at the card bounds — the side bars
+        // vanish entirely (the row spans the full card width) and the
+        // first/last rows lose their outer bar, leaving a degraded
+        // two-bars ring. Inset, the ring stays whole inside the row box.
         focused && !disabled
           ? {
               outlineColor: theme.colors.accent,
               outlineWidth: 2,
+              outlineOffset: -2,
               outlineStyle: 'solid' as const,
             }
           : null,

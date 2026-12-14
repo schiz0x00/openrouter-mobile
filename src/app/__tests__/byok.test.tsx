@@ -1943,6 +1943,18 @@ describe('production-pass pins', () => {
     expect(result.queryByText('Workspace 101')).toBeNull();
     expect(result.queryByText(/Show more workspaces/)).toBeNull();
     expect(result.getByText('30 more — refine search.')).toBeTruthy();
+
+    // The caption is now followable (#3): a real workspace search filters
+    // the full roster before slicing, so row 101 is reachable and pickable
+    // (and announces checked on Android via `checked:selected`, #14).
+    await fireEvent.changeText(result.getByLabelText('Search workspaces'), 'Workspace 101');
+    await waitFor(() => expect(result.getByText('Workspace 101')).toBeTruthy());
+    await fireEvent.press(result.getByText('Workspace 101'));
+    await waitFor(() =>
+      expect(
+        result.getByRole('radio', { name: 'Workspace 101, workspace-101' }).props.accessibilityState
+      ).toMatchObject({ selected: true, checked: true })
+    );
   });
 
   it('renders the checking-error retry instead of the Management gate (#16)', async () => {
@@ -3101,5 +3113,524 @@ describe('gauntlet round 8 web pins (fix-1)', () => {
       preventDefault: jest.fn(),
     });
     await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
+  });
+});
+
+describe('gauntlet round 9 pins (fix-0)', () => {
+  const flat = (style: unknown): Record<string, unknown> =>
+    (StyleSheet.flatten(style as never) ?? {}) as Record<string, unknown>;
+
+  function refreshControlOf(result: ScreenResult) {
+    return (
+      result.getByTestId('byok-list').props as {
+        refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+      }
+    ).refreshControl;
+  }
+
+  it('gates the ordering heading and footnote on a list existing (#1)', async () => {
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('No provider credentials')).toBeTruthy());
+    expect(result.queryByText('Credentials by reported order')).toBeNull();
+    expect(result.queryByText(/Sorted by reported sort order/)).toBeNull();
+    // The settings button stays reachable from the empty state.
+    expect(result.getByText('Open BYOK settings')).toBeTruthy();
+  });
+
+  it('keeps the ordering chrome off the no-cache error state (#1)', async () => {
+    givenApiFailure(
+      'fetchByokCredentials',
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() =>
+      expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
+    );
+    expect(result.queryByText('Credentials by reported order')).toBeNull();
+    expect(result.queryByText(/Sorted by reported sort order/)).toBeNull();
+  });
+
+  it('drops the phantom flags gap and separates the Added line (#2)', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    // A plain credential has no flags: its flags row carries no bottom pad.
+    let plainPaddingBottom: unknown;
+    walk(result.root, (node) => {
+      if (!node.props?.style) return;
+      const style = flat(node.props.style);
+      if (style.gap === 6 && 'paddingBottom' in style) {
+        plainPaddingBottom = style.paddingBottom;
+      }
+    });
+    expect(plainPaddingBottom).toBe(0);
+    const addedStyle = flat(result.getByText(/Added /).props.style);
+    expect(Number(addedStyle.marginTop)).toBeGreaterThan(2);
+  });
+
+  it('words the shortfall qualifier grammatically in summary and pill labels (#4)', async () => {
+    givenApi({
+      fetchByokCredentials: {
+        data: [{ ...OPENAI, disabled: true }, ANTHROPIC],
+        totalCount: 40,
+      },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() =>
+      expect(
+        result.getByText(
+          '2 of 40 credentials · 2 providers shown · 1 disabled shown · 2 unrestricted shown'
+        )
+      ).toBeTruthy()
+    );
+    await waitFor(() => expect(result.getByText('OpenAI · 1')).toBeTruthy());
+    const labels = result.getAllByRole('radio').map((r) => r.props.accessibilityLabel);
+    expect(labels).toContain('All providers, 2 credentials shown, of 40 total');
+    expect(labels).toContain('OpenAI, 1 credential shown, of 40 total');
+    // TalkBack checked state rides alongside selected (#14).
+    const all = result.getByRole('radio', {
+      name: 'All providers, 2 credentials shown, of 40 total',
+    });
+    expect(all.props.accessibilityState).toMatchObject({ selected: true, checked: true });
+  });
+
+  it('caps the provider picker at 100 rows and names the remainder (#7)', async () => {
+    // Zero-padded names: the picker sorts by display name, so unpadded
+    // numbers would interleave ("Provider 101" beside "Provider 10").
+    const catalogue = Array.from({ length: 130 }, (_, index) => ({
+      slug: `p${String(index + 1).padStart(3, '0')}`,
+      name: `Provider ${String(index + 1).padStart(3, '0')}`,
+    }));
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: catalogue,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Add a credential'));
+    await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+    for (let page = 0; page < 4; page += 1) {
+      await fireEvent.press(result.getByText(/Show more providers/));
+    }
+    await waitFor(() => expect(result.getByText('Provider 100')).toBeTruthy());
+    expect(result.queryByText('Provider 101')).toBeNull();
+    expect(result.queryByText(/Show more providers/)).toBeNull();
+    expect(result.getByText('30 more — refine search.')).toBeTruthy();
+    // The provider picker has a real search, so the remainder is reachable.
+    await fireEvent.changeText(result.getByLabelText('Search providers'), 'Provider 129');
+    await waitFor(() => expect(result.getByText('Provider 129')).toBeTruthy());
+    expect(result.queryByText('Provider 100')).toBeNull();
+  });
+
+  it('stale-gates secondary refetches on pull-to-refresh (#8)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      fetchWorkspaces: [WORKSPACE],
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    (mockedOpenrouter.fetchProviders as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockClear();
+    await act(async () => {
+      refreshControlOf(result)?.props.onRefresh?.();
+    });
+    await waitFor(() => expect(refreshControlOf(result)?.props.refreshing).toBe(false));
+    // Both secondaries were fetched seconds ago — inside their staleTime,
+    // so the pull re-reads only the headline credentials.
+    expect(mockedOpenrouter.fetchProviders).not.toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it('refuses Load more while a pull-to-refresh is in flight (#10)', async () => {
+    let refreshPhase = false;
+    let resolveRefresh: (value: unknown) => void = () => {};
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }) => {
+        if (params?.offset) return { data: [ANTHROPIC], totalCount: 2 };
+        if (refreshPhase)
+          return new Promise((resolve) => {
+            resolveRefresh = resolve as (value: unknown) => void;
+          });
+        return { data: [OPENAI], totalCount: 2 };
+      }
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    refreshPhase = true;
+    const onRefresh = refreshControlOf(result)?.props.onRefresh;
+    await act(async () => {
+      onRefresh?.();
+    });
+    await waitFor(() =>
+      expect(result.getByLabelText('Load more credentials').props.accessibilityState).toMatchObject(
+        { disabled: true }
+      )
+    );
+    await fireEvent.press(result.getByText('Load more credentials'));
+    await act(async () => {
+      resolveRefresh({ data: [OPENAI], totalCount: 2 });
+    });
+    await waitFor(() => expect(refreshControlOf(result)?.props.refreshing).toBe(false));
+    // The mid-refresh Load more never appended its page past the refresh
+    // drop: no missing-middle gap, no stalled state.
+    expect(result.queryByText('CI runner')).toBeNull();
+    expect(result.getByText('Load more credentials')).toBeTruthy();
+  });
+
+  it('disables Delete on other rows while a toggle is in flight (#11)', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
+    (mockedOpenrouter.updateByokCredential as jest.Mock).mockImplementation(
+      () => new Promise(() => {})
+    );
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+    await fireEvent.press(result.getAllByText('Disable')[0] as never);
+    await waitFor(() =>
+      expect(result.getByLabelText(/Delete CI runner/).props.accessibilityState).toMatchObject({
+        disabled: true,
+      })
+    );
+  });
+
+  it('terminates the restore walk on a fully-duplicate page (#12)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
+        async (params?: { offset?: number }) =>
+          params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
+      );
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      await fireEvent.press(result.getByText('Load more credentials'));
+      await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+      givenApiFailure(
+        'updateByokCredential',
+        new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+      );
+      await fireEvent.press(result.getAllByText('Disable')[1] as never);
+      await waitFor(() => expect(result.queryByText('CI runner')).toBeNull());
+      // The server ignores offset and reports no total: every walk page is
+      // the already-known first page. The walk must stop, not loop.
+      (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(async () => ({
+        data: [{ ...OPENAI }],
+        totalCount: null,
+      }));
+      (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockClear();
+      await fireEvent.press(result.getByLabelText('Retry'));
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith(expect.stringContaining("Couldn't reload that credential"))
+      );
+      expect((mockedOpenrouter.fetchByokCredentials as jest.Mock).mock.calls.length).toBeLessThan(
+        5
+      );
+      // The failure + Retry survive for another attempt.
+      expect(result.getByLabelText('Retry')).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('expands a truncated two-long-id allowlist from the rendered line count (#0)', async () => {
+    const longA = 'google/gemini-2.5-flash-lite-preview-06-17';
+    const longB = 'google/gemini-2.5-flash-preview-06-17-extra-long';
+    givenApi({
+      fetchByokCredentials: {
+        data: [{ ...RESTRICTED, allowed_models: [longA, longB] }],
+        totalCount: 1,
+      },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    // Count-based gate alone shows no expander for a 2-item list...
+    expect(result.queryByText('Show all')).toBeNull();
+    // ...until layout reports the collapsed preview really truncated.
+    const preview = result.getByText(`${longA}, ${longB}`, { includeHiddenElements: true });
+    await fireEvent(preview as never, 'onTextLayout', {
+      nativeEvent: { lines: [{}, {}, {}] },
+    });
+    await waitFor(() => expect(result.getByText('Show all')).toBeTruthy());
+    await fireEvent.press(result.getByText('Show all'));
+    await waitFor(() => expect(result.getByText('Show less')).toBeTruthy());
+  });
+
+  it('focuses the workspace radiogroup on a workspace-required submit (#16)', async () => {
+    const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
+    try {
+      givenApi({
+        fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+        fetchProviders: PROVIDER_CATALOGUE,
+        fetchWorkspaces: [WORKSPACE],
+      });
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      await openCreateForm(result);
+      await typeSecret(result);
+      await waitFor(() =>
+        expect(
+          result.getByText('Global means every workspace on the account can use this key.')
+        ).toBeTruthy()
+      );
+      await fireEvent.press(result.getByLabelText('Workspace'));
+      await waitFor(() => expect(result.getByText('Alpha workspace')).toBeTruthy());
+      spy.mockClear();
+      await fireEvent.press(result.getByLabelText('Add credential'));
+      await waitFor(() => expect(result.getByText(/Choose the workspace/)).toBeTruthy());
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces the Keep-editing return from the discard confirmation (#17)', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({
+        fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+        fetchProviders: PROVIDER_CATALOGUE,
+      });
+      const result = await renderScreen(<ByokScreen />);
+      await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+      await openCreateForm(result);
+      await typeSecret(result);
+      await fireEvent.press(
+        result.getByTestId('byok-create-sheet-scrim', { includeHiddenElements: true })
+      );
+      await waitFor(() =>
+        expect(result.getByText('Discard changes to this credential?')).toBeTruthy()
+      );
+      spy.mockClear();
+      await fireEvent.press(result.getByText('Keep editing'));
+      await waitFor(() =>
+        expect(result.queryByText('Discard changes to this credential?')).toBeNull()
+      );
+      expect(spy).toHaveBeenCalledWith('Credential form');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('hints why Add is disabled when the secret is simply empty (#18)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    expect(result.getByLabelText('Add credential').props.accessibilityHint).toBe(
+      'Paste the provider key first'
+    );
+  });
+
+  it('gives the iOS clipboard hint a subject for the sync clause (#5)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    const hint = result.getByText(
+      /but the copy may sync to nearby devices via Universal Clipboard before then/,
+      {
+        includeHiddenElements: true,
+      }
+    );
+    expect(hint).toBeTruthy();
+    expect(
+      result.queryByText(/in about a minute, may sync/, { includeHiddenElements: true })
+    ).toBeNull();
+  });
+
+  it('registers the actual clipboard content for a segment paste (#20)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+      createByokCredential: ANTHROPIC,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    // A typed prefix, then a pasted segment: the field value is the
+    // concatenation, but the clipboard holds only the segment.
+    clipboardMock.getStringAsync.mockImplementation(async () => 'sk-secretsegment');
+    await fireEvent.changeText(result.getByTestId('byok-secret'), 'prefix-');
+    await fireEvent.changeText(result.getByTestId('byok-secret'), 'prefix-sk-secretsegment');
+    await waitFor(() =>
+      expect(result.getByLabelText('Add credential').props.accessibilityState).toMatchObject({
+        disabled: false,
+      })
+    );
+    clipboardMock.setStringAsync.mockClear();
+    await fireEvent.press(result.getByLabelText('Add credential'));
+    await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+    // Cleared via the first-pasted (actual clipboard) value, not the
+    // submitted concatenation the clipboard never held.
+    expect(clipboardMock.setStringAsync).toHaveBeenCalledWith('');
+  });
+
+  it('registers the actual clipboard content for a truncated oversized paste (#20)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    const blob = `sk-${'x'.repeat(9000)}`;
+    clipboardMock.getStringAsync.mockImplementation(async () => blob);
+    await fireEvent.changeText(result.getByTestId('byok-secret'), blob);
+    // Let the async paste confirmation land, then discard the form: the
+    // clear must recognize the full clipboard blob (field holds only its
+    // 8192-char prefix) and blank it.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    clipboardMock.setStringAsync.mockClear();
+    await fireEvent.press(result.getByLabelText('Cancel'));
+    await waitFor(() => expect(result.getByText('Discard changes')).toBeTruthy());
+    await fireEvent.press(result.getByText('Discard changes'));
+    await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
+    expect(clipboardMock.setStringAsync).toHaveBeenCalledWith('');
+  });
+
+  it('mounts provider rows with the static chevron, not a font-loaded glyph (#22)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Add a credential'));
+    await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+    // The static chevron's stroke path is in the mounted tree (a SymbolView
+    // font-load glyph would render no such path).
+    let chevrons = 0;
+    walk(result.root, (node) => {
+      if (node.props?.d === 'M9 4.5L16.5 12L9 19.5') chevrons += 1;
+    });
+    expect(chevrons).toBeGreaterThan(0);
+  });
+
+  it('keeps provider selection correct after a search narrows the slice (#6)', async () => {
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await fireEvent.press(result.getByText('Add a credential'));
+    await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
+    await fireEvent.changeText(result.getByLabelText('Search providers'), 'anth');
+    await waitFor(() => expect(result.queryByText('OpenAI')).toBeNull());
+    await fireEvent.press(result.getByText('Anthropic'));
+    await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
+  });
+
+  it('gates pull-to-refresh inside the server Retry-After wait (#13)', async () => {
+    givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
+    givenApiFailure(
+      'fetchByokCredentials',
+      new ApiError({ kind: 'rate_limited', message: 'Slow down.', retryAfterMs: 60_000 })
+    );
+    await act(async () => {
+      refreshControlOf(result)?.props.onRefresh?.();
+    });
+    await waitFor(() => expect(refreshControlOf(result)?.props.refreshing).toBe(false));
+    // While the wait runs the retry's name spells it ("…try again in …")
+    // and it is disabled — the `disabledUntil` wiring on the notice.
+    await waitFor(() => expect(result.getByLabelText(/Retry credentials/)).toBeTruthy());
+    expect(result.getByLabelText(/Retry credentials/).props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+    (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockClear();
+    await act(async () => {
+      refreshControlOf(result)?.props.onRefresh?.();
+    });
+    // The second pull is refused in-handler: no fresh 429 is earned.
+    expect(mockedOpenrouter.fetchByokCredentials).not.toHaveBeenCalled();
+  });
+});
+
+describe('gauntlet round 9 web pins (fix-0)', () => {
+  const originalOS = Platform.OS;
+  afterEach(() => {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  });
+
+  it('puts tabIndex -1 on the screen-title focus host (#15)', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    let found = false;
+    walk(result.root, (node) => {
+      if (node.props?.tabIndex === -1 && node.props?.accessibilityRole === 'header') {
+        found = true;
+      }
+    });
+    expect(found).toBe(true);
+  });
+
+  it('discloses the web sessionStorage hash in the secret hint (#21)', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({
+      fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
+      fetchProviders: PROVIDER_CATALOGUE,
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    await openCreateForm(result);
+    expect(
+      result.getByText(/one-way SHA-256 hash of the pasted key in sessionStorage/, {
+        includeHiddenElements: true,
+      })
+    ).toBeTruthy();
+  });
+
+  it('spreads aria-expanded on the allowed-models expander (#19)', async () => {
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    givenApi({
+      fetchByokCredentials: {
+        data: [{ ...RESTRICTED, allowed_models: ['m/one', 'm/two', 'm/three', 'm/four'] }],
+        totalCount: 1,
+      },
+    });
+    const result = await renderScreen(<ByokScreen />);
+    await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
+    const ariaExpanded = (node: { props: Record<string, unknown> }): unknown => {
+      type Fiber = {
+        type?: unknown;
+        memoizedProps?: Record<string, unknown>;
+        return?: Fiber | null;
+      };
+      let fiber = (node as unknown as { unstable_fiber?: Fiber }).unstable_fiber;
+      while (fiber) {
+        if (
+          typeof fiber.type === 'function' &&
+          (fiber.type as { name?: string }).name === 'Pressable' &&
+          fiber.memoizedProps != null &&
+          'aria-expanded' in fiber.memoizedProps
+        ) {
+          return fiber.memoizedProps['aria-expanded'];
+        }
+        fiber = fiber.return ?? undefined;
+      }
+      return undefined;
+    };
+    const expander = result.getByLabelText('Show all 4 allowed models');
+    expect(ariaExpanded(expander)).toBe(false);
+    await fireEvent.press(expander);
+    await waitFor(() =>
+      expect(ariaExpanded(result.getByLabelText('Show fewer allowed models'))).toBe(true)
+    );
   });
 });

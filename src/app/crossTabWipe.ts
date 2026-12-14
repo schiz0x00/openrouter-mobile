@@ -155,17 +155,41 @@ function broadcastChannelConstructor(): (new (name: string) => BroadcastChannelL
   }
 }
 
+/**
+ * How far a wipe timestamp may sit ahead of this tab's clock and still be
+ * believed. Publishers stamp with their own `Date.now()` on the same
+ * device, so a genuine wipe can be at most momentarily ahead (clock
+ * resolution between the two tabs); five minutes is generous headroom for
+ * that and nothing else. The bound is future-side only — old sentinels
+ * must keep passing, because staleness is `sessionConnectedAt`'s job.
+ *
+ * Without it a far-future stamp (a clock excursion in the publishing tab,
+ * corrected afterwards) becomes this tab's `lastHandledWipeAt` high-water
+ * mark via `markCrossTabWipeHandled`, and every later genuine wipe —
+ * stamped with the corrected, real now — then fails `at <=
+ * lastHandledWipeAt` and is silently ignored until reload: this tab keeps
+ * authenticating with a key another tab deleted, exactly the resurrection
+ * this module exists to prevent. Both ingestion parsers run every
+ * broadcast/sentinel timestamp through this check, so the poisoned value
+ * never reaches the high-water mark.
+ */
+const MAX_FUTURE_WIPE_SKEW_MS = 300_000;
+
+function isPlausibleWipeTimestamp(value: number): boolean {
+  return Number.isFinite(value) && value > 0 && value <= Date.now() + MAX_FUTURE_WIPE_SKEW_MS;
+}
+
 function parseTimestamp(raw: string | null): number | null {
   if (!raw) return null;
   const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? value : null;
+  return isPlausibleWipeTimestamp(value) ? value : null;
 }
 
 function parseWipeMessage(data: unknown): CrossTabWipeMessage | null {
   if (typeof data !== 'object' || data === null) return null;
   const record = data as Record<string, unknown>;
   if (record.type !== MESSAGE_TYPE) return null;
-  if (typeof record.at !== 'number' || !Number.isFinite(record.at) || record.at <= 0) return null;
+  if (typeof record.at !== 'number' || !isPlausibleWipeTimestamp(record.at)) return null;
   if (typeof record.source !== 'string' || record.source === sourceId()) return null;
   return { type: MESSAGE_TYPE, at: record.at, kind: parseKind(record.kind), source: record.source };
 }

@@ -24,7 +24,7 @@
 
 import { onlineManager } from '@tanstack/react-query';
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
-import { AccessibilityInfo, Platform } from 'react-native';
+import { AccessibilityInfo, BackHandler, Platform } from 'react-native';
 import React from 'react';
 
 import { Stack } from 'expo-router';
@@ -82,6 +82,42 @@ async function showAssignments() {
   await waitFor(() => result.getByText('Production'), { timeout: 5_000 });
   await fireEvent.press(result.getByText('Show details'));
   return result;
+}
+
+function harnessClient() {
+  const client = harnessQueryClients[harnessQueryClients.length - 1];
+  if (!client) throw new Error('no harness query client mounted');
+  return client;
+}
+
+/**
+ * Backdates a cache entry's clock past every 5-minute stale window.
+ * `setQueryData` cannot do this (it stamps `dataUpdatedAt` with now), so
+ * the refresh tests drive the query's own `setState` — the only way to
+ * make `secondaryStale` in production's pull-to-refresh read an old
+ * entry. Throws when the entry is absent, so a wrong key fails loudly
+ * instead of failing open into the masked assertion this exists to fix.
+ */
+function backdateQueryClock(queryKey: readonly (string | number)[], ageMs = 10 * 60_000) {
+  const query = harnessClient().getQueryCache().find({ queryKey, exact: true });
+  if (!query) throw new Error(`no cache entry to backdate for ${queryKey.join('/')}`);
+  query.setState({ dataUpdatedAt: Date.now() - ageMs });
+  return query;
+}
+
+/** Pull-to-refresh, settled: resolves only once the refresh spinner drops. */
+async function pullToRefresh(result: Awaited<ReturnType<typeof renderScreen>>) {
+  const control = () =>
+    (
+      result.getByTestId('guardrails-list').props as {
+        refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+      }
+    ).refreshControl;
+  await act(async () => {
+    control()?.props.onRefresh?.();
+  });
+  await waitFor(() => expect(control()?.props.refreshing).toBe(false));
+  return control;
 }
 
 /**
@@ -466,8 +502,7 @@ describe('an unknown future reset cadence', () => {
     expect(result.getByText(/Reset period: yearly/)).toBeTruthy();
     expect(result.getByText(/cannot be changed here/)).toBeTruthy();
     expect(
-      (result.getByLabelText('Guardrail cap in US dollars').props as { editable?: boolean })
-        .editable
+      (result.getByLabelText('Cap amount (USD)').props as { editable?: boolean }).editable
     ).toBe(false);
 
     // An unrelated rename must not rewrite the unknown cadence to lifetime.
@@ -501,7 +536,9 @@ describe('editor fields', () => {
     const result = await openEditor();
     expect(result.getByText(/Allowed models/)).toBeTruthy();
     expect(result.getByText('Managed on the web')).toBeTruthy();
-    expect(result.getByText('Open key settings')).toBeTruthy();
+    // No action inside the notice: the old 'Open key settings' button
+    // routed to the Keys page, which does not edit these lists (#6).
+    expect(result.queryByText('Open key settings')).toBeNull();
   });
 
   it('does not show the name error on a fresh create sheet until touched', async () => {
@@ -1835,7 +1872,7 @@ describe('editor seeds: unknown regions and exotic caps', () => {
       },
     });
     const result = await openEditor();
-    expect(result.getByLabelText('Guardrail cap in US dollars').props.value).toBe('0.0000001');
+    expect(result.getByLabelText('Cap amount (USD)').props.value).toBe('0.0000001');
 
     const name = result.getByLabelText('Guardrail name');
     await userEvent.clear(name);
@@ -1857,7 +1894,7 @@ describe('editor seeds: unknown regions and exotic caps', () => {
       },
     });
     const result = await openEditor();
-    expect(result.getByLabelText('Guardrail cap in US dollars').props.value).toBe('-5');
+    expect(result.getByLabelText('Cap amount (USD)').props.value).toBe('-5');
 
     const name = result.getByLabelText('Guardrail name');
     await userEvent.clear(name);
@@ -2026,7 +2063,7 @@ describe('editor cap stack, reset lock and unknown-region caption', () => {
   it('labels the reset picker with overline and caption, echo in the amount footer (#0)', async () => {
     const result = await openEditor();
     await fireEvent.press(result.getByText('Cap it'));
-    const cap = result.getByLabelText('Guardrail cap in US dollars');
+    const cap = result.getByLabelText('Cap amount (USD)');
     await userEvent.type(cap, '25');
     await waitFor(() => expect(result.getByText('= $25.00')).toBeTruthy());
     expect(result.getByText('Reset period')).toBeTruthy();
@@ -2051,7 +2088,7 @@ describe('editor cap stack, reset lock and unknown-region caption', () => {
       disabled: true,
     });
     // Retyping a valid cap unlocks the picker again.
-    const cap = result.getByLabelText('Guardrail cap in US dollars');
+    const cap = result.getByLabelText('Cap amount (USD)');
     await userEvent.clear(cap);
     await userEvent.type(cap, '10');
     await waitFor(() =>
@@ -2107,7 +2144,7 @@ describe('stale-snapshot submit: only changed fields travel (#13)', () => {
       },
     });
     const result = await openEditor();
-    const cap = result.getByLabelText('Guardrail cap in US dollars');
+    const cap = result.getByLabelText('Cap amount (USD)');
     await userEvent.clear(cap);
     await userEvent.type(cap, '10');
     await fireEvent.press(result.getByText('Save changes'));
@@ -2159,7 +2196,7 @@ describe('successful create (#25)', () => {
     await fireEvent.press(result.getByTestId('zdr-anthropic'));
     await fireEvent.press(result.getByText('US'));
     await fireEvent.press(result.getByText('Cap it'));
-    await userEvent.type(result.getByLabelText('Guardrail cap in US dollars'), '25');
+    await userEvent.type(result.getByLabelText('Cap amount (USD)'), '25');
     await fireEvent.press(result.getByText('Weekly'));
     const submit = result.getAllByText('Create guardrail');
     await fireEvent.press(nth(submit, submit.length - 1));
@@ -2262,7 +2299,9 @@ describe('assignment feedback, locking and windows (#14/#16/#19/#20)', () => {
       await fireEvent.press(result.getByText('Alpha'));
       await fireEvent.press(result.getByText('Assign 1 key'));
       await waitFor(() =>
-        expect(spy).toHaveBeenCalledWith(expect.stringContaining('Already assigned to Production'))
+        expect(spy).toHaveBeenCalledWith(
+          expect.stringContaining('Assignment saved — counts refreshing')
+        )
       );
       expect(spy).not.toHaveBeenCalledWith(expect.stringContaining('Assigned 1 key'));
     } finally {
@@ -2337,14 +2376,24 @@ describe('assignment feedback, locking and windows (#14/#16/#19/#20)', () => {
 
     // Land the refresh on a later cache clock than the mount fetch, then
     // pull-to-refresh: the re-read assignment state supersedes the retained
-    // failure, so it must not render over the fresh rows (#11).
+    // failure, so it must not render over the fresh rows (#11). The
+    // assignment re-read must genuinely re-issue here — the cache is
+    // seconds fresh, inside the stale gate — because a retained failure is
+    // only cleared for pairs the refresh actually re-read (#9).
     await new Promise((resolve) => setTimeout(resolve, 10));
+    const assignmentReadsBefore = (mockedOpenrouter.fetchAllGuardrailKeyAssignments as jest.Mock)
+      .mock.calls.length;
     const refreshControl = result.getByTestId('guardrails-list').props.refreshControl as {
       props: { onRefresh: () => void };
     };
     await act(async () => {
       refreshControl.props.onRefresh();
     });
+    await waitFor(() =>
+      expect(
+        (mockedOpenrouter.fetchAllGuardrailKeyAssignments as jest.Mock).mock.calls.length
+      ).toBeGreaterThan(assignmentReadsBefore)
+    );
     await waitFor(() => expect(result.queryByText('assign exploded')).toBeNull());
   });
 
@@ -2804,7 +2853,9 @@ describe('byok-parity spillover (#3/#7/#13/#14/#15/#18/#19/#20/#21/#24)', () => 
       ).props.accessibilityState?.disabled === true;
     expect(submitDisabled()).toBe(true);
     await waitFor(() => expect(submitDisabled()).toBe(false), { timeout: 5_000 });
-  });
+    // Real-clock test: a 1.2s server wait plus typing, so the default 5s
+    // budget flaked under full-suite parallel load.
+  }, 15_000);
 
   it('exposes aria-checked, Space toggle and one roving tab stop on candidate rows (#21)', async () => {
     const originalOS = Platform.OS;
@@ -2916,11 +2967,44 @@ describe('byok-parity spillover (#3/#7/#13/#14/#15/#18/#19/#20/#21/#24)', () => 
         (modal!.props!.onShow as () => void)();
       });
       expect(spy).toHaveBeenCalled();
+
+      // The Sheet fiber (climbed from the Modal fiber while open, the
+      // `unstable_fiber` pattern the workspaces suite uses) stays mounted
+      // across the close, so its memoizedProps after Keep it are the
+      // LATEST render's — the exact `returnFocus` the production
+      // dismissal handler (fired after slide-out, from that render)
+      // announces from (#15). Instance `.props` are stale snapshots, the
+      // jest Modal fiber is deleted on invisible, and firing the closure
+      // captured while open fakes the production path — that stale
+      // closure still held the label.
+      type FiberLike = {
+        memoizedProps?: Record<string, unknown> | null;
+        return?: FiberLike | null;
+      };
+      const modalFiber = (modal as unknown as { unstable_fiber?: FiberLike }).unstable_fiber;
+      expect(modalFiber).toBeTruthy();
+      let sheetFiber: FiberLike | null = null;
+      for (let fiber: FiberLike | null = modalFiber ?? null; fiber; fiber = fiber.return ?? null) {
+        if (
+          fiber.memoizedProps?.testID === 'delete-guardrail-sheet' &&
+          'returnFocus' in fiber.memoizedProps
+        ) {
+          sheetFiber = fiber;
+          break;
+        }
+      }
+      expect(sheetFiber).toBeTruthy();
+      const latestInvokerLabel = () =>
+        (sheetFiber!.memoizedProps!.returnFocus as { label?: string }).label;
       const fireDismiss = modal!.props!.onDismiss as () => void;
 
       // Keep it: dismissal returns focus to the Delete trigger (#13).
       await fireEvent.press(result.getByLabelText('Keep it'));
       await waitFor(() => expect(result.queryByText('Delete Production?')).toBeNull());
+      // The pending-id clear must not have erased the invoker label the
+      // latest render hands the dismissal handler (#15): a label derived
+      // from the pending guardrail reads undefined here.
+      expect(latestInvokerLabel()).toBe('Delete Production');
       spy.mockClear();
       await act(async () => {
         fireDismiss();
@@ -2933,18 +3017,75 @@ describe('byok-parity spillover (#3/#7/#13/#14/#15/#18/#19/#20/#21/#24)', () => 
       await waitFor(() => expect(result.getByText('Delete Production?')).toBeTruthy());
       const modal2 = presentedModal();
       expect(modal2).toBeTruthy();
-      const fireDismiss2 = modal2!.props!.onDismiss as () => void;
+
       await fireEvent.press(result.getByText('Delete permanently'));
       // The mock's refetched page still lists the guardrail, but the Sheet
       // decision is over and the invoker registration was pruned (#11/#13).
       await waitFor(() => expect(result.queryByText('Delete Production?')).toBeNull());
+      expect(latestInvokerLabel()).toBe('Delete Production');
       spy.mockClear();
       await act(async () => {
-        fireDismiss2();
+        (modal2!.props!.onDismiss as () => void)();
       });
       expect(spy).toHaveBeenCalled();
     } finally {
       spy.mockRestore();
+    }
+  });
+
+  it('returns focus on Android from the visible flip alone, without any Modal onDismiss (#13)', async () => {
+    // Android is the primary target, but RN never dispatches Modal
+    // `onDismiss` there (iOS-only), so the delete Sheet synthesises its
+    // dismissal completion from the `visible` true→false edge after the
+    // slide settles (~300ms). The iOS-shaped test above fires the Modal
+    // prop by hand and would never notice that synthesis dying; this
+    // variant never touches the Modal prop — it only presses buttons and
+    // waits for the settle.
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderScreen(<GuardrailsScreen />);
+      await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+
+      await fireEvent.press(result.getByLabelText('Delete Production'));
+      await waitFor(() => expect(result.getByText('Delete Production?')).toBeTruthy());
+
+      // Keep it: the synthesised completion runs Sheet's return-focus,
+      // which on Android announces the invoker's label (the
+      // `setAccessibilityFocus` stub is never called there).
+      announceSpy.mockClear();
+      focusSpy.mockClear();
+      await fireEvent.press(result.getByLabelText('Keep it'));
+      await waitFor(() => expect(result.queryByText('Delete Production?')).toBeNull());
+      await waitFor(() => expect(announceSpy).toHaveBeenCalledWith('Delete Production'));
+      expect(focusSpy).not.toHaveBeenCalled();
+
+      // Successful delete: the invoker registration is pruned, so the
+      // completion takes the screen-title fallback instead of announcing
+      // the stale invoker label. That fallback is silent on Android by
+      // design (`focusAccessibilityNode` no-ops there), so the pin is the
+      // absence of any invoker announcement/focus after the slide settle.
+      await fireEvent.press(result.getByLabelText('Delete Production'));
+      await waitFor(() => expect(result.getByText('Delete Production?')).toBeTruthy());
+      announceSpy.mockClear();
+      focusSpy.mockClear();
+      await fireEvent.press(result.getByText('Delete permanently'));
+      await waitFor(() => expect(result.queryByText('Delete Production?')).toBeNull());
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 450));
+      });
+      expect(announceSpy).not.toHaveBeenCalledWith('Delete Production');
+      expect(focusSpy).not.toHaveBeenCalled();
+    } finally {
+      announceSpy.mockRestore();
+      focusSpy.mockRestore();
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
     }
   });
 
@@ -3017,18 +3158,40 @@ describe('round-8: sheets, picker flags, windows, refresh and copy', () => {
     await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
     await fireEvent.press(result.getByText('Hide details'));
 
+    // Unmask the picker gate: production joins the roster refetch only
+    // when `anyExpandedKeysPickerOpen && secondaryStale(keysAccessorKey)`.
+    // The roster was fetched seconds ago, so without backdating its
+    // clock the stale conjunct alone yields "not called" and a regressed
+    // picker gate would keep this test green. Backdated past the 5-minute
+    // window, the stale conjunct is true and only the picker gate (the
+    // card is collapsed) can hold the refetch back.
+    backdateQueryClock(['keys', 'list-all', 'management', 1]);
     (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
     (mockedOpenrouter.fetchGuardrails as jest.Mock).mockClear();
-    const refreshControl = (
-      result.getByTestId('guardrails-list').props as {
-        refreshControl?: { props: { onRefresh?: () => void } };
-      }
-    ).refreshControl;
-    await act(async () => {
-      refreshControl?.props.onRefresh?.();
-    });
-    await waitFor(() => expect(mockedOpenrouter.fetchGuardrails).toHaveBeenCalled());
+    await pullToRefresh(result);
+    expect(mockedOpenrouter.fetchGuardrails).toHaveBeenCalled();
     expect(mockedOpenrouter.fetchApiKeys).not.toHaveBeenCalled();
+  });
+
+  it('refetches the keys roster on pull-to-refresh while an expanded picker is open and stale (#12)', async () => {
+    givenApi({
+      fetchApiKeys: [{ hash: 'k1', name: 'Alpha', label: null }],
+    });
+    const result = await showAssignments();
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
+
+    // The expanded counterpart of the collapsed pin above: with the
+    // picker open and the roster clock backdated stale, BOTH conjuncts
+    // of the production gate are true, so the pull must re-walk the
+    // roster — a gate regressed to always-false (either conjunct) fails
+    // here where the collapsed pin alone could not catch it.
+    backdateQueryClock(['keys', 'list-all', 'management', 1]);
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockClear();
+    await pullToRefresh(result);
+    expect(mockedOpenrouter.fetchGuardrails).toHaveBeenCalled();
+    expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalled();
   });
 
   it('does not re-walk stale-gated secondary reads on a fresh pull-to-refresh (#10)', async () => {
@@ -3056,6 +3219,129 @@ describe('round-8: sheets, picker flags, windows, refresh and copy', () => {
     expect(mockedOpenrouter.fetchAllKeyAssignments).not.toHaveBeenCalled();
     expect(mockedOpenrouter.fetchAllMemberAssignments).not.toHaveBeenCalled();
     expect(mockedOpenrouter.fetchWorkspaces).not.toHaveBeenCalled();
+  });
+
+  it('refetches every stale-gated secondary read on pull-to-refresh once its cache clock is backdated (#10)', async () => {
+    givenApi({
+      fetchApiKeys: [{ hash: 'k1', name: 'Alpha', label: null }],
+      fetchOrganizationMembers: [
+        { id: 'user_2abc', first_name: 'Dana', last_name: 'Okafor', email: 'dana@example.com' },
+      ],
+    });
+    const result = await showAssignments();
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
+
+    // Every secondary read production's refresh can join, by its exact
+    // cache key: bulk counts, workspaces, both rosters (the keys roster
+    // is picker-gated and the picker is open), and both per-guardrail
+    // assignment walks for the expanded card.
+    const secondaryKeys = [
+      ['guardrailAssignmentCounts', 'management', 1],
+      ['workspaces', 'management', 1],
+      ['keys', 'list-all', 'management', 1],
+      ['organization', 'members-all', 'management', 1],
+      ['guardrails', 'g1', 'assignments', 'management', 1],
+      ['guardrails', 'g1', 'assignments', 'management', 'members', 1],
+    ] as const;
+    const secondaryFetchers = [
+      mockedOpenrouter.fetchAllKeyAssignments,
+      mockedOpenrouter.fetchAllMemberAssignments,
+      mockedOpenrouter.fetchWorkspaces,
+      mockedOpenrouter.fetchApiKeys,
+      mockedOpenrouter.fetchOrganizationMembers,
+      mockedOpenrouter.fetchAllGuardrailKeyAssignments,
+      mockedOpenrouter.fetchAllGuardrailMemberAssignments,
+    ] as jest.Mock[];
+    // Each read must have actually landed before either phase means
+    // anything: a clock still at 0 is "never fetched", which the gate
+    // treats as stale regardless of the test's intent.
+    for (const key of secondaryKeys) {
+      await waitFor(() => expect(harnessClient().getQueryState(key)?.status).toBe('success'), {
+        timeout: 5_000,
+      });
+    }
+    const clearFetchers = () => {
+      (mockedOpenrouter.fetchGuardrails as jest.Mock).mockClear();
+      for (const fetcher of secondaryFetchers) fetcher.mockClear();
+    };
+
+    // Fresh phase: every secondary gate holds — including the roster and
+    // assignment gates the older fresh test (counts/workspaces only)
+    // never asserted. A gate regressed to always-true fails here.
+    clearFetchers();
+    await pullToRefresh(result);
+    expect(mockedOpenrouter.fetchGuardrails).toHaveBeenCalled();
+    for (const fetcher of secondaryFetchers) expect(fetcher).not.toHaveBeenCalled();
+
+    // Stale phase: backdate every secondary clock past its 5-minute
+    // window (`setQueryData` cannot backdate; it stamps now). Now a
+    // `secondaryStale` regressed to always-false — which passed both
+    // refresh tests above — fails on every read it wrongly skips.
+    for (const key of secondaryKeys) backdateQueryClock(key);
+    clearFetchers();
+    await pullToRefresh(result);
+    expect(mockedOpenrouter.fetchGuardrails).toHaveBeenCalled();
+    for (const fetcher of secondaryFetchers) expect(fetcher).toHaveBeenCalled();
+  });
+
+  it('restores refresh extras when a mutation writes the cache during a failing refresh (#13)', async () => {
+    // The guardrails twin of the BYOK pin: the refresh verdict is judged
+    // from the tracked refetch's own result, not the cache clock a
+    // concurrent mutation write also advances.
+    const second = { ...GUARDRAIL, id: 'g2', name: 'Staging policy' };
+    let refreshPhase = false;
+    const pendingRefresh: { reject?: (error: unknown) => void } = {};
+    (mockedOpenrouter.fetchGuardrails as jest.Mock).mockImplementation(
+      async (params?: { offset?: number }, signal?: AbortSignal) => {
+        if (params?.offset) return { data: [second], totalCount: 2 };
+        if (refreshPhase)
+          return new Promise((_, reject) => {
+            pendingRefresh.reject = reject;
+            // A real fetch honours the abort signal, as in the BYOK pin.
+            signal?.addEventListener?.('abort', () => reject(new Error('aborted')));
+          });
+        return { data: [GUARDRAIL], totalCount: 2 };
+      }
+    );
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Load more guardrails')).toBeTruthy());
+    await fireEvent.press(result.getByText('Load more guardrails'));
+    await waitFor(() => expect(result.getByText('Staging policy')).toBeTruthy());
+
+    refreshPhase = true;
+    const refreshControl = () =>
+      result.getByTestId('guardrails-list').props.refreshControl as {
+        props: { onRefresh: () => void; refreshing?: boolean };
+      };
+    await act(async () => {
+      refreshControl().props.onRefresh();
+    });
+    await waitFor(() => expect(pendingRefresh.reject).toBeTruthy());
+
+    // Rename through the real editor while the refresh fetch is still in
+    // flight: the update mutation's onSuccess writes the list cache
+    // (`setQueryData`), advancing its clock — the old cache-clock
+    // verdict read that as "refresh landed" and dropped the extras.
+    await fireEvent.press(result.getAllByText('Edit')[0] as never);
+    const name = await waitFor(() => result.getByLabelText('Guardrail name'), {
+      timeout: 5_000,
+    });
+    await userEvent.clear(name);
+    await userEvent.type(name, 'Renamed during refresh');
+    await fireEvent.press(result.getByText('Save changes'));
+    await waitFor(() => expect(result.getByText('Renamed during refresh')).toBeTruthy());
+
+    await act(async () => {
+      pendingRefresh.reject?.(
+        new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+      );
+    });
+    await waitFor(() => expect(refreshControl().props.refreshing).toBe(false));
+    // The refetch itself failed, so the loaded extras survive despite
+    // the mutation's cache write during the window.
+    expect(result.getByText('Staging policy')).toBeTruthy();
+    expect(result.getByText('Renamed during refresh')).toBeTruthy();
   });
 
   it('keeps one Stack.Screen options identity across renders (#7)', async () => {
@@ -3240,5 +3526,215 @@ describe('round-8: sheets, picker flags, windows, refresh and copy', () => {
     // Picker (and search/selection) retained, window back to the first page.
     await waitFor(() => expect(result.getByText('Key 19')).toBeTruthy(), { timeout: 5_000 });
     expect(result.queryByText('Key 39')).toBeNull();
+  });
+});
+
+describe('round-9: honest totals, cap label, picker back, assigned search', () => {
+  it('presents a null server total as shown rows, never as the account total (#5)', async () => {
+    givenApi({ fetchGuardrails: { data: [GUARDRAIL], totalCount: null } });
+    const result = await renderScreen(<GuardrailsScreen />);
+    await waitFor(() => expect(result.getByText('Production')).toBeTruthy(), { timeout: 5_000 });
+    expect(result.getByText('Guardrails shown')).toBeTruthy();
+    expect(result.queryByText('All guardrails')).toBeNull();
+    expect(result.getByText(/1 shown/)).toBeTruthy();
+    expect(result.getByText(/with ZDR on for at least one provider of those shown/)).toBeTruthy();
+    // No invented page-full Load more: neither fetch sends a limit.
+    expect(result.queryByText('Load more guardrails')).toBeNull();
+  });
+
+  it('agrees the BYOK row with the header on a negative stored cap (#7)', async () => {
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, limit_usd: -5, reset_interval: 'daily' }],
+        totalCount: 1,
+      },
+    });
+    const result = await showAssignments();
+    // Header value and the expanded BYOK row both read 'Cap unavailable';
+    // the row must not claim 'No cap set' on the same card.
+    await waitFor(() =>
+      expect(result.getAllByText('Cap unavailable').length).toBeGreaterThanOrEqual(2)
+    );
+    expect(result.queryByText('No cap set')).toBeNull();
+  });
+
+  it('explains the missing Assign control when the account has no keys (#8)', async () => {
+    const result = await showAssignments();
+    await fireEvent.press(result.getByText('Assign keys'));
+    await waitFor(() => expect(result.getByLabelText('Search keys')).toBeTruthy(), {
+      timeout: 5_000,
+    });
+    await fireEvent.press(result.getByText('Cancel'));
+    await waitFor(() =>
+      expect(
+        result.getByText('The account has no keys, so there is nothing to assign.')
+      ).toBeTruthy()
+    );
+    expect(result.queryByText('Assign keys')).toBeNull();
+  });
+
+  it('names section headings by their guardrail for rotor navigation (#12)', async () => {
+    const result = await showAssignments();
+    await waitFor(() => expect(result.getByLabelText('Keys for Production')).toBeTruthy());
+    expect(result.getByLabelText('Members for Production')).toBeTruthy();
+  });
+
+  it('searches past the assigned-row cap so subject 101 can be removed (#14)', async () => {
+    givenApi({
+      fetchAllGuardrailKeyAssignments: {
+        data: Array.from({ length: 105 }, (_, i) => ({
+          id: `a${i}`,
+          guardrail_id: 'g1',
+          key_hash: `keyhash${i}`,
+          key_name: `Key ${i}`,
+          key_label: null,
+          assigned_by: null,
+          created_at: null,
+        })),
+        totalCount: 105,
+      },
+    });
+    const result = await showAssignments();
+    await waitFor(() => expect(result.getByText('Key 0')).toBeTruthy(), { timeout: 5_000 });
+    for (let page = 0; page < 4; page += 1) {
+      await fireEvent.press(result.getByText(/Show more assigned keys/));
+    }
+    await waitFor(() => expect(result.getByText('Key 99')).toBeTruthy());
+    expect(result.queryByText('Key 100')).toBeNull();
+    expect(result.getByText(/5 more assigned — showing the first 100/)).toBeTruthy();
+
+    const search = result.getByLabelText('Search assigned keys');
+    await fireEvent.changeText(search, 'Key 104');
+    await waitFor(() => expect(result.getByText('Key 104')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('unassign-keyhash104'));
+    await fireEvent.press(result.getByTestId('confirm-unassign-keyhash104'));
+    await waitFor(() =>
+      expect(mockedOpenrouter.unassignKeysFromGuardrail).toHaveBeenCalledWith(
+        'g1',
+        ['keyhash104'],
+        expect.anything()
+      )
+    );
+  });
+
+  it('closes the assignment picker on hardware back instead of navigating away (#13)', async () => {
+    givenApi({
+      fetchApiKeys: [{ hash: 'k1', name: 'Alpha', label: null }],
+    });
+    const result = await showAssignments();
+    const addSpy = jest.spyOn(BackHandler, 'addEventListener');
+    try {
+      await fireEvent.press(result.getByText('Assign keys'));
+      await waitFor(() => expect(result.getByText('Alpha')).toBeTruthy(), { timeout: 5_000 });
+      expect(result.getByLabelText('Search keys')).toBeTruthy();
+      expect(addSpy).toHaveBeenCalledWith('hardwareBackPress', expect.any(Function));
+      const handler = nth(addSpy.mock.calls, addSpy.mock.calls.length - 1)[1] as () => boolean;
+      let consumed = false;
+      await act(async () => {
+        consumed = handler();
+      });
+      expect(consumed).toBe(true);
+      await waitFor(() => expect(result.queryByLabelText('Search keys')).toBeNull());
+      expect(result.getByText('Assign keys')).toBeTruthy();
+    } finally {
+      addSpy.mockRestore();
+    }
+  });
+
+  it('raises the subtitle line budget for a full three-entry preview (#2)', async () => {
+    const models = [
+      'alpha-provider-model-one-extra-long',
+      'beta-provider-model-two-extra-long',
+      'gamma-provider-model-three-long',
+    ];
+    givenApi({
+      fetchGuardrails: {
+        data: [{ ...GUARDRAIL, allowed_models: models, ignored_models: [] }],
+        totalCount: 1,
+      },
+    });
+    const result = await showAssignments();
+    const joined = models.join(', ');
+    await waitFor(() => expect(result.getByText(joined)).toBeTruthy(), { timeout: 5_000 });
+    expect(
+      (result.getByText(joined).props as { numberOfLines?: number }).numberOfLines
+    ).toBeGreaterThan(2);
+  });
+
+  it('labels the cap amount visibly and reserves both caption slots while typing (#0/#1)', async () => {
+    const result = await openEditor();
+    await fireEvent.press(result.getByText('Cap it'));
+    // The amount field carries a VISIBLE label (voice-control label-in-name),
+    // not only an accessibilityLabel — getByText matches only rendered text.
+    expect(result.getByText('Cap amount (USD)', { includeHiddenElements: true })).toBeTruthy();
+    // Choosing Cap it with an empty amount shows the error in the field's
+    // caption slot right away (the touched-on-mode behaviour the cap-error
+    // test above pins); the one-line hint is the slot's other occupant.
+    expect(
+      result.getByText('Enter a cap above $0, or choose No limit.', {
+        includeHiddenElements: true,
+      })
+    ).toBeTruthy();
+    expect(
+      result.queryByText('Rejected once the cap is reached.', {
+        includeHiddenElements: true,
+      })
+    ).toBeNull();
+    const cap = result.getByLabelText('Cap amount (USD)');
+    await userEvent.type(cap, '25');
+    // A valid amount swaps the hint into the same slot: TextField captures
+    // the mounted hint's height as the slot's reserve, so a later error
+    // re-mounts into reserved space instead of shoving the reset picker
+    // down. Without any hint the reserve could never capture (#1).
+    await waitFor(() =>
+      expect(
+        result.getByText('Rejected once the cap is reached.', {
+          includeHiddenElements: true,
+        })
+      ).toBeTruthy()
+    );
+    const echo = result.getByText('= $25.00');
+    // The parsed echo rides an always-mounted footer at caption height, so
+    // the first valid digit does not grow the field by a line.
+    const echoStyle = echo.props.style as
+      { minHeight?: number } | ({ minHeight?: number } | null | undefined)[];
+    const minHeight = Array.isArray(echoStyle)
+      ? echoStyle.reduce<number | undefined>((acc, entry) => entry?.minHeight ?? acc, undefined)
+      : echoStyle.minHeight;
+    expect(minHeight).toBeGreaterThan(0);
+    // Clearing the amount swaps the error into the hint's reserved slot:
+    // the error renders and the hint leaves (same TextField slot).
+    await userEvent.clear(cap);
+    await waitFor(() =>
+      expect(
+        result.getByText('Enter a cap above $0, or choose No limit.', {
+          includeHiddenElements: true,
+        })
+      ).toBeTruthy()
+    );
+    expect(
+      result.queryByText('Rejected once the cap is reached.', {
+        includeHiddenElements: true,
+      })
+    ).toBeNull();
+  });
+
+  it('disables the members retry while the roster refetches, not only while paused (#10)', async () => {
+    // The members assignments read has failed (so the section's
+    // PartialNotice shows its retry) while the members ROSTER is still in
+    // flight: online, fetching, fetchStatus 'fetching' — not paused. The
+    // card shell wired membersRosterBusy to the PAUSED flag (round 7), so
+    // this window rendered the retry enabled and a tap restarted the
+    // account-wide roster walk mid-flight; the keys twin was wired right.
+    givenApiFailure('fetchAllGuardrailMemberAssignments', new Error('offline'));
+    (mockedOpenrouter.fetchAllOrganizationMembers as jest.Mock).mockImplementation(
+      () => new Promise(() => {})
+    );
+    const result = await showAssignments();
+    await waitFor(() => expect(result.getByText(/member list failed to load/i)).toBeTruthy(), {
+      timeout: 5_000,
+    });
+    const retry = result.getByLabelText(/member list failed to load — Retry/i);
+    expect(retry.props.accessibilityState).toMatchObject({ disabled: true });
   });
 });

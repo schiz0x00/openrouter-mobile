@@ -81,7 +81,7 @@ import {
   looksLikeOpenRouterKey,
   type CredentialTier,
 } from '../lib/storage/vault';
-import { formatWaitDuration } from '../lib/format/dates';
+import { formatWaitDurationSpelled } from '../lib/format/dates';
 import { useDisplayFontScale } from '../components/ui/useDisplayFontScale';
 import { useRetryWaiting } from '../hooks/useRetryWaiting';
 import { CLIPBOARD_CLEAR_ERROR_MESSAGE, useCredentialStore } from '../state/credential';
@@ -128,10 +128,13 @@ const NEXT_WHEN_BACK = 'Head back to pick up where you left off.';
  *  directly above the field whenever the management guidance is on screen,
  *  so the warning precedes entry for every arrival type
  *  (prominent-disclosure requirement) and reads at least as alarming as the
- *  lesser stored-key fact below it. The row lives in a reserved slot (three
- *  scaled caption lines, always rendered) so flipping the guidance tier
- *  swaps the row into space that was already there instead of pushing the
- *  field and Connect down. */
+ *  lesser stored-key fact below it. The slot renders ONLY while the
+ *  management guidance is on screen (#0): reserving it on the default
+ *  regular path left a permanent blank band above the field on exactly
+ *  the small phones the task-first order protects. Flipping the tier is
+ *  a user-tapped act below the field, so the field absorbing the row's
+ *  height then is acceptable; while the slot IS rendered it reserves
+ *  the row's wrapped height at the current font scale (#6). */
 const MANAGEMENT_CONSEQUENCE =
   'A Management key can create, edit and delete every key. Add a spend limit and expiry before pasting it.';
 /** Footer notice texts, kept as constants so the visual notice and the
@@ -146,13 +149,24 @@ const CAPTURE_AND_KEYBOARD_WARNING =
  *  every other notice at 360dp instead of overflowing it. */
 const FORMAT_AND_KEYBOARD_WARNING =
   'This does not look like an OpenRouter key. You can still try. While shown, your keyboard app can also see what you type.';
+/** The two non-warning footer/announcement lines, in stored (native) and
+ *  ephemeral (web) forms: on web the vault holds the key in memory for the
+ *  browsing session only, so "saved/stored" would promise a persistence the
+ *  same screens' ephemeral disclosures deny (#2). */
+const EMPTY_HINT_STORED = 'The key is checked against OpenRouter before it is saved.';
+const EMPTY_HINT_EPHEMERAL =
+  'The key is checked against OpenRouter before it is held for this browsing session.';
+const LOOKS_VALID_STORED = 'Looks like an OpenRouter key. It will be verified before it is stored.';
+const LOOKS_VALID_EPHEMERAL =
+  'Looks like an OpenRouter key. It will be verified before it is held for this browsing session.';
+const SECRET_MAX_LENGTH = 512;
 
 /** The caption line height scaled by the user's font scale — the unit every
  *  reserved notice slot below is sized in (`lineHeight × wrapped lines`), so a
  *  slot does not under-reserve at raised font scales where a raw token
  *  line height would match the real text only at 1x (the `States.tsx`
  *  `useScaledLineHeight` pattern). */
-function useScaledCaptionLineHeight(): number {
+function useCaptionMetrics(): { fontScale: number; scaledLineHeight: number } {
   const theme = useTheme();
   // The shared refcounted subscription (`ui/useDisplayFontScale`), not
   // `useWindowDimensions`: a fresh dimensions object on every change
@@ -160,26 +174,65 @@ function useScaledCaptionLineHeight(): number {
   // rotation resize tick even though the font scale alone is read here.
   const fontScale = useDisplayFontScale();
   const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
-  return theme.type.caption.lineHeight * scale;
+  return { fontScale: scale, scaledLineHeight: theme.type.caption.lineHeight * scale };
+}
+
+/** Wrapped lines a caption needs at 360dp, scaled by font scale (#6).
+ *  Calibration: the text column in a hint row at 360dp is ~304dp wide
+ *  (360 − 32 screen padding − 16 warning glyph − 8 gap), which fits ~47
+ *  characters of 13pt caption text per line at 1x. A string therefore
+ *  needs `ceil(len / 47)` lines at 1x, and at a raised font scale the
+ *  glyphs grow so the same string needs that many more wrapped lines —
+ *  `ceil(baseLines × fontScale)` (the 133-char capture warning: 3 lines
+ *  at 1x, 4 at 1.3x, 6 at 2x). A fixed line count × scaled line height
+ *  under-reserved exactly there: the slot overflowed at reveal/flip time
+ *  and shoved the field and Connect down. Sizing from the narrowest
+ *  supported width over-reserves slightly on wider phones, which is the
+ *  safe direction; `ReservedNoticeRow` additionally grows its floor to
+ *  the measured line count (`onTextLayout`) so an unlucky word wrap can
+ *  never reintroduce the shift. */
+function reservedCaptionLines(text: string, fontScale: number): number {
+  const baseLines = Math.max(1, Math.ceil(text.length / 47));
+  return Math.max(1, Math.ceil(baseLines * fontScale));
 }
 
 /**
  * Clears a pasted key from the clipboard, but only while it is still the
- * clipboard content (the BYOK `clearPastedSecretFromClipboard` pattern):
- * register it in the secondary slot first, so a failed or raced direct
- * clear still gets the registry's 60s sweep and wipe coverage, then blank
- * the clipboard only on an exact (whitespace-insensitive) match so a newer
- * copy by the user is never wiped.
+ * clipboard content (the BYOK `clearPastedSecretFromClipboard` pattern,
+ * #8): read first, register nothing yet. Paste A, then edit one character
+ * to B (the canonical fix-a-typo flow) and discard B — the system
+ * clipboard still holds A, which the field's current value B can never
+ * match, so comparing only B left A pasteable until the registry sweep.
+ * Blanking on a match with EITHER the current field value or the
+ * first-pasted value covers both the unchanged paste and paste-then-edit.
+ * Only a value actually found on the clipboard is (re-)registered,
+ * afterwards: if this direct clear is raced by a replacement, the
+ * registry's sweep and wipe coverage still blank the found paste, and a
+ * mismatch (the user copied something else since) registers nothing over
+ * their clipboard. Registrations stay within `SECRET_MAX_LENGTH` (#7) —
+ * the field never holds more, so nothing longer is ever retained.
  */
-async function clearPastedKeyFromClipboard(secret: string): Promise<void> {
+async function clearPastedKeyFromClipboard(
+  secret: string,
+  firstPastedSecret?: string
+): Promise<void> {
   const trimmed = secret.replace(/\s+/g, '');
-  if (!trimmed) return;
-  rememberCopiedSecretSecondary(trimmed);
+  const firstPasted = (firstPastedSecret ?? '').replace(/\s+/g, '');
+  if (!trimmed && !firstPasted) return;
   try {
-    const current = await Clipboard.getStringAsync();
-    if (current.replace(/\s+/g, '') === trimmed) await Clipboard.setStringAsync('');
+    const current = (await Clipboard.getStringAsync()).replace(/\s+/g, '');
+    const matched =
+      (trimmed && current === trimmed ? trimmed : null) ??
+      (firstPasted && current === firstPasted ? firstPasted : null);
+    if (matched) {
+      await Clipboard.setStringAsync('');
+      rememberCopiedSecretSecondary(matched.slice(0, SECRET_MAX_LENGTH));
+    }
   } catch {
-    // Best effort only: a failed clear must not break discard.
+    // Best effort only: a failed clear must not break discard. The
+    // first-pasted value is the one most likely still on the clipboard, so
+    // it keeps sweep/wipe coverage when the read itself failed.
+    rememberCopiedSecretSecondary((firstPasted || trimmed).slice(0, SECRET_MAX_LENGTH));
   }
 }
 /** One line at 360dp: the preamble above the field stays short enough that
@@ -191,7 +244,6 @@ const DESTINATION_DISCLOSURE = 'Only to openrouter.ai to verify; stored here.';
  *  (and a persistence) this build does not have. */
 const DESTINATION_DISCLOSURE_EPHEMERAL =
   'Only to openrouter.ai to verify; stored only in memory for this browsing session — any script on this origin could read it.';
-const SECRET_MAX_LENGTH = 512;
 
 const TIER_ORDER: CredentialTier[] = ['regular', 'management'];
 
@@ -216,7 +268,6 @@ export default function ConnectScreen() {
   // hydration must still surface the replacement notice below.
   const profile = useCredentialStore((s) => s.profile);
   const hydrated = useCredentialStore((s) => s.hydrated);
-  const scaledCaptionLineHeight = useScaledCaptionLineHeight();
   // Ephemeral (web) storage holds the key in memory for the browsing
   // session only — the "already stored" / "saves it to this device" strings
   // must not promise device persistence there, contradicting the
@@ -258,6 +309,13 @@ export default function ConnectScreen() {
   // detection in `handleSecretChange` and the blur/unmount clipboard
   // backstops read the previous/current value without waiting for a render.
   const secretRef = useRef('');
+  // The first value actually pasted into this form (#8, the BYOK mirror):
+  // the system clipboard holds it until submit/discard clears it, even
+  // after the user edits the field to a corrected value — the current
+  // field value alone can then never match (and clear) what the clipboard
+  // still contains. Only ever the `SECRET_MAX_LENGTH` slice the field
+  // holds (#7): an unbounded clipboard document is never retained here.
+  const firstPastedSecretRef = useRef('');
   // One announcement mechanism on every platform: `announce()` speaks
   // natively and, on web, writes the singleton aria-live region (repeats
   // re-announce via its alternated suffix), so this screen carries no live
@@ -293,7 +351,19 @@ export default function ConnectScreen() {
   // alongside the still-stored credential. Gating the seed on `invalid`
   // hid both. The seeded error is shown once, then cleared from the store
   // (effect below) so a remount does not reseed and re-show it.
-  const [error, setError] = useState<ApiError | null>(() => useCredentialStore.getState().error);
+  const [error, setErrorState] = useState<ApiError | null>(
+    () => useCredentialStore.getState().error
+  );
+  // Synchronous mirror of the error, written through `setError` only:
+  // `onConnect` reads the active Retry-After wait from here (and the
+  // store) so it can keep a stable identity across keystrokes instead of
+  // closing over the rendered `error`/`trimmed` values (#3).
+  const errorRef = useRef<ApiError | null>(error);
+  const setError: React.Dispatch<React.SetStateAction<ApiError | null>> = useCallback((next) => {
+    const value = typeof next === 'function' ? next(errorRef.current) : next;
+    errorRef.current = value;
+    setErrorState(value);
+  }, []);
   const seededErrorRef = useRef(error);
   // A server Retry-After wait must not be editable away: the ErrorState
   // countdown only ever gated its own button, so the deadline carried by
@@ -315,9 +385,17 @@ export default function ConnectScreen() {
     // secret stayed pasteable. The seeded local copy above still shows it
     // once on this screen; the store copy stays until Settings' retry (or
     // a new connect) settles it.
+    //
+    // The same exception covers an active server Retry-After wait (#4):
+    // clearing the STORE error here disarmed the rate-limit gate on every
+    // other surface (Settings' Re-verify re-checks the store error), so
+    // merely opening Connect let Settings probe inside the server-named
+    // window and earn a fresh full-length 429 — even though this screen's
+    // local copy kept gating its own submit for exactly this reason.
     if (
       seededErrorRef.current &&
-      seededErrorRef.current.message !== CLIPBOARD_CLEAR_ERROR_MESSAGE
+      seededErrorRef.current.message !== CLIPBOARD_CLEAR_ERROR_MESSAGE &&
+      retryAfterRemainingMs(seededErrorRef.current) <= 0
     ) {
       clearError();
     }
@@ -411,7 +489,7 @@ export default function ConnectScreen() {
       // char, say — is the clipboard-relevant secret to cover once the
       // field leaves the screen, so it still gets the 60s auto-clear and
       // wipe coverage instead of sitting pasteable indefinitely.
-      const remainingSecret = secretRef.current.replace(/\s+/g, '');
+      const remainingSecret = secretRef.current.replace(/\s+/g, '').slice(0, SECRET_MAX_LENGTH);
       if (remainingSecret) rememberCopiedSecretSecondary(remainingSecret);
       secretRef.current = '';
       setSecret('');
@@ -492,11 +570,13 @@ export default function ConnectScreen() {
       say(
         formatState === 'warning'
           ? 'This does not look like an OpenRouter key. You can still try — OpenRouter has the final say.'
-          : 'Looks like an OpenRouter key. It will be verified before it is stored.'
+          : ephemeral
+            ? LOOKS_VALID_EPHEMERAL
+            : LOOKS_VALID_STORED
       );
     }, 350);
     return () => clearTimeout(timer);
-  }, [formatState, say]);
+  }, [formatState, say, ephemeral]);
 
   // Back/swipe guard for a half-entered secret or an in-flight connect
   // (item 40). Armed while there is something to lose; on success the secret
@@ -520,37 +600,53 @@ export default function ConnectScreen() {
   // The single change path every entry route funnels through — typing, the
   // system paste menu, and the explicit Paste button below — so validation
   // and error clearing can never disagree between them.
-  const handleSecretChange = useCallback((next: string) => {
-    pasteSeqRef.current += 1;
-    const sliced = next.slice(0, SECRET_MAX_LENGTH);
-    const previous = secretRef.current;
-    secretRef.current = sliced;
-    setSecret(sliced);
-    // A Retry-After error survives an edit: clearing it here let the user
-    // re-probe inside the very wait the error named, with the countdown
-    // gone. The corrected key can be prepared during the wait; Connect
-    // stays disabled (and `onConnect` refuses) until it expires. Every
-    // other error still clears on the first correction, as before.
-    setError((prev) => (prev && retryAfterRemainingMs(prev) > 0 ? prev : null));
-    // Register a pasted secret for clipboard auto-clear/wipe coverage at
-    // entry time, not only on a successful connect: a pasted key whose
-    // probe then fails (typo, offline, timeout) or that is abandoned via
-    // the discard sheet otherwise stays verbatim in the system clipboard
-    // indefinitely. The signal is a replacement-shaped change (the BYOK
-    // rule): the trimmed value changed, it is not a single-char append to
-    // the previous raw value (typing), and it is not a pure deletion
-    // (previous starts with next). Char-by-char typing is covered by the
-    // blur/unmount backstops instead.
-    const trimmedNext = sliced.replace(/\s+/g, '');
-    if (
-      trimmedNext &&
-      trimmedNext !== previous.replace(/\s+/g, '') &&
-      !(sliced.length === previous.length + 1 && sliced.startsWith(previous)) &&
-      !previous.startsWith(sliced)
-    ) {
-      rememberCopiedSecretSecondary(trimmedNext);
-    }
-  }, []);
+  const handleSecretChange = useCallback(
+    (next: string) => {
+      pasteSeqRef.current += 1;
+      const sliced = next.slice(0, SECRET_MAX_LENGTH);
+      const previous = secretRef.current;
+      secretRef.current = sliced;
+      setSecret(sliced);
+      // A Retry-After error survives an edit: clearing it here let the user
+      // re-probe inside the very wait the error named, with the countdown
+      // gone. The corrected key can be prepared during the wait; Connect
+      // stays disabled (and `onConnect` refuses) until it expires. Every
+      // other error still clears on the first correction, as before.
+      setError((prev) => (prev && retryAfterRemainingMs(prev) > 0 ? prev : null));
+      // Register a pasted secret for clipboard auto-clear/wipe coverage at
+      // entry time, not only on a successful connect: a pasted key whose
+      // probe then fails (typo, offline, timeout) or that is abandoned via
+      // the discard sheet otherwise stays verbatim in the system clipboard
+      // indefinitely. The signal is a replacement-shaped change (the BYOK
+      // rule): the trimmed value changed, it is not a single-char append to
+      // the previous raw value (typing), and it is not a pure deletion
+      // (previous starts with next). Char-by-char typing is covered by the
+      // blur/unmount backstops instead.
+      const trimmedNext = sliced.replace(/\s+/g, '');
+      const isPasteShaped =
+        trimmedNext &&
+        trimmedNext !== previous.replace(/\s+/g, '') &&
+        !(sliced.length === previous.length + 1 && sliced.startsWith(previous)) &&
+        !previous.startsWith(sliced);
+      if (isPasteShaped) {
+        rememberCopiedSecretSecondary(trimmedNext.slice(0, SECRET_MAX_LENGTH));
+        // First-pasted tracking for the discard compare-clear (#8): the
+        // first paste-shaped value is what the clipboard most likely still
+        // holds after a later edit, so it is kept until the field is
+        // cleared (`clearField`) or the explicit Paste button pastes anew
+        // (which resets it directly in `onPaste`). Deliberately no async
+        // clipboard-read confirmation here (BYOK confirms re-pastes that
+        // way): a second programmatic read on every system paste costs an
+        // iOS paste-banner flash per paste for a case the registry's
+        // retained-candidate sweep already covers — a re-paste registers
+        // its value here (evicting the first paste to a retained candidate),
+        // so both stay wipe-covered even when the discard compare can only
+        // match the current field value.
+        if (!firstPastedSecretRef.current) firstPastedSecretRef.current = trimmedNext;
+      }
+    },
+    [setError]
+  );
 
   // The one way to abandon the field's contents: through
   // `handleSecretChange`, so a slow in-flight clipboard read is always
@@ -559,6 +655,9 @@ export default function ConnectScreen() {
   // not leave an empty-but-revealed field still holding screen-capture
   // protection.
   const clearField = useCallback(() => {
+    // The abandoned value's paste tracking dies with it: the next paste
+    // starts a fresh first-pasted candidate.
+    firstPastedSecretRef.current = '';
     handleSecretChange('');
     captureRequestedRef.current = false;
     captureReleaseRef.current?.();
@@ -588,20 +687,34 @@ export default function ConnectScreen() {
       // Register at paste time (never clobbering an app-copied primary):
       // if the probe then fails or the paste is abandoned, the registry's
       // deadline sweep, discard compare-clear and wipe coverage still
-      // blank it instead of leaving the key pasteable indefinitely.
-      rememberCopiedSecretSecondary(trimmedPaste);
-      handleSecretChange(trimmedPaste.slice(0, SECRET_MAX_LENGTH));
+      // blank it instead of leaving the key pasteable indefinitely. Only
+      // the `SECRET_MAX_LENGTH` slice is ever registered or retained as
+      // the first-pasted candidate (#7): registering the whole clipboard
+      // document kept an arbitrarily large unrelated document in memory
+      // (and hashed it whole on web) for the registry's retention window,
+      // bypassing the cap that bounds the field, the submit and every
+      // other registration.
+      const pastedSlice = trimmedPaste.slice(0, SECRET_MAX_LENGTH);
+      firstPastedSecretRef.current = pastedSlice;
+      rememberCopiedSecretSecondary(pastedSlice);
+      handleSecretChange(pastedSlice);
     } catch {
       if (pasteSeqRef.current !== seq) return;
       say('Clipboard unavailable — type the key or use your system paste menu.');
     }
   }, [busy, handleSecretChange, say]);
 
+  // Stable across keystrokes (#3): the candidate is read from the
+  // synchronous `secretRef` mirror and the wait error from the store /
+  // `errorRef` mirror, never the rendered `trimmed`/`error` values — so
+  // the Connect button leaf below can be memoized and a typing burst does
+  // not re-execute the primary-button subtree per character.
   const onConnect = useCallback(async () => {
     if (busyRef.current) return;
     pasteSeqRef.current += 1;
     Keyboard.dismiss();
-    if (!trimmed) {
+    const candidate = secretRef.current.replace(/\s+/g, '');
+    if (!candidate) {
       setError(
         new ApiError({
           kind: 'bad_request',
@@ -614,14 +727,23 @@ export default function ConnectScreen() {
     // Store-level waits are gated here as well as in the button: the
     // keyboard-submit path funnels through this handler, so an active
     // Retry-After wait refuses without probing and keeps the retained
-    // error (with its countdown) on screen.
-    if (error && retryAfterRemainingMs(error) > 0) return;
+    // error (with its countdown) on screen. Both mirrors are read fresh:
+    // the store copy (retained across mounts, e.g. a seeded wait) and
+    // this screen's own copy (a rejection from an earlier submit here,
+    // which `connect()` deliberately never writes into the store) — a
+    // store-only read would let the keyboard path re-probe inside a wait
+    // this screen itself earned.
+    const storeError = useCredentialStore.getState().error;
+    const waitingError =
+      (storeError && retryAfterRemainingMs(storeError) > 0 ? storeError : null) ??
+      (errorRef.current && retryAfterRemainingMs(errorRef.current) > 0 ? errorRef.current : null);
+    if (waitingError) return;
     busyRef.current = true;
     setBusy(true);
     setError(null);
     clearError();
     try {
-      await connect(trimmed);
+      await connect(candidate);
       const after = useCredentialStore.getState();
       if (after.status !== 'connected' || !after.profile) return;
       // Secondary slot, never the primary: the pasted key may be a different
@@ -630,7 +752,8 @@ export default function ConnectScreen() {
       // would evict that earlier copy's only wipe coverage while the
       // clipboard still holds it; the secondary slot covers this paste
       // alongside it, and `clearCopiedSecretNow` compares both slots.
-      rememberCopiedSecretSecondary(trimmed);
+      rememberCopiedSecretSecondary(candidate);
+      firstPastedSecretRef.current = '';
       void clearCopiedSecretNow();
       void haptics.success();
       secretRef.current = '';
@@ -644,6 +767,14 @@ export default function ConnectScreen() {
       const apiErr = toApiError(err);
       if (apiErr.kind === 'cancelled') return;
       void haptics.error();
+      // Announce the rejection natively, here (#5): the store delegates
+      // announcement of a `connect()`-driven rejection to this screen,
+      // but the `ErrorState` it mounts below never announces a first
+      // mount on native (its change-detector seeds the mount message),
+      // so a TalkBack/VoiceOver user heard only the button re-enable.
+      // Native-only: on web the alert block's own DOM mutation is the
+      // single speaker, and announcing here too would double-speak.
+      if (Platform.OS !== 'web') announce(apiErr.message);
       setError(apiErr);
     } finally {
       busyRef.current = false;
@@ -651,7 +782,7 @@ export default function ConnectScreen() {
       setConfirmingBusy(false);
       setConfirmingDiscard(false);
     }
-  }, [clearError, connect, error, trimmed]);
+  }, [clearError, connect, setError]);
 
   const handleKeepEditing = useCallback(() => {
     pendingRemoveActionRef.current = null;
@@ -662,7 +793,7 @@ export default function ConnectScreen() {
     // The discard sheet promises the pasted key is cleared from this
     // screen; the clipboard copy must not survive it either. Compare-clear
     // (register + blank only on an exact match) before navigating away.
-    void clearPastedKeyFromClipboard(secretRef.current);
+    void clearPastedKeyFromClipboard(secretRef.current, firstPastedSecretRef.current);
     const action = pendingRemoveActionRef.current;
     pendingRemoveActionRef.current = null;
     discardAllowedRef.current = true;
@@ -742,50 +873,37 @@ export default function ConnectScreen() {
         <Text variant="callout" tone="secondary">
           {guidanceCopy.verdict}
         </Text>
-        {/* Reserved slot (three scaled caption lines) for the Management
-            consequence row: always rendered so flipping the guidance tier
-            swaps the warning row into space that was already there instead
-            of pushing the field and Connect down (however far, at raised
-            font scales), and the consequence reads as its own warning —
-            glyph + warning tone — not as a second sentence of marketing
-            verdict in plain secondary text. */}
-        <View
-          style={[
-            styles.hintRow,
-            { gap: theme.spacing.sm, minHeight: scaledCaptionLineHeight * 3 },
-          ]}
-        >
-          {guidanceTier === 'management' ? (
-            <>
-              <Icon name="warning" size={16} color={theme.colors.warning} />
-              <Text variant="caption" tone="warning" style={styles.hintText}>
-                {MANAGEMENT_CONSEQUENCE}
-              </Text>
-            </>
-          ) : null}
-        </View>
-        {/* Reserved slot (two caption lines) while a stored key exists or is
-            still hydrating: the late-hydration arrival of this warning then
-            swaps into space that was already there instead of pushing the
-            field and Connect down. Once hydration settles with no stored
-            key the slot is not rendered at all, so a genuine first run
-            pays no blank height for a warning that cannot come. */}
+        {/* The Management-consequence warning row, rendered ONLY while
+            the management guidance is on screen (#0) — reserving it on the
+            default regular path left a permanent blank band between the
+            verdict and the field on small phones. Accepting the shift on
+            the user-tapped tier flip (the row press is below the field,
+            so the pressed row itself never moves) buys that band back.
+            While rendered, the slot reserves the row's font-scale-aware
+            wrapped height (#6) and the consequence reads as its own
+            warning — glyph + warning tone — not as a second sentence of
+            marketing verdict in plain secondary text. */}
+        {guidanceTier === 'management' ? (
+          <ReservedNoticeRow
+            testID="connect-management-consequence-slot"
+            text={MANAGEMENT_CONSEQUENCE}
+            reserveTexts={[MANAGEMENT_CONSEQUENCE]}
+          />
+        ) : null}
+        {/* Reserved slot while a stored key exists or is still hydrating:
+            the late-hydration arrival of this warning then swaps into
+            space that was already there instead of pushing the field and
+            Connect down. Once hydration settles with no stored key the
+            slot is not rendered at all, so a genuine first run pays no
+            blank height for a warning that cannot come. The reserve is
+            sized from the warning's own wrapped height at the current
+            font scale (#6), not a fixed line count. */}
         {profile || !hydrated ? (
-          <View
-            style={[
-              styles.hintRow,
-              { gap: theme.spacing.sm, minHeight: scaledCaptionLineHeight * 2 },
-            ]}
-          >
-            {profile ? (
-              <>
-                <Icon name="warning" size={16} color={theme.colors.warning} />
-                <Text variant="caption" tone="warning" style={styles.hintText}>
-                  {storedKeyWarning}
-                </Text>
-              </>
-            ) : null}
-          </View>
+          <ReservedNoticeRow
+            testID="connect-stored-key-slot"
+            text={profile ? storedKeyWarning : null}
+            reserveTexts={[storedKeyWarning]}
+          />
         ) : null}
       </Section>
 
@@ -818,7 +936,7 @@ export default function ConnectScreen() {
             // Registration backstop for a secret typed char by char (no
             // paste-shaped delta): once the field is left, the typed
             // value is the clipboard-relevant secret to cover.
-            const trimmedSecret = secretRef.current.replace(/\s+/g, '');
+            const trimmedSecret = secretRef.current.replace(/\s+/g, '').slice(0, SECRET_MAX_LENGTH);
             if (trimmedSecret) rememberCopiedSecretSecondary(trimmedSecret);
           }}
           editable={!busy}
@@ -830,6 +948,7 @@ export default function ConnectScreen() {
           placeholder="sk-or-v1-…"
           footer={
             <SecretFooter
+              ephemeral={ephemeral}
               showWarning={showWarning}
               isEmpty={trimmed.length === 0}
               captureBlocked={captureBlocked}
@@ -857,21 +976,16 @@ export default function ConnectScreen() {
                 and retry all lead-align): the centred full-screen
                 composition broke the form's left edge, and a container-only
                 style override could not un-centre the inner alert block. */}
-            <ErrorState
-              error={error}
-              compact
-              align="start"
-              onRetry={
-                // A seeded (mount) error with an empty field must keep its
-                // explanation: an unconditional retry fires `onConnect`
-                // empty and replaces it with 'Paste a key first.'. Real
-                // submit errors only arise from a non-empty submit (and any
-                // edit clears them), so gating on the trimmed secret is
-                // exact, not a special case for seeded errors.
-                error.retryable && trimmed.length > 0 ? () => void onConnect() : undefined
-              }
-              busy={busy}
-            />
+            {/* No `onRetry` (#1): the Connect primary directly above is
+                the single submit/retry control — Settings' account card
+                solved this the same way ("the Re-verify button below is
+                the single busy/disabled retry control"). Two accent-filled
+                primaries for one action (`Connect` + ErrorState's `Try
+                again`, both disabled during a Retry-After wait) read as
+                competing calls to action on the app's most important
+                screen. ErrorState's explanation/wait prose renders
+                independently of the button, so nothing is lost. */}
+            <ErrorState error={error} compact align="start" busy={busy} />
             {!error.retryable ? (
               <View style={[styles.retryRow, { marginTop: theme.spacing.md }]}>
                 <Button
@@ -983,7 +1097,7 @@ export default function ConnectScreen() {
  * countdown below the button uses the same minute-ceiling format);
  * otherwise it is the storage-aware verify hint from the screen.
  */
-function ConnectButton({
+const ConnectButton = memo(function ConnectButton({
   buttonRef,
   canSubmitBase,
   busy,
@@ -1011,8 +1125,64 @@ function ConnectButton({
       disabled={!canSubmitBase || waiting}
       block
       size="lg"
-      accessibilityHint={waiting ? `Try again in ${formatWaitDuration(remainingMs)}` : defaultHint}
+      accessibilityHint={
+        waiting ? `Try again in ${formatWaitDurationSpelled(remainingMs)}` : defaultHint
+      }
     />
+  );
+});
+
+/**
+ * One reserved notice row (warning glyph + caption text) whose floor is
+ * the tallest wrapped height any of its `reserveTexts` needs at 360dp
+ * under the current font scale (#6) — estimated up front so the first
+ * reveal/flip/late-hydration swap cannot shove what sits below, then
+ * grown to the MEASURED line count (`onTextLayout`, the Display/TextField
+ * measurer precedent) so an estimate beaten by an unlucky word wrap on
+ * the real device corrects to the true height instead of overflowing.
+ * `text: null` renders the empty reserved band (the still-hydrating
+ * stored-key slot). The measured floor only ever grows within a mount:
+ * a shorter notice swapping in must not shrink the slot under the
+ * content below it.
+ */
+function ReservedNoticeRow({
+  text,
+  warning = true,
+  reserveTexts,
+  testID,
+}: {
+  text: string | null;
+  warning?: boolean;
+  reserveTexts: readonly string[];
+  testID?: string;
+}) {
+  const theme = useTheme();
+  const { fontScale, scaledLineHeight } = useCaptionMetrics();
+  const [measuredLines, setMeasuredLines] = useState(0);
+  const estimatedLines = Math.max(
+    1,
+    ...reserveTexts.map((reserveText) => reservedCaptionLines(reserveText, fontScale))
+  );
+  const minHeight = Math.max(estimatedLines, measuredLines) * scaledLineHeight;
+  return (
+    <View testID={testID} style={[styles.hintRow, { gap: theme.spacing.sm, minHeight }]}>
+      {text ? (
+        <>
+          {warning ? <Icon name="warning" size={16} color={theme.colors.warning} /> : null}
+          <Text
+            variant="caption"
+            tone={warning ? 'warning' : 'tertiary'}
+            style={styles.hintText}
+            onTextLayout={(event) => {
+              const lines = event.nativeEvent.lines.length;
+              if (lines > 0) setMeasuredLines((current) => Math.max(current, lines));
+            }}
+          >
+            {text}
+          </Text>
+        </>
+      ) : null}
+    </View>
   );
 }
 
@@ -1078,6 +1248,7 @@ const GetKeySection = memo(function GetKeySection({
  *  Memoized on primitives + stable callbacks so a keystroke that changes
  *  none of them skips the footer subtree (and its Button allocations). */
 const SecretFooter = memo(function SecretFooter({
+  ephemeral,
   showWarning,
   isEmpty,
   captureBlocked,
@@ -1086,6 +1257,7 @@ const SecretFooter = memo(function SecretFooter({
   onPaste,
   onToggleReveal,
 }: {
+  ephemeral: boolean;
   showWarning: boolean;
   isEmpty: boolean;
   captureBlocked: boolean;
@@ -1095,15 +1267,20 @@ const SecretFooter = memo(function SecretFooter({
   onToggleReveal: () => void;
 }) {
   const theme = useTheme();
-  const scaledCaptionLineHeight = useScaledCaptionLineHeight();
-  // One reserved notice slot (three scaled caption lines — the longest
-  // notice at 360dp) carries whichever notice is current: the off-pattern
-  // warning swaps against the one-line hint, and revealing swaps in the
-  // keyboard/capture warning. Because the slot's height never changes,
-  // none of those swaps push Paste/Show or the Connect button below them
-  // at the moment the user reaches for Connect. Priority while revealed:
+  // One reserved notice slot carries whichever notice is current: the
+  // off-pattern warning swaps against the one-line hint, and revealing
+  // swaps in the keyboard/capture warning. The slot reserves the tallest
+  // notice's wrapped height at 360dp under the current font scale (#6 —
+  // a fixed three lines under-reserved the longest notice at 1.3x+ and
+  // the reveal shoved Paste/Show and Connect down), so none of those
+  // swaps push Paste/Show or the Connect button below them at the moment
+  // the user reaches for Connect. Priority while revealed:
   // capture+keyboard, then format+keyboard, then keyboard alone; the
   // format hint is the only casualty, and only while the key is shown.
+  // The non-warning lines branch on ephemeral storage (#2): web holds the
+  // key in memory only, so "saved/stored" must never be promised there.
+  const emptyHint = ephemeral ? EMPTY_HINT_EPHEMERAL : EMPTY_HINT_STORED;
+  const looksValidHint = ephemeral ? LOOKS_VALID_EPHEMERAL : LOOKS_VALID_STORED;
   const notice =
     captureBlocked && revealed
       ? { warning: true, text: CAPTURE_AND_KEYBOARD_WARNING }
@@ -1115,24 +1292,22 @@ const SecretFooter = memo(function SecretFooter({
             ? { warning: true, text: FORMAT_WARNING }
             : {
                 warning: false,
-                text: isEmpty
-                  ? 'The key is checked against OpenRouter before it is saved.'
-                  : 'Looks like an OpenRouter key. It will be verified before it is stored.',
+                text: isEmpty ? emptyHint : looksValidHint,
               };
   return (
     <View style={{ gap: theme.spacing.xs }}>
-      <View
-        style={[styles.hintRow, { gap: theme.spacing.sm, minHeight: scaledCaptionLineHeight * 3 }]}
-      >
-        {notice.warning ? <Icon name="warning" size={16} color={theme.colors.warning} /> : null}
-        <Text
-          variant="caption"
-          tone={notice.warning ? 'warning' : 'tertiary'}
-          style={styles.hintText}
-        >
-          {notice.text}
-        </Text>
-      </View>
+      <ReservedNoticeRow
+        text={notice.text}
+        warning={notice.warning}
+        reserveTexts={[
+          FORMAT_WARNING,
+          KEYBOARD_WARNING,
+          CAPTURE_AND_KEYBOARD_WARNING,
+          FORMAT_AND_KEYBOARD_WARNING,
+          emptyHint,
+          looksValidHint,
+        ]}
+      />
       <View style={[styles.footerActions, { gap: theme.spacing.sm }]}>
         <Button
           label="Paste"
@@ -1193,6 +1368,8 @@ const KeyTypeRow = memo(function KeyTypeRow({
   onAnnounce?: (msg: string) => void;
 }) {
   const theme = useTheme();
+  const fontScale = useDisplayFontScale();
+  const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
   return (
     <Pressable
       testID={`key-tier-${tier}`}
@@ -1239,18 +1416,19 @@ const KeyTypeRow = memo(function KeyTypeRow({
       ]}
     >
       <View style={{ padding: theme.spacing.lg, gap: theme.spacing.sm }}>
-        {/* Two-line floor for both tiers: the regular title wraps at 360dp
-            (and both wrap at raised font scales), so reserving two
-            bodyStrong lines keeps the sibling cards equal height, the gap
-            keeps the title clear of the pill, and the pill's top margin
-            aligns it to the first title line instead of the midpoint of
-            a two-line title. */}
+        {/* Two-line floor for both tiers, scaled by font scale (#6): the
+            regular title wraps at 360dp (and both wrap at raised font
+            scales), so reserving two bodyStrong lines — scaled, since a
+            real wrapped line at 2x is twice the token height — keeps the
+            sibling cards equal height, the gap keeps the title clear of
+            the pill, and the pill's top margin aligns it to the first
+            title line instead of the midpoint of a two-line title. */}
         <View
           style={[
             styles.cardHeader,
             {
               gap: theme.spacing.sm,
-              minHeight: theme.type.bodyStrong.lineHeight * 2,
+              minHeight: theme.type.bodyStrong.lineHeight * Math.ceil(2 * scale),
             },
           ]}
         >

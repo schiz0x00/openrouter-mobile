@@ -47,6 +47,31 @@ const USD = 'USD';
  */
 export const NO_SPEND_CAP_LABEL = 'No spend cap';
 
+/**
+ * Saturating accumulation: clamp to `±Number.MAX_VALUE`, preserving `NaN`.
+ * Individual huge-but-finite reported values render fine (the formatters
+ * switch to exponential notation), but an unchecked sum of two `1e308` rows
+ * overflows to `Infinity`, which every formatter dashes — reading as "not
+ * reported" for a value that very much was. Clamping each accumulation
+ * keeps the magnitude renderable instead of erasing it.
+ *
+ * The single owner lives here, beside the formatters that consume the
+ * results: `lib/format/dates` and the chart components can import it
+ * without reaching into `lib/analytics/series` (which itself imports
+ * `dates.ts` — an import back would be a cycle), and `series`/`summary`
+ * keep their local mirror rather than re-deriving a second clamp rule.
+ */
+export function saturate(value: number): number {
+  return Number.isNaN(value)
+    ? value
+    : Math.min(Number.MAX_VALUE, Math.max(-Number.MAX_VALUE, value));
+}
+
+/** `saturate(a + b)` — see {@link saturate}. */
+export function saturatedAdd(a: number, b: number): number {
+  return saturate(a + b);
+}
+
 /** Lazy cache of grouped formatters keyed by `min:max` fraction digits. Constructing an Intl.NumberFormat per call is the expensive part on hot list-row paths; the key set is bounded (fixed 0..10, percent 0..4, axis 0..12, plus (0,10)). */
 const formatterCache = new Map<string, Intl.NumberFormat>();
 function grouped(value: number, min: number, max: number): string {

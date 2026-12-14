@@ -34,6 +34,10 @@ import {
   type Theme,
   type ThemeColors,
 } from '../tokens';
+import {
+  blendHexOver,
+  negativeFillOpacityForTrack,
+} from '../../components/charts/rankedNegativeFill';
 
 function luminance(hex: string): number {
   const match = /^#([0-9a-f]{6})$/i.exec(hex);
@@ -211,6 +215,24 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
     expect(
       contrast(theme.colors.textSecondary, theme.colors.surfacePressedSunken)
     ).toBeGreaterThanOrEqual(4.5);
+    // The inks Segmented darkens to while pressed/hovered on this fill:
+    // `accentPressed` (not resting `accent`) and `textSecondary` must clear
+    // the text floor on it in both themes. Resting `accent` does not —
+    // in light it measures ~3.73:1 here (and `textTertiary` ~3.92:1) —
+    // which is exactly why the darkening to `accentPressed` exists while
+    // pressed; pinned below so the trap stays recorded, not rediscovered.
+    expect(
+      contrast(theme.colors.accentPressed, theme.colors.surfacePressedSunken)
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrast(theme.colors.textSecondary, theme.colors.surfacePressedSunken)
+    ).toBeGreaterThanOrEqual(4.5);
+    if (theme.name === 'light') {
+      expect(contrast(theme.colors.accent, theme.colors.surfacePressedSunken)).toBeLessThan(4.5);
+      expect(contrast(theme.colors.textTertiary, theme.colors.surfacePressedSunken)).toBeLessThan(
+        4.5
+      );
+    }
   });
 
   it('keeps the danger pressed fill a step beyond danger, with surface ink at 4.5:1', () => {
@@ -236,6 +258,14 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
     expect(contrast(theme.colors.accent, theme.colors.tabIndicatorActive)).toBeGreaterThanOrEqual(
       3
     );
+    // Text-grade pin for the selected LABEL: on Android the selected label
+    // sits on the indicator pill at 11pt, so it needs 4.5:1, not the 3:1
+    // graphical floor. Resting `accent` fails it in light (4.24:1 — the
+    // accentMuted trap, same fill value); `accentPressed` clears it
+    // (light 6.08:1, dark 7.91:1), which is why the selected label darkens.
+    expect(
+      contrast(theme.colors.accentPressed, theme.colors.tabIndicatorActive)
+    ).toBeGreaterThanOrEqual(4.5);
   });
 
   it('keeps the focused-tab hover/press wash at text contrast, a step above resting', () => {
@@ -283,6 +313,22 @@ describe('series palette', () => {
   it('darkens the formerly failing light slots to clear 4.5:1 on the light plane', () => {
     for (const colour of lightTheme.series) {
       expect(contrast(colour, lightTheme.chart.plane)).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('keeps the computed negative-fill blend at the 3:1 floor on the track', () => {
+    // A negative (refund/credit) row fills its series colour at the opacity
+    // `negativeFillOpacityForTrack` computes against the track. Pin that
+    // the *blended* result can never drift under the 3:1 floor the palette
+    // itself is pinned to above — the helper's whole job is holding that
+    // floor per colour/track pair, in both themes, for every slot.
+    for (const theme of [darkTheme, lightTheme]) {
+      for (const colour of theme.series) {
+        const opacity = negativeFillOpacityForTrack(colour, theme.colors.track);
+        const blended = blendHexOver(colour, theme.colors.track, opacity);
+        expect(blended).not.toBeNull();
+        expect(contrast(blended ?? '', theme.colors.track)).toBeGreaterThanOrEqual(3);
+      }
     }
   });
 });

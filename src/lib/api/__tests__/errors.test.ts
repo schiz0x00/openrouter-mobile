@@ -13,11 +13,16 @@
 import { CREDITS_URL, KEYS_URL, MANAGEMENT_KEYS_URL } from '../capabilities';
 import {
   ApiError,
+  MAX_CAUSE_MESSAGE_CHARS,
   MAX_RETRY_AFTER_MS,
   UNAUTHORIZED_REMEDY_BOTH_PAGES,
+  displayRemedy,
   errorFromResponse,
+  formatRetryAfterDuration,
+  formatRetryAfterDurationSpelled,
   retryAfterRemainingMs,
   retryAfterWaitRemedy,
+  retryAfterWaitRemedySpelled,
   toApiError,
   withRetryAfter,
   withUnauthorizedTierRemedy,
@@ -76,8 +81,14 @@ describe('401 from a presented key', () => {
       // no link — a tappable inference-keys link under a revoked Management
       // key silently downgraded its reader out of Management capabilities.
       expect(error.remedy).toBe(UNAUTHORIZED_REMEDY_BOTH_PAGES);
-      expect(error.remedy).toMatch(/API Keys/);
-      expect(error.remedy).toMatch(/Management Keys/);
+      // Both full verified paths, not the bare domain: the tier-blind copy
+      // is exactly what a Connect user with a rejected paste sees, and
+      // naming only openrouter.ai sent them homepage-hunting through
+      // Settings. No link row (remedyUrl null) because two destinations
+      // cannot share one.
+      expect(error.remedy).toContain('openrouter.ai/settings/keys');
+      expect(error.remedy).toContain('openrouter.ai/settings/management-keys');
+      expect(error.remedy).not.toContain('at openrouter.ai —');
       expect(error.remedyUrl).toBeNull();
       expect(error.retryable).toBe(false);
     }
@@ -439,6 +450,15 @@ describe('Retry-After carried on the error', () => {
     expect(retryAfterWaitRemedy(1_000)).toBe('Wait 1 second before trying again.');
     expect(retryAfterWaitRemedy(1_500)).toBe('Wait 2 seconds before trying again.');
     expect(retryAfterWaitRemedy(59_000)).toBe('Wait 59 seconds before trying again.');
+    // A fractional just-under-a-minute wait (59_001–59_999ms: an HTTP-date
+    // Retry-After delta is a whole-second target minus a fractional now)
+    // ceils to 60 seconds, so the minute dialect takes over there too —
+    // "60 seconds" beside a spoken "1 minute" was two dialects for one wait.
+    expect(formatRetryAfterDuration(59_001)).toBe('1m');
+    expect(formatRetryAfterDuration(59_500)).toBe('1m');
+    expect(formatRetryAfterDuration(59_999)).toBe('1m');
+    expect(retryAfterWaitRemedy(59_001)).toBe('Wait 1m before trying again.');
+    expect(retryAfterWaitRemedy(59_999)).toBe('Wait 1m before trying again.');
     // At/above a minute the compact dialect takes over (minutes rounded
     // up, never floored) — no raw "3600 seconds" at any magnitude.
     expect(retryAfterWaitRemedy(60_000)).toBe('Wait 1m before trying again.');
@@ -468,6 +488,181 @@ describe('envelope code validation (non-2xx path)', () => {
       const outer = errorFromResponse(400, { code, message: 'Bad shape' });
       expect(outer.code).toBeUndefined();
     }
+  });
+});
+
+describe('displayRemedy (the prose beside its link row)', () => {
+  it('strips the trailing path when a remedyUrl link row will render it', () => {
+    // The stored remedy keeps the full destination (plain-text surfaces
+    // render it with no link row); the display form beside the tappable
+    // row must not state the same URL twice.
+    const credits = errorFromResponse(402, {
+      error: { code: 402, message: 'Insufficient credits' },
+    });
+    expect(credits.remedyUrl).toBe(CREDITS_URL);
+    expect(displayRemedy(credits)).toBe('Add credits.');
+
+    const managementHint = errorFromResponse(403, {
+      error: { code: 403, message: 'Only management keys can perform this action' },
+    });
+    expect(managementHint.remedyUrl).toBe(MANAGEMENT_KEYS_URL);
+    expect(displayRemedy(managementHint)).toBe('This screen needs a Management API key.');
+
+    const rejected = errorFromResponse(401, { error: { code: 401, message: 'Unauthorized' } });
+    expect(displayRemedy(withUnauthorizedTierRemedy(rejected, 'management'))).toBe(
+      'Check the key, or create a new one.'
+    );
+    expect(displayRemedy(withUnauthorizedTierRemedy(rejected, 'regular'))).toBe(
+      'Check the key, or create a new one.'
+    );
+    expect(withUnauthorizedTierRemedy(rejected, 'regular').remedyUrl).toBe(KEYS_URL);
+
+    const creditsHint = errorFromResponse(400, {
+      error: { code: 400, message: 'Insufficient credits. Add credits to continue.' },
+    });
+    expect(creditsHint.remedyUrl).toBe(CREDITS_URL);
+    expect(displayRemedy(creditsHint)).toBe('Add credits.');
+  });
+
+  it('leaves the remedy unchanged when no link row renders', () => {
+    // Tier-blind both-pages: remedyUrl null, both paths stay in prose.
+    const rejected = errorFromResponse(401, { error: { code: 401, message: 'Unauthorized' } });
+    expect(displayRemedy(rejected)).toBe(UNAUTHORIZED_REMEDY_BOTH_PAGES);
+    expect(displayRemedy(withUnauthorizedTierRemedy(rejected, null))).toBe(
+      UNAUTHORIZED_REMEDY_BOTH_PAGES
+    );
+
+    // No carried URL (kind bad_request derives no link): dead prose is
+    // still the only statement of the destination, so it stays.
+    const paste = new ApiError({
+      kind: 'bad_request',
+      message: 'Paste a key first.',
+      remedy: 'Create one at openrouter.ai/settings/keys.',
+    });
+    expect(displayRemedy(paste)).toBe('Create one at openrouter.ai/settings/keys.');
+
+    // Unauthenticated errors never render a link row, even if a string
+    // URL was (mis)carried — the prose must keep naming the destination.
+    const keyless = new ApiError({
+      kind: 'insufficient_credits',
+      message: 'OpenRouter did not accept this request.',
+      remedy: 'Add credits at openrouter.ai/settings/credits.',
+      remedyUrl: CREDITS_URL,
+      authenticated: false,
+    });
+    expect(displayRemedy(keyless)).toBe('Add credits at openrouter.ai/settings/credits.');
+  });
+
+  it('returns undefined when the remedy was only the destination', () => {
+    const urlOnly = new ApiError({
+      kind: 'insufficient_credits',
+      message: 'Your OpenRouter account is out of credits.',
+      remedy: 'openrouter.ai/settings/credits.',
+    });
+    expect(displayRemedy(urlOnly)).toBeUndefined();
+    expect(
+      displayRemedy(
+        new ApiError({ kind: 'timeout', message: 'OpenRouter took too long to respond.' })
+      )
+    ).toBeUndefined();
+  });
+});
+
+describe('spelled wait durations (the form assistive tech speaks)', () => {
+  it('spells units at every magnitude with the same ceiling rounding', () => {
+    expect(formatRetryAfterDurationSpelled(500)).toBe('1 second');
+    expect(formatRetryAfterDurationSpelled(45_000)).toBe('45 seconds');
+    // The just-under-a-minute boundary ceils into the minute wording here
+    // too — never "60 seconds".
+    expect(formatRetryAfterDurationSpelled(59_500)).toBe('1 minute');
+    expect(formatRetryAfterDurationSpelled(59_999)).toBe('1 minute');
+    expect(formatRetryAfterDurationSpelled(60_000)).toBe('1 minute');
+    expect(formatRetryAfterDurationSpelled(90_000)).toBe('2 minutes');
+    expect(formatRetryAfterDurationSpelled(3_600_000)).toBe('1 hour');
+    expect(formatRetryAfterDurationSpelled(5_400_000)).toBe('1 hour 30 minutes');
+    expect(retryAfterWaitRemedySpelled(90_000)).toBe('Wait 2 minutes before trying again.');
+    expect(retryAfterWaitRemedySpelled(59_500)).toBe('Wait 1 minute before trying again.');
+  });
+});
+
+describe('retained cause (bounded and non-enumerable)', () => {
+  it('reduces a parsed wire body to a small summary, dropping its payload', () => {
+    const body = {
+      error: {
+        code: 500,
+        message: 'm'.repeat(5_000),
+        metadata: { blob: 'y'.repeat(100_000) },
+      },
+      data: 'z'.repeat(100_000),
+    };
+    const error = errorFromResponse(500, body);
+    expect(MAX_CAUSE_MESSAGE_CHARS).toBe(200);
+    expect(error.cause).toEqual({
+      status: 500,
+      code: 500,
+      message: `${'m'.repeat(MAX_CAUSE_MESSAGE_CHARS - 1)}…`,
+    });
+    expect(error.cause).not.toBe(body);
+    // Serialising the error (state inspection, crash reports) ships none
+    // of the body: the cause is non-enumerable, the vault treatment.
+    expect(Object.keys(error)).not.toContain('cause');
+    expect(Object.getOwnPropertyDescriptor(error, 'cause')?.enumerable).toBe(false);
+    const serialised = JSON.stringify(error);
+    expect(serialised).not.toContain('yyyy');
+    expect(serialised).not.toContain('zzzz');
+    expect(serialised).not.toContain('mmmm');
+  });
+
+  it('keeps only status/code/truncated message from a small body too', () => {
+    const error = errorFromResponse(404, {
+      error: { code: 404, message: 'Not found' },
+      payload: 'p'.repeat(5_000),
+    });
+    expect(error.cause).toEqual({ status: 404, code: 404, message: 'Not found' });
+  });
+
+  it('bounds a directly-constructed non-Error cause the same way', () => {
+    const error = new ApiError({
+      kind: 'unknown',
+      message: 'This could not be loaded.',
+      cause: { error: { code: 'odd', message: 'q'.repeat(1_000) }, blob: 'b'.repeat(10_000) },
+    });
+    expect(error.cause).toEqual({
+      code: 'odd',
+      message: `${'q'.repeat(MAX_CAUSE_MESSAGE_CHARS - 1)}…`,
+    });
+  });
+
+  it('keeps small transport/schema Error causes by identity', () => {
+    const cause = new Error('validation failed');
+    expect(new ApiError({ kind: 'parse', message: 'Unreadable.', cause }).cause).toBe(cause);
+    expect(toApiError(cause).cause).toBe(cause);
+  });
+
+  it('preserves the bounded cause through the rebuilds', () => {
+    const refused = errorFromResponse(429, {
+      error: { code: 429, message: 'Too many requests' },
+      payload: 'p'.repeat(5_000),
+    });
+    const summary = { status: 429, code: 429, message: 'Too many requests' };
+    expect(refused.cause).toEqual(summary);
+    expect(withRetryAfter(refused, 60_000, 0).cause).toEqual(summary);
+
+    const rejected = errorFromResponse(401, {
+      error: { code: 401, message: 'Unauthorized' },
+      payload: 'p'.repeat(5_000),
+    });
+    expect(withUnauthorizedTierRemedy(rejected, 'management').cause).toEqual({
+      status: 401,
+      code: 401,
+      message: 'Unauthorized',
+    });
+  });
+
+  it('stamps no cause property at all when none was supplied', () => {
+    const error = new ApiError({ kind: 'unknown', message: 'This could not be loaded.' });
+    expect(error.cause).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(error, 'cause')).toBe(false);
   });
 });
 

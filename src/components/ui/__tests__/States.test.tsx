@@ -381,6 +381,61 @@ describe('PartialNotice', () => {
     }
   });
 
+  it('announceOnMount speaks a directly-mounted present notice exactly once (the conditional-mount production shape)', async () => {
+    // Every production caller mounts this notice inside its failure
+    // ternary (`{failed ? <PartialNotice/> : null}`), so a failed
+    // retained-data refresh is a fresh mount already present — the
+    // absent→present rerender above never happens in production. With
+    // `announceOnMount` the mount label is the transition and speaks
+    // once; without it (the test above) that shape was silent on native.
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const view = (failedCount: number) => (
+      <ThemeProvider>
+        <PartialNotice failedCount={failedCount} noun="refresh" announceOnMount />
+      </ThemeProvider>
+    );
+    try {
+      const rendered = await render(view(1));
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith("Couldn't refresh");
+      // A quiet rerender does not repeat it.
+      await rendered.rerender(view(1));
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announceOnMount waits for focus: a blurred conditional mount speaks once on return', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const view = () => (
+      <ThemeProvider>
+        <PartialNotice failedCount={1} noun="refresh" announceOnMount />
+      </ThemeProvider>
+    );
+    try {
+      mockTabFocused = false;
+      const rendered = await render(view());
+      // Mounted blurred (a background tab's refresh failing): the gate
+      // holds the announcement — refs do not advance while inactive — so
+      // nothing speaks over the focused tab.
+      expect(spy).not.toHaveBeenCalled();
+      mockTabFocused = true;
+      await rendered.rerender(view());
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith("Couldn't refresh");
+      await rendered.rerender(view());
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      mockTabFocused = true;
+      spy.mockRestore();
+    }
+  });
+
   it('alert={false} drops the assertive role and the native announcement (the FreshnessNote flip owns it)', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -489,7 +544,9 @@ describe('PartialNotice', () => {
           disabledUntil={Date.now() + 30_000}
         />
       );
-      const retry = screen.getByLabelText("Couldn't refresh — Retry");
+      // While the wait runs the retry's accessible name spells it out
+      // (the `ErrorState` pattern) instead of a bare disabled "Retry".
+      const retry = screen.getByLabelText("Couldn't refresh — Retry — try again in 30 seconds");
       expect(retry.props.accessibilityState).toMatchObject({ disabled: true });
       await fireEvent.press(retry);
       expect(onRetry).not.toHaveBeenCalled();
@@ -504,6 +561,50 @@ describe('PartialNotice', () => {
       await fireEvent.press(enabled);
       expect(onRetry).toHaveBeenCalledTimes(1);
     } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('shows the wait beside the sentence while disabledUntil runs, without re-announcing per tick', async () => {
+    jest.useFakeTimers();
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const onRetry = jest.fn();
+      const until = Date.now() + 65_000;
+      const view = (failedCount: number) => (
+        <ThemeProvider>
+          <PartialNotice
+            failedCount={failedCount}
+            noun="refresh"
+            onRetry={onRetry}
+            disabledUntil={until}
+          />
+        </ThemeProvider>
+      );
+      const rendered = await render(view(0));
+      await rendered.rerender(view(1));
+      // The absent→present transition announces the static label once…
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith("Couldn't refresh");
+      // …the alert region's label stays that static sentence (the wait is
+      // NOT folded into it, or every tick would re-trip this announcement)…
+      expect(screen.getByRole('alert').props.accessibilityLabel).toBe("Couldn't refresh");
+      // …and the wait is visible beside it, counting down.
+      expect(screen.getByText(/Wait 2m to retry/)).toBeTruthy();
+      expect(screen.getByLabelText(/try again in 2 minutes/)).toBeTruthy();
+
+      await act(async () => {
+        jest.advanceTimersByTime(10_000);
+      });
+      // Per-tick renames/suffix updates announce nothing: still exactly
+      // the one transition announcement, never a wait utterance.
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(screen.getByText(/Wait \d+s to retry/)).toBeTruthy();
+      expect(screen.queryByText(/Wait 2m to retry/)).toBeNull();
+    } finally {
+      spy.mockRestore();
       jest.useRealTimers();
     }
   });
@@ -536,8 +637,10 @@ describe('PartialNotice', () => {
         </ThemeProvider>
       );
       const rendered = await render(makeTree());
+      // The name carries the spelled wait while waiting, so match by
+      // pattern across the wait's whole span (30s → 5s) and its expiry.
       const retryState = () =>
-        screen.getByLabelText("Couldn't refresh — Retry").props.accessibilityState as
+        screen.getByLabelText(/Couldn't refresh — Retry/).props.accessibilityState as
           { disabled?: boolean } | undefined;
       expect(retryState()?.disabled).toBe(true);
 
@@ -722,6 +825,35 @@ describe('Notice', () => {
       expect(webSpy).not.toHaveBeenCalled();
     } finally {
       webSpy.mockRestore();
+    }
+  });
+
+  it('announceOnMount speaks a directly-mounted alert notice exactly once on native', async () => {
+    // The conditionally-mounted shape: an alert notice whose appearance
+    // mid-session IS the transition. The default mount-seeded ref (pinned
+    // above) stays silent for notices present at a screen's first mount.
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const view = () => (
+      <ThemeProvider>
+        <Notice
+          tone="danger"
+          title="Refresh failed"
+          body="Showing older data."
+          alert
+          announceOnMount
+        />
+      </ThemeProvider>
+    );
+    try {
+      const rendered = await render(view());
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy).toHaveBeenCalledWith('Refresh failed Showing older data.');
+      await rendered.rerender(view());
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
     }
   });
 
@@ -1106,6 +1238,22 @@ describe('ErrorState', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('renders the Retry-After countdown label with tabular figures so the button does not jitter per tick', async () => {
+    const error = new ApiError({
+      kind: 'rate_limited',
+      message: 'OpenRouter is rate limiting this key.',
+      retryable: true,
+      retryAfterMs: 30_000,
+    });
+    await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
+    expect(screen.getByText('Try again in 30s')).toBeTruthy();
+    // The enforceable contract (jest has no real font metrics to measure
+    // a pixel width against): the tabular flag reaches the visible label
+    // `Text`, so its figures render at equal widths and the
+    // shrink-wrapped button stops breathing wider/narrower each tick.
+    expect(flatStyleOf(screen.getByText('Try again in 30s')).fontVariant).toEqual(['tabular-nums']);
   });
 
   it('formats a multi-hour Retry-After in hours, not unbounded minutes', async () => {
@@ -1817,7 +1965,11 @@ describe('Disclosure', () => {
 
   it('calls no native focus move when the subtree has no direct text to land on', async () => {
     const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
     spy.mockClear();
+    announceSpy.mockClear();
     try {
       await renderInTheme(
         <Disclosure>
@@ -1827,11 +1979,80 @@ describe('Disclosure', () => {
         </Disclosure>
       );
       await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
-      // Fallback: the toggle's expanded state + insertion order carry it —
-      // focusing the non-accessible wrapper would be a silent no-op.
+      // Fallback: focusing the non-accessible wrapper would be a silent
+      // no-op, so on iOS the title is announced (the Android parity move)
+      // instead of silently keeping focus on the toggle.
       expect(spy).not.toHaveBeenCalled();
+      expect(announceSpy).toHaveBeenCalledWith('Why this matters');
     } finally {
       spy.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('focuses the first text of a multi-child disclosure on expand (top-level children array)', async () => {
+    const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
+    spy.mockClear();
+    // Settings' legal/security/about disclosures pass several JSX children
+    // (`<Text>` + a mapped list + `<Text>`), which React hands over as an
+    // ARRAY — not a valid element, so a walk that only recurses elements
+    // returned it untouched, captured nothing, and the iOS focus move
+    // silently no-opped. The array must be entered with the same walk.
+    const firstTextRef = React.createRef<React.ComponentRef<typeof Text>>();
+    try {
+      await renderInTheme(
+        <Disclosure title="Legal">
+          <Text ref={firstTextRef}>First paragraph.</Text>
+          {['Second paragraph.'].map((line) => (
+            <Text key={line}>{line}</Text>
+          ))}
+        </Disclosure>
+      );
+      await fireEvent.press(screen.getByRole('button', { name: 'Legal' }));
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(firstTextRef.current).not.toBeNull();
+      const expected =
+        findNodeHandle(firstTextRef.current as never) ?? (firstTextRef.current as unknown);
+      expect(spy.mock.calls[0]?.[0]).toBe(expected);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces the title on iOS when the revealed text is inside a child component (opaque subtree)', async () => {
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    focusSpy.mockClear();
+    announceSpy.mockClear();
+    // Connect's "Why this matters" shape: paragraphs rendered inside
+    // `<Bullet>` components. The walk cannot see through the component
+    // boundary to the `Text` it renders, so nothing is captured — the
+    // iOS fallback announces the title instead of silently doing nothing
+    // (expanded state + insertion order alone left the revealed text
+    // below the fold unlanded-on).
+    function Bullet() {
+      return <Text>Inside the bullet.</Text>;
+    }
+    try {
+      await renderInTheme(
+        <Disclosure>
+          <View>
+            <Bullet />
+            <Bullet />
+          </View>
+        </Disclosure>
+      );
+      await fireEvent.press(screen.getByRole('button', { name: 'Why this matters' }));
+      expect(screen.getAllByText('Inside the bullet.')).toHaveLength(2);
+      expect(focusSpy).not.toHaveBeenCalled();
+      expect(announceSpy).toHaveBeenCalledWith('Why this matters');
+    } finally {
+      focusSpy.mockRestore();
+      announceSpy.mockRestore();
     }
   });
 
@@ -2550,6 +2771,133 @@ describe('SkeletonPulse / SkeletonBars', () => {
       });
       expect(cancelSpy.mock.calls.length).toBeGreaterThan(cancelsBefore);
     } finally {
+      mock.withRepeat = originalRepeat;
+      mock.cancelAnimation = originalCancel;
+    }
+  });
+
+  it('cancels the shared pulse on blur/background and restarts it exactly once on refocus', async () => {
+    // The active-count contract: the loop must stop when its last ACTIVE
+    // pulse blurs/backgrounds (NativeTabs keeps the screen mounted, so a
+    // mount refcount alone leaves the infinite `withRepeat` evaluating for
+    // an unseen tab all session), and refocusing must start it exactly
+    // once more — not per sibling, not stuck cancelled.
+    const mock = jest.requireMock('react-native-reanimated') as {
+      withRepeat: (...args: unknown[]) => unknown;
+      cancelAnimation: (...args: unknown[]) => unknown;
+    };
+    const originalRepeat = mock.withRepeat;
+    const originalCancel = mock.cancelAnimation;
+    const repeatSpy = jest.fn((...args: unknown[]) => originalRepeat(...args));
+    const cancelSpy = jest.fn((...args: unknown[]) => originalCancel(...args));
+    mock.withRepeat = repeatSpy;
+    mock.cancelAnimation = cancelSpy;
+    const view = () => (
+      <ThemeProvider>
+        <SkeletonPulse>
+          <Skeleton width={80} height={14} />
+        </SkeletonPulse>
+        <SkeletonPulse accessibilityLabel="Loading keys">
+          <Skeleton width={80} height={14} />
+        </SkeletonPulse>
+      </ThemeProvider>
+    );
+    try {
+      const rendered = await render(view());
+      expect(repeatSpy).toHaveBeenCalledTimes(1);
+
+      // Tab blur: the last active claim releases — cancel + rest.
+      mockTabFocused = false;
+      await rendered.rerender(view());
+      const cancelsAfterBlur = cancelSpy.mock.calls.length;
+      expect(cancelsAfterBlur).toBeGreaterThan(0);
+      expect(repeatSpy).toHaveBeenCalledTimes(1);
+
+      // Staying blurred (background fetch still pending) cancels no more
+      // and restarts nothing.
+      await rendered.rerender(view());
+      expect(cancelSpy.mock.calls.length).toBe(cancelsAfterBlur);
+      expect(repeatSpy).toHaveBeenCalledTimes(1);
+
+      // Refocus: exactly one restart for the whole sibling group.
+      mockTabFocused = true;
+      await rendered.rerender(view());
+      expect(repeatSpy).toHaveBeenCalledTimes(2);
+
+      // App backgrounding releases the claim the same way.
+      mockAppActive = false;
+      await rendered.rerender(view());
+      expect(cancelSpy.mock.calls.length).toBeGreaterThan(cancelsAfterBlur);
+      expect(repeatSpy).toHaveBeenCalledTimes(2);
+      mockAppActive = true;
+      await rendered.rerender(view());
+      expect(repeatSpy).toHaveBeenCalledTimes(3);
+    } finally {
+      mockTabFocused = true;
+      mockAppActive = true;
+      mock.withRepeat = originalRepeat;
+      mock.cancelAnimation = originalCancel;
+    }
+  });
+
+  it('cancels when the focused starter unmounts leaving only a blurred sibling mounted', async () => {
+    // Round-8 regression shape: the focused pulse starts the shared loop
+    // and unmounts (its data lands) while a blurred tab's pulse stays
+    // mounted. The mount refcount never reached zero, so the loop ran
+    // forever writing opacity to a hidden view. The blurred sibling must
+    // hold no claim, the starter's unmount must not double-release, and
+    // refocusing the survivor must restart cleanly.
+    const mock = jest.requireMock('react-native-reanimated') as {
+      withRepeat: (...args: unknown[]) => unknown;
+      cancelAnimation: (...args: unknown[]) => unknown;
+    };
+    const originalRepeat = mock.withRepeat;
+    const originalCancel = mock.cancelAnimation;
+    const repeatSpy = jest.fn((...args: unknown[]) => originalRepeat(...args));
+    const cancelSpy = jest.fn((...args: unknown[]) => originalCancel(...args));
+    mock.withRepeat = repeatSpy;
+    mock.cancelAnimation = cancelSpy;
+    const both = () => (
+      <ThemeProvider>
+        <SkeletonPulse key="starter">
+          <Skeleton width={80} height={14} />
+        </SkeletonPulse>
+        <SkeletonPulse key="survivor" accessibilityLabel="Loading keys">
+          <Skeleton width={80} height={14} />
+        </SkeletonPulse>
+      </ThemeProvider>
+    );
+    const survivorOnly = () => (
+      <ThemeProvider>
+        <SkeletonPulse key="survivor" accessibilityLabel="Loading keys">
+          <Skeleton width={80} height={14} />
+        </SkeletonPulse>
+      </ThemeProvider>
+    );
+    try {
+      const rendered = await render(both());
+      expect(repeatSpy).toHaveBeenCalledTimes(1);
+
+      // Blur the tab (both pulses inactive now — as when the user switches
+      // from Overview to a still-loading Models), then the starter
+      // unmounts as its region's data lands.
+      mockTabFocused = false;
+      await rendered.rerender(both());
+      expect(cancelSpy.mock.calls.length).toBeGreaterThan(0);
+      const cancelsAfterBlur = cancelSpy.mock.calls.length;
+      await rendered.rerender(survivorOnly());
+      // The starter held no claim while blurred, so its unmount releases
+      // nothing more (a double-release would corrupt the count).
+      expect(cancelSpy.mock.calls.length).toBe(cancelsAfterBlur);
+      expect(repeatSpy).toHaveBeenCalledTimes(1);
+
+      // Refocusing the blurred survivor restarts the loop exactly once —
+      // proof the count never went negative on the starter's unmount.
+      mockTabFocused = true;
+      await rendered.rerender(survivorOnly());
+      expect(repeatSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      mockTabFocused = true;
       mock.withRepeat = originalRepeat;
       mock.cancelAnimation = originalCancel;
     }

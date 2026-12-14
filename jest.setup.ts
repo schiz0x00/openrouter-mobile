@@ -343,7 +343,7 @@ jest.mock('expo-router', () => {
    * not care is unaffected.
    */
   const { getSearchParams } = require('./src/testing/routerParams');
-  const { getIsFocused } = require('./src/testing/routerFocus');
+  const { getIsFocused, useIsFocused } = require('./src/testing/routerFocus');
   return {
     router,
     useRouter: () => router,
@@ -351,8 +351,9 @@ jest.mock('expo-router', () => {
     // Focus is flippable per test through `setIsFocused` in
     // `src/testing/screen.tsx`; the default is focused (every screen under
     // test is the one on screen), so a suite that does not care is
-    // unaffected.
-    useIsFocused: () => getIsFocused(),
+    // unaffected. The subscribing hook re-renders a mounted screen on a
+    // focus flip by itself (no paired poke through an unrelated store).
+    useIsFocused,
     // `ManagementGate` calls this on every render, so its absence crashed
     // every suite rendering the gate with "useFocusEffect is not a
     // function". The effect runs only while focused — and re-runs on

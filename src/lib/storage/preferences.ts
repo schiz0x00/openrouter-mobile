@@ -27,15 +27,18 @@ export const APP_VISIBILITY_KEY = 'or.appVisibility.v1';
  * slow one and the failure mode is a hang, not an error: an unbounded read
  * strands hydration at "unknown" for the whole session (the `null` read-then
  * -retry path is only reachable when the read *settles*), and an unbounded
- * write wedges the serialised `writeQueue` below so no later toggle ever
- * reaches disk. On timeout the read resolves as a failed read (`null`) and
- * the write resolves as a swallowed failure, exactly like a rejection.
+ * write must not be abandoned by ordering: the serialised `writeQueue`
+ * below tails on the raw native op, not on this race, so a slow write
+ * cannot be overtaken by a later one. On timeout the read resolves as a
+ * failed read (`null`) and the *caller-facing* write promise resolves as
+ * a swallowed failure, exactly like a rejection, while the chain waits
+ * for the native op itself.
  *
- * Accepted trade-off, mirroring the vault's: the abandoned native call may
- * still land after its caller stopped waiting (a slow `setItem` overtaken
- * by a later `removeItem`). The in-session value and the caller's read-back
- * confirmation carry the user-visible truth in the meantime, and the next
- * cold read reconciles against whatever actually landed.
+ * Accepted trade-off, mirroring the vault's: a never-settling native write
+ * wedges the serialised chain (later mutation slots wait for it, since
+ * applying them out of order is how a superseded write resurrects), while
+ * callers still surface failure in bounded time through this race and the
+ * bounded drain in `loadAppVisibility`.
  */
 const PREFERENCE_OP_TIMEOUT_MS = 5_000;
 
@@ -62,9 +65,11 @@ function invokeNative<T>(op: () => Promise<T>): Promise<T> {
  * unhandled, so it is caught-and-dropped before racing.
  *
  * Exported for the theme preference write in `theme/ThemeProvider.tsx`,
- * which serialises behind its own chain and needs the same bound: one
- * wedged `setItem`/`removeItem` there would otherwise pin
- * `themeWriteChain` (and every later toggle) for the whole session.
+ * which serialises behind its own chain and needs the same bound for its
+ * caller-facing `persistFailed` reporting. Ordering there (and here) must
+ * come from tailing the chain on the raw native op, not on this race: a
+ * race-tailed chain lets a slow `setItem` land after the next queued
+ * write. See `saveAppVisibility` for the split.
  */
 export function withPreferenceTimeout<T>(operation: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -75,6 +80,29 @@ export function withPreferenceTimeout<T>(operation: Promise<T>): Promise<T> {
   return Promise.race([operation, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
   });
+}
+
+/**
+ * The tail of the serialised preference write chain (see
+ * `saveAppVisibility` below for the full ordering contract). Declared here,
+ * above the reader, because the reader drains it before reading.
+ */
+let writeQueue: Promise<void> = Promise.resolve();
+
+/**
+ * Settles when every preference write requested so far has actually settled
+ * on native — landed or failed — as opposed to merely losing its 5s race.
+ * The snapshot is the tail at call time; writes requested later append
+ * their own tail and are not awaited here. Never rejects.
+ *
+ * Two consumers: `loadAppVisibility` drains it (bounded by its own race)
+ * so a read-back verification cannot observe the intermediate state behind
+ * a slow-but-landing write, and the Delete-all wipe (`clearAll.ts`) drains
+ * it before its sweep so a pre-wipe write that already passed the
+ * suppression check cannot land after `multiRemove` and resurrect the key.
+ */
+export function whenAppVisibilityWritesSettled(): Promise<void> {
+  return writeQueue;
 }
 
 /**
@@ -97,6 +125,18 @@ export async function loadAppVisibility(): Promise<boolean | null> {
     // (`null`, "unknown") so hydration can mark the read failed and retry
     // on the next foreground, instead of stranding the toggle at unknown
     // for the whole session.
+    // Drain writes already requested (bounded by the same 5s race, like the
+    // vault's bounded `awaitAppliedMutations` reads) before reading: a
+    // slow-but-landing write whose caller-facing race already fired must
+    // have actually landed before a read-back verification observes disk,
+    // or the verification reads the intermediate value, flags a save
+    // failure that the late landing then makes false, and — for rapid
+    // toggles — can read state the next queued write is about to overtake.
+    // A never-settling write times this drain out as a failed read
+    // (`null`), which is exactly the surface that flags `saveFailed` in
+    // the store instead of hanging verification behind the wedge. Ordinary
+    // hydration reads drain an already-settled tail and are unaffected.
+    await withPreferenceTimeout(whenAppVisibilityWritesSettled());
     const stored = await withPreferenceTimeout(
       invokeNative(() => AsyncStorage.getItem(APP_VISIBILITY_KEY))
     );
@@ -126,11 +166,17 @@ export async function loadAppVisibility(): Promise<boolean | null> {
  * hidden) apply in request order. AsyncStorage gives no ordering guarantee
  * of its own: without the chain an early slow `setItem` could land after a
  * later `removeItem`, leaving the persisted value disagreeing with the
- * in-memory/client value until relaunch.
+ * in-memory/client value until relaunch. The tail therefore waits on each
+ * write's raw native op (pre-swallowed), not on its 5s caller-facing race:
+ * the race only bounds when the awaiting caller stops waiting, never when
+ * the next queued write may start.
  */
-let writeQueue: Promise<void> = Promise.resolve();
-
 export function saveAppVisibility(hidden: boolean): Promise<void> {
+  // This write's raw native op, pre-swallowed, captured when its callback
+  // runs. The chain tail below waits on it (the `vault.ts` `serialise`
+  // shape): the tail advances only when the native op has actually
+  // settled, however long after the caller-facing 5s race gave up.
+  let rawSettled: Promise<void> = Promise.resolve();
   const run = writeQueue.then(async () => {
     // The wipe suppresses app writes synchronously at its start, but a
     // write queued *before* the wipe only runs its callback here — after
@@ -139,28 +185,52 @@ export function saveAppVisibility(hidden: boolean): Promise<void> {
     // at callback time (not call time) closes exactly that landing edge;
     // the chain still resolves, so the never-rejects contract holds.
     if (isAppStorageWriteSuppressed()) return;
+    const raw = invokeNative(() =>
+      hidden
+        ? AsyncStorage.setItem(APP_VISIBILITY_KEY, 'hidden')
+        : AsyncStorage.removeItem(APP_VISIBILITY_KEY)
+    );
+    rawSettled = raw.then(
+      () => undefined,
+      () => undefined
+    );
     try {
-      // Deadline-bounded *inside* the queue callback: a never-settling
-      // `setItem` resolves (as a swallowed timeout) after 5s, so the chain
-      // advances to the next toggle instead of wedging forever, and an
-      // awaiting caller (the store's read-back confirmation) still runs
-      // and can report the write as failed.
-      if (hidden) {
-        await withPreferenceTimeout(
-          invokeNative(() => AsyncStorage.setItem(APP_VISIBILITY_KEY, 'hidden'))
-        );
-      } else {
-        await withPreferenceTimeout(
-          invokeNative(() => AsyncStorage.removeItem(APP_VISIBILITY_KEY))
-        );
-      }
+      // Caller-facing deadline only: the awaiting caller (the store's
+      // read-back confirmation) still runs after 5s and can report the
+      // write as failed. It does NOT bound the chain: the tail below waits
+      // on `rawSettled`, so a slow-but-landing `setItem` cannot land after
+      // the next queued `removeItem` (the old race-tailed chain let it:
+      // hidden -> visible persisted 'hidden', with the read-back already
+      // cleared). A never-settling native op now wedges only this chain —
+      // later mutation slots wait for it, by design, since applying them
+      // out of order is how a resurrecting write happens — while callers
+      // keep surfacing failure through the race and the bounded drain in
+      // `loadAppVisibility`. Accepted trade, mirroring the vault.
+      await withPreferenceTimeout(raw);
     } catch {
-      /* non-fatal — see above */
+      /* non-fatal: swallowed timeout/rejection, see above */
     }
   });
-  // The chain must never reject: one failed write would otherwise poison
-  // every later toggle with a stale rejection.
-  writeQueue = run.then(
+  // The queue tail waits on this write's raw native op (`rawSettled`),
+  // not on the caller-facing race inside `run` — the exact
+  // `vault.ts` `serialise` split between the returned promise and the
+  // tail. The chain must never reject: one failed write would otherwise
+  // poison every later toggle with a stale rejection. `rawSettled` is
+  // read when the tail's continuation runs, by which point the callback
+  // above has captured it (a suppressed write leaves it resolved).
+  const applied = run
+    .then(
+      () => undefined,
+      () => undefined
+    )
+    .then(async () => {
+      try {
+        await rawSettled;
+      } catch {
+        /* `rawSettled` arrives pre-swallowed; this guards a racing write */
+      }
+    });
+  writeQueue = applied.then(
     () => undefined,
     () => undefined
   );

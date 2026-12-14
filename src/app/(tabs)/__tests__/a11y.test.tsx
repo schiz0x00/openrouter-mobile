@@ -61,8 +61,8 @@ describe('Segmented radio semantics', () => {
     const result = await renderScreen(
       <Segmented
         options={[
-          { value: '7d', label: '7D' },
-          { value: '30d', label: '30D' },
+          { value: '7d', label: '7D', spokenLabel: '7D — Previous 7 completed days' },
+          { value: '30d', label: '30D', spokenLabel: '30D — Previous 30 completed days' },
         ]}
         value="7d"
         onChange={jest.fn()}
@@ -72,9 +72,10 @@ describe('Segmented radio semantics', () => {
 
     const radios = result.getAllByRole('radio');
     expect(radios).toHaveLength(2);
-    const selected = result.getByRole('radio', { name: '7D' });
-    const unselected = result.getByRole('radio', { name: '30D' });
-    expect(selected.props.accessibilityLabel).toBe('7D');
+    const selected = result.getByRole('radio', { name: '7D — Previous 7 completed days' });
+    const unselected = result.getByRole('radio', { name: '30D — Previous 30 completed days' });
+    expect(selected.props.accessibilityLabel).toBe('7D — Previous 7 completed days');
+    expect(result.getByText('7D')).toBeTruthy();
     expect(selected.props.accessibilityState).toEqual(
       expect.objectContaining({ selected: true, disabled: false })
     );

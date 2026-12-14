@@ -26,7 +26,7 @@
 import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
 import React from 'react';
-import { AccessibilityInfo, Dimensions, Platform, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Dimensions, Platform, StyleSheet, Text as RNText } from 'react-native';
 
 import MembersScreen, {
   freshMembersAfter,
@@ -34,6 +34,7 @@ import MembersScreen, {
   memberName,
   mergeMemberPages,
   reservedMatchCountLines,
+  useMembersWindowWidth,
 } from '../members';
 import { ApiError } from '../../lib/api/errors';
 import type { OrganizationMember } from '../../lib/api/schemas';
@@ -2148,5 +2149,513 @@ describe('spillover fixes: list tuning, offline pause, load-more announce/clear,
     await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy(), {
       timeout: 3000,
     });
+  });
+});
+
+/* ------------- final-round fixes (#0/#1/#3/#4/#5/#8/#9/#10, fix-12) -- */
+
+function pressPullRefresh(result: Awaited<ReturnType<typeof renderScreen>>) {
+  const list = result.getByTestId('members-list');
+  const refreshControl = list.props.refreshControl as { props: { onRefresh: () => void } };
+  return act(async () => {
+    refreshControl.props.onRefresh();
+  });
+}
+
+describe('retained roster + not-visible refetch under a zero-match search (#0)', () => {
+  it('keeps the zero-match state instead of hijacking it for Personal account', async () => {
+    givenRoster([ALICE, BOB], 2);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Bob Example')).toBeTruthy(), { timeout: 3000 });
+
+    await fireEvent.changeText(result.getByTestId('members-search'), 'zzz');
+    await waitFor(() => expect(result.getByText(/No members match/)).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    // The retained roster's background refetch now answers not-visible
+    // (org dissolved / key re-scoped server-side, no epoch change).
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockRejectedValueOnce(
+      new ApiError({
+        kind: 'not_found',
+        status: 404,
+        message: 'That resource no longer exists or is not visible to this key.',
+      })
+    );
+    await pressPullRefresh(result);
+    await waitFor(() => expect(result.getByText("Couldn't refresh the member list")).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    // The zero-match surface stands — not the personal-account empty state
+    // contradicting the retained roster and the header notice above it.
+    expect(result.queryByText('Personal account')).toBeNull();
+    expect(result.getByText(/No members match/)).toBeTruthy();
+    expect(result.getByText('Clear search')).toBeTruthy();
+  });
+});
+
+describe('Retry-After waits gate members retries and refresh controls (#1)', () => {
+  it('holds the header retry, the native pull and the handler for the server-named wait', async () => {
+    givenRoster([ALICE], 1);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockRejectedValueOnce(
+      new ApiError({
+        kind: 'rate_limited',
+        status: 429,
+        message: 'OpenRouter rate limited this key.',
+        retryAfterMs: 30_000,
+      })
+    );
+    await pressPullRefresh(result);
+    await waitFor(() => expect(result.getByText("Couldn't refresh the member list")).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    // The header PartialNotice retry is held by the wait it now receives
+    // (its accessible name gains the "try again in …" suffix while held).
+    expect(result.getByLabelText(/Retry member list/).props.accessibilityState?.disabled).toBe(
+      true
+    );
+    // The native pull control reads the same wait from Screen's context
+    // (the Models/Keys leaf pattern; iOS strips `enabled` from the host
+    // tree, so the web-pill pin in the next test carries that assertion).
+
+    // And the handler itself refuses (iOS strips `enabled`): invoking the
+    // pull again inside the wait must not re-fire the read.
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockClear();
+    await pressPullRefresh(result);
+    await act(async () => {});
+    expect(mockedOpenrouter.fetchOrganizationMembers).not.toHaveBeenCalled();
+  });
+
+  it('disables the web Refresh pill during the wait (refreshDisabledUntil threaded)', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      givenRoster([ALICE], 1);
+      const result = await renderScreen(<MembersScreen />);
+      await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), {
+        timeout: 3000,
+      });
+
+      (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockRejectedValueOnce(
+        new ApiError({
+          kind: 'rate_limited',
+          status: 429,
+          message: 'OpenRouter rate limited this key.',
+          retryAfterMs: 30_000,
+        })
+      );
+      await pressPullRefresh(result);
+      await waitFor(
+        () => expect(result.getByText("Couldn't refresh the member list")).toBeTruthy(),
+        {
+          timeout: 3000,
+        }
+      );
+
+      expect(result.getByTestId('screen-web-refresh').props.accessibilityState).toEqual(
+        expect.objectContaining({ disabled: true })
+      );
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+});
+
+describe('header retained-refresh notice announces once (#3)', () => {
+  it('carries no alert role — the FreshnessNote flip above it announces', async () => {
+    givenRoster([ALICE], 1);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
+    );
+    await pressPullRefresh(result);
+    await waitFor(() => expect(result.getByText("Couldn't refresh the member list")).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    const notice = result.getByLabelText("Couldn't refresh the member list");
+    expect(notice.props.accessibilityRole).not.toBe('alert');
+    // The FreshnessNote's own danger line is the single announcement path.
+    expect(result.getByText(/showing data from/)).toBeTruthy();
+  });
+});
+
+describe('refresh-latch reconciliation (#4)', () => {
+  function stallRoster() {
+    let failNextPage1 = false;
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (params?.offset === 2) return { data: [], totalCount: 40 };
+        if (failNextPage1) {
+          failNextPage1 = false;
+          throw new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' });
+        }
+        return { data: [ALICE, BOB], totalCount: 40 };
+      }
+    );
+    return {
+      failNextPage1Refetch: () => {
+        failNextPage1 = true;
+      },
+    };
+  }
+
+  it('a failed pull-to-refresh does not resurrect the futile Load-more over a stall', async () => {
+    const { failNextPage1Refetch } = stallRoster();
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText(/reports more members/)).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.queryByText('Load more members')).toBeNull();
+
+    failNextPage1Refetch();
+    await pressPullRefresh(result);
+    await waitFor(() => expect(result.getByText("Couldn't refresh the member list")).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    // The stall stands: settling a failed refresh is not a reconciliation.
+    expect(result.getByText(/reports more members/)).toBeTruthy();
+    expect(result.queryByText('Load more members')).toBeNull();
+  });
+
+  it('an offline-paused pull-to-refresh does not resurrect the futile Load-more over a stall', async () => {
+    stallRoster();
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText(/reports more members/)).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.queryByText('Load more members')).toBeNull();
+
+    onlineManager.setOnline(false);
+    try {
+      await pressPullRefresh(result);
+      await waitFor(() =>
+        expect(result.getByText(/You're offline — showing the last member list/)).toBeTruthy()
+      );
+      expect(result.getByText(/reports more members/)).toBeTruthy();
+      expect(result.queryByText('Load more members')).toBeNull();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it('a successful deep-identical pull-to-refresh clears the stale load-more error', async () => {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (params?.offset === 2) {
+          throw new ApiError({ kind: 'server', message: 'The next members page failed.' });
+        }
+        // Deep-identical page 1 on every read: structural sharing keeps the
+        // query.data identity, so no anchoredPage reset can clear the error.
+        return { data: [ALICE, BOB], totalCount: 40 };
+      }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText('The next members page failed.')).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    await pressPullRefresh(result);
+    await waitFor(() => expect(result.queryByText('The next members page failed.')).toBeNull(), {
+      timeout: 3000,
+    });
+    expect(result.getByText('Load more members')).toBeTruthy();
+    expect(result.getByText('Alice Example')).toBeTruthy();
+  });
+});
+
+describe('stalled zero-match body (#5)', () => {
+  it('prescribes the refresh on screen, not the load-more that was dropped', async () => {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) =>
+        params?.offset === 2 ? { data: [], totalCount: 40 } : { data: [ALICE, BOB], totalCount: 40 }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText(/reports more members/)).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    await fireEvent.changeText(result.getByTestId('members-search'), 'zzz');
+    await waitFor(() => expect(result.getByText(/No members match/)).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.queryByText(/load more members to search the rest/)).toBeNull();
+    expect(
+      result.getByText(/not loaded yet\. Pull to refresh to reconcile the list\./)
+    ).toBeTruthy();
+    expect(result.queryByText('Load more members')).toBeNull();
+    expect(result.getByText('Refresh list')).toBeTruthy();
+  });
+});
+
+describe('shortfall empty page retained-refresh notice (#8)', () => {
+  function emptyPageRoster(failRefetch: () => boolean) {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { limit?: number }) => {
+        if (params?.limit === undefined && failRefetch()) {
+          throw new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' });
+        }
+        return { data: [], totalCount: 40 };
+      }
+    );
+  }
+
+  it('marks the stale empty page when the page-1 refresh fails, with a retry', async () => {
+    let armed = false;
+    emptyPageRoster(() => {
+      if (!armed) return false;
+      armed = false;
+      return true;
+    });
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('No members listed yet')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.queryByText("Couldn't refresh the member list")).toBeNull();
+
+    armed = true;
+    await pressPullRefresh(result);
+    await waitFor(() => expect(result.getByText("Couldn't refresh the member list")).toBeTruthy(), {
+      timeout: 3000,
+    });
+    expect(result.getByText('No members listed yet')).toBeTruthy();
+    expect(result.getByLabelText('Retry member list').props.accessibilityState?.disabled).not.toBe(
+      true
+    );
+  });
+
+  it('marks the stale empty page offline when the page-1 refresh pauses', async () => {
+    emptyPageRoster(() => false);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('No members listed yet')).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    onlineManager.setOnline(false);
+    try {
+      await pressPullRefresh(result);
+      await waitFor(() =>
+        expect(result.getByText(/You're offline — showing the last member list/)).toBeTruthy()
+      );
+      expect(result.getByText('No members listed yet')).toBeTruthy();
+      expect(result.getByLabelText('Retry member list').props.accessibilityState?.disabled).toBe(
+        true
+      );
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+});
+
+describe('load-more controls offline (#9)', () => {
+  it('disables Load-more and its error retry while offline, with the offline hint', async () => {
+    (mockedOpenrouter.fetchOrganizationMembers as jest.Mock).mockImplementation(
+      async (params: { offset?: number }) => {
+        if (params?.offset === 2) {
+          throw new ApiError({ kind: 'server', message: 'The next members page failed.' });
+        }
+        return { data: [ALICE, BOB], totalCount: 40 };
+      }
+    );
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Load more members')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    await fireEvent.press(result.getByText('Load more members'));
+    await waitFor(() => expect(result.getByText('The next members page failed.')).toBeTruthy(), {
+      timeout: 3000,
+    });
+
+    onlineManager.setOnline(false);
+    try {
+      await waitFor(() =>
+        expect(
+          hostWithTextAndState(result.root, 'Load more members')?.props.accessibilityState
+        ).toEqual(expect.objectContaining({ disabled: true }))
+      );
+      const loadMoreText = result.getByText('Load more members');
+      expect(
+        ancestorsOf(loadMoreText).some(
+          (ancestor) => ancestor.props.accessibilityHint === 'Unavailable while offline'
+        )
+      ).toBe(true);
+      // The direct-fetch error retry is paused too — not a live tap that
+      // would spin through the client's retries into the same failure.
+      await waitFor(() =>
+        expect(hostWithTextAndState(result.root, 'Try again')?.props.accessibilityState).toEqual(
+          expect.objectContaining({ disabled: true, busy: false })
+        )
+      );
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+});
+
+describe('members search autofill (#10)', () => {
+  it('sets autoComplete="off" on the email-fragment search field', async () => {
+    givenRoster([ALICE], 1);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), { timeout: 3000 });
+    expect(result.getByTestId('members-search').props.autoComplete).toBe('off');
+  });
+});
+
+describe('roster FlatList key namespaces (#7)', () => {
+  it('namespaces member keys so a crafted id cannot collide with a header or identity key', async () => {
+    // id 'header-admin' would duplicate the Admin role header's key verbatim.
+    const headerNamed = makeMember({ id: 'header-admin', email: 'hunter@example.com' });
+    // An id-less member whose identity key, suffixed, is exactly the string
+    // the impostor below carries as its raw id.
+    const idLessBob = makeMember({
+      id: null,
+      first_name: 'Bob',
+      last_name: 'Example',
+      email: 'bob@example.com',
+      role: 'member',
+    });
+    const impostor = makeMember({
+      id: 'bob example:bob@example.com:member#0',
+      first_name: 'Zed',
+      last_name: 'Zulu',
+      email: 'zed@example.com',
+      role: 'member',
+    });
+    givenRoster([headerNamed, impostor, idLessBob], 3);
+    const result = await renderScreen(<MembersScreen />);
+    await waitFor(() => expect(result.getByText('Zed Zulu')).toBeTruthy(), { timeout: 3000 });
+
+    const data = result.getByTestId('members-list').props.data as {
+      type: string;
+      key: string;
+    }[];
+    const keys = data.map((item) => item.key);
+    expect(new Set(keys).size).toBe(keys.length);
+    // The header keeps its own key; the member carrying that id is namespaced.
+    expect(keys).toContain('header-admin');
+    expect(keys).toContain('member-id:header-admin');
+    expect(keys).toContain('member-id:bob example:bob@example.com:member#0');
+    expect(keys).toContain('member-identity:bob example:bob@example.com:member#0');
+  });
+});
+
+describe('settled screen ignores probe flips and height-only resizes (#2/#6)', () => {
+  it('commits zero times when isRevalidating flips around a foreground verify', async () => {
+    let commits = 0;
+    givenRoster([ALICE], 1);
+    const result = await renderScreen(
+      <React.Profiler
+        id="members-screen"
+        onRender={() => {
+          commits += 1;
+        }}
+      >
+        <MembersScreen />
+      </React.Profiler>
+    );
+    await waitFor(() => expect(result.getByText('Alice Example')).toBeTruthy(), {
+      timeout: 3000,
+    });
+    await act(async () => {});
+    commits = 0;
+    await act(async () => {
+      useCredentialStore.setState({ isRevalidating: true });
+    });
+    await act(async () => {
+      useCredentialStore.setState({ isRevalidating: false });
+    });
+    expect(commits).toBe(0);
+    expect(result.getByText('Alice Example')).toBeTruthy();
+  });
+
+  it('height-only dimension changes (keyboard frames) do not re-render the width probe; width changes do', async () => {
+    interface FakeFrame {
+      width: number;
+      height: number;
+      scale: number;
+      fontScale: number;
+    }
+    const handlers: ((event: { window: FakeFrame; screen: FakeFrame }) => void)[] = [];
+    const spy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: never
+    ) => {
+      if (type === 'change') handlers.push(handler);
+      return { remove: jest.fn() };
+    }) as never);
+    const emit = async (frame: FakeFrame) => {
+      await act(async () => {
+        for (const handler of [...handlers]) handler({ window: frame, screen: frame });
+      });
+    };
+
+    function WidthProbe() {
+      const width = useMembersWindowWidth();
+      return <RNText>{`w=${width}`}</RNText>;
+    }
+
+    let commits = 0;
+    try {
+      const result = await renderScreen(
+        <React.Profiler
+          id="members-width-probe"
+          onRender={() => {
+            commits += 1;
+          }}
+        >
+          <WidthProbe />
+        </React.Profiler>
+      );
+      const shown = String(
+        (result.getByText(/w=/) as unknown as { children: unknown[] }).children[0] ?? ''
+      );
+      const initialWidth = Number(shown.replace('w=', ''));
+      expect(Number.isFinite(initialWidth)).toBe(true);
+
+      await act(async () => {});
+      commits = 0;
+      // Keyboard slide: height streams, width/fontScale unchanged.
+      await emit({ width: initialWidth, height: 900, scale: 2, fontScale: 1 });
+      await emit({ width: initialWidth, height: 700, scale: 2, fontScale: 1 });
+      expect(commits).toBe(0);
+
+      // A genuine width change (rotation) lands exactly once.
+      const nextWidth = initialWidth + 40;
+      await emit({ width: nextWidth, height: 700, scale: 2, fontScale: 1 });
+      await waitFor(() => expect(result.getByText(`w=${nextWidth}`)).toBeTruthy(), {
+        timeout: 3000,
+      });
+      expect(commits).toBeGreaterThan(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

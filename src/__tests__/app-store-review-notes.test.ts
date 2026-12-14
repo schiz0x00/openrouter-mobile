@@ -14,6 +14,10 @@
  *     preference to off (it does not survive), leaving only the theme
  *     preference and the public caches — in both §4 and the §8 copy-paste
  *     block;
+ *   - the iOS Keychain-reinstall-survival sentence really lives in the
+ *     Security section ('Uninstalling is not a revoke' + 'The full security
+ *     picture' disclosure), not in either removal control — §4 and §8 cite
+ *     it there;
  *   - the shipped `assets/PrivacyInfo.xcprivacy` really does declare two
  *     collected data types (Credentials and User ID, linked, not tracking,
  *     App Functionality), making the manifest the more inclusive statement
@@ -131,6 +135,36 @@ describe('app-store review notes — what Disconnect leaves behind', () => {
   });
 });
 
+describe('app-store review notes — iOS reinstall survival lives in Security', () => {
+  it('§4 and §8 cite the Security section, not either removal control', () => {
+    // Neither the Disconnect nor the Delete-all section/sheet carries the
+    // reinstall sentence — it exists only in the Security section's
+    // 'Uninstalling is not a revoke' fact and 'The full security picture'
+    // disclosure, so the notes must point a reviewer there explicitly
+    // rather than claiming both removal controls state it.
+    expect(notes).not.toContain('app states in both sections that the Keychain survives reinstall');
+    expect(notes).toContain(
+      "Security section — the 'Uninstalling is not a revoke' fact says deleting the app doesn't reliably remove the key"
+    );
+    expect(notes).toContain(
+      "'The full security picture' disclosure adds that the Keychain survives reinstalling under the same bundle id"
+    );
+    expect(notes).toContain(
+      'Neither control mentions iOS reinstall survival — that point is in Settings > Security'
+    );
+    expect(notes).toContain(
+      'where the "Uninstalling is not a revoke" fact and "The full security picture" disclosure note that on iOS the Keychain survives reinstall under the same bundle id'
+    );
+    // And Settings really renders both statements the notes cite.
+    const settings = read('../app/(tabs)/settings.tsx');
+    expect(settings).toContain('title="Uninstalling is not a revoke"');
+    expect(settings).toContain('title="The full security picture"');
+    expect(settings).toContain(
+      'On iOS the Keychain survives reinstalling this app under the same bundle id'
+    );
+  });
+});
+
 describe('app-store review notes — privacy manifest vs App Privacy label', () => {
   it('§5: the manifest declares two types and is the more inclusive statement', () => {
     expect(notes).toContain('declares **two** collected data types');
@@ -173,9 +207,9 @@ describe('play-store listing — verbatim full description', () => {
   const listingBlock = rawPlay.split('## Full description')[1]!.split('```')[1]!.slice(1, -1);
 
   it('is unwrapped to one line per paragraph/bullet and its stated count is honest', () => {
-    expect(listingBlock.length).toBe(3728);
-    expect(rawPlay).toContain('3,728 characters');
-    expect(rawPlay).toContain('272 spare');
+    expect(listingBlock.length).toBe(3710);
+    expect(rawPlay).toContain('3,710 characters');
+    expect(rawPlay).toContain('290 spare');
     expect(listingBlock).toContain(
       "lab logos load via openrouter.ai's image proxy (Google favicons and provider icons)"
     );

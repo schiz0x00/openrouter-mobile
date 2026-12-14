@@ -51,8 +51,15 @@
  * abandoned op. A platform call that lands late is abandoned, not adopted:
  * the op checks the abandonment predicate after every await, so a late
  * `prevent…` resolution never flips the engaged flags for holds that were
- * already dropped (the native flag may still set; the next acquire simply
- * re-engages, which is idempotent).
+ * already dropped — and, when no newer hold has since engaged, that same
+ * still-running op immediately calls `allow…` to undo the native flag its
+ * late landing just set (guarded by the hold count and engaged flag
+ * re-checked at that moment, so it never clears a newer hold's protection).
+ * Without that compensation the late flag would stay set app-wide — every
+ * release was already consumed by the deadline rejection path, and
+ * {@link disengageScreenCaptureIfIdle} early-returns while nothing is
+ * engaged — so screenshots/recents stayed mysteriously blocked until some
+ * future protected surface happened to complete an acquire/release cycle.
  *
  * This module lives outside `_layout.tsx` so `Sheet` and the secret
  * screens can hold through it without importing the root layout (and its
@@ -113,6 +120,43 @@ function enqueueScreenCapturePlatformOp(
     () => undefined
   );
   return run;
+}
+
+/**
+ * Undoes a native flag set by an engage op that landed *after* its deadline
+ * abandoned it. Runs inside that still-running op — deliberately not via a
+ * freshly enqueued disengage, which would sit on the post-deadline queue
+ * tail and could execute *ahead* of the still-pending `prevent…` it must
+ * undo (the queue advanced past this op when the deadline fired, so a
+ * queued `allow` could land first and the late `prevent` would then set
+ * the flag again with nobody left to clear it).
+ *
+ * The guard is re-checked at this moment: a newer hold may have engaged
+ * while this op's native call was pending past the deadline, and its flag
+ * is the live one — clearing it here would strip protection from under
+ * that hold. `appSwitcherLanded` is true only when this op's iOS
+ * app-switcher enable itself resolved late (the JS flag is deliberately
+ * never adopted for an abandoned op, so the native blur it installed must
+ * be removed explicitly).
+ */
+async function compensateAbandonedEngage(appSwitcherLanded: boolean): Promise<void> {
+  if (screenCaptureHoldCount > 0 || screenCaptureEngaged) return;
+  screenCaptureScreenshotEngaged = false;
+  screenCaptureAppSwitcherEngaged = false;
+  if (Platform.OS === 'ios' && appSwitcherLanded) {
+    try {
+      await ScreenCapture.disableAppSwitcherProtectionAsync();
+    } catch {
+      // The blur is already gone or was never installable; the
+      // `allowScreenCaptureAsync()` below is the release that matters.
+    }
+  }
+  try {
+    await ScreenCapture.allowScreenCaptureAsync();
+  } catch {
+    // Nothing recoverable: a failed allow leaves the flag set until the
+    // app restarts, never the reverse (exposed) failure.
+  }
 }
 
 function disengageScreenCaptureIfIdle(): void {
@@ -187,20 +231,34 @@ export function acquireScreenCaptureProtection(): Promise<() => void> {
       await ScreenCapture.preventScreenCaptureAsync();
       // Deadline passed while the native call was pending: the flight
       // already rejected and dropped its holds, so a late landing must
-      // not resurrect the engaged flags underneath them.
-      if (isAbandoned()) return;
+      // not resurrect the engaged flags underneath them — and the native
+      // flag it just set must be undone here, in this op, before anything
+      // else can race it (see `compensateAbandonedEngage`).
+      if (isAbandoned()) {
+        await compensateAbandonedEngage(false);
+        return;
+      }
       screenCaptureScreenshotEngaged = true;
       if (Platform.OS === 'ios') {
         try {
           await ScreenCapture.enableAppSwitcherProtectionAsync();
-          if (!isAbandoned()) screenCaptureAppSwitcherEngaged = true;
+          if (isAbandoned()) {
+            // The recents blur landed late too: remove both native flags
+            // this op set and do not adopt either JS flag.
+            await compensateAbandonedEngage(true);
+            return;
+          }
+          screenCaptureAppSwitcherEngaged = true;
         } catch {
           // Recents blur unavailable on this device/build: the engaged
           // `prevent…` still blocks screenshots and recordings, so the
           // hold stands — only the app-switcher thumbnail is uncovered.
         }
       }
-      if (isAbandoned()) return;
+      if (isAbandoned()) {
+        await compensateAbandonedEngage(false);
+        return;
+      }
       screenCaptureEngaged = true;
     }, SCREEN_CAPTURE_ENGAGE_TIMEOUT_MS);
     screenCaptureEngageInFlight = flight;
@@ -219,8 +277,11 @@ export function acquireScreenCaptureProtection(): Promise<() => void> {
       return release;
     },
     (error: unknown) => {
-      // The engage never landed: drop this hold (no platform `allow` —
-      // there is nothing to undo) and let the caller surface the failure.
+      // Drop this hold and let the caller surface the failure. No platform
+      // `allow` here: at a deadline rejection the native call may still be
+      // pending, and if it lands late its own op undoes the flag it set
+      // (see `compensateAbandonedEngage`) — an `allow` enqueued now could
+      // race ahead of that late landing and be undone by it.
       release();
       throw error;
     }

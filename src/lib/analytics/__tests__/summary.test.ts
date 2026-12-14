@@ -1104,6 +1104,33 @@ describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel',
     expect(s.topProviders[0]?.key).not.toMatch(/[‌‍︀-️]/);
   });
 
+  it('strips internal U+2028/U+2029 separators through both prose and identifier cleaning', () => {
+    // Internal separators survive `trim()` (only edge ones fall to it), so
+    // only the regex strip removes them: 'a<sep>b' must clean to 'ab' as
+    // both the prose label (`cleanLabel`) and the identifier key
+    // (`cleanIdentifierKey`), grouping with the clean spelling instead of
+    // splitting one entity into visually identical duplicates.
+    for (const cp of [0x2028, 0x2029]) {
+      const sep = String.fromCodePoint(cp);
+      const s = summarizeActivity([
+        {
+          date: '2026-09-27',
+          model: `a${sep}b`,
+          provider_name: `P${sep}1`,
+          usage: 2,
+          requests: 1,
+        },
+        { date: '2026-09-27', model: 'ab', provider_name: 'P1', usage: 1, requests: 1 },
+      ] as never[]);
+      expect(s.distinctModels).toBe(1);
+      expect(s.distinctProviders).toBe(1);
+      expect(s.topModels[0]?.key).toBe('ab');
+      expect(s.topModels[0]?.label).toBe('ab');
+      expect(s.topProviders[0]?.key).toBe('P1');
+      expect(s.topProviders[0]?.label).toBe('P1');
+    }
+  });
+
   it('labels the sentinel as not-reported instead of a named entity', () => {
     const s = summarizeActivity([{ usage: 1, requests: 1 } as never]);
     expect(s.topModels[0]?.key).toBe('unknown');
@@ -1277,6 +1304,37 @@ describe('tokens_total-only rows: a reported total is a reportable total', () =>
     expect(s.tokensPerRequest).toBeNull();
   });
 
+  it('a halves-only set with no server total still reports its total (twin-type parity)', () => {
+    // The latent trap: `RowSummary.totalTokensReported` used to mean "any row
+    // carried a `tokens_total` column" while `ActivitySummary`'s identically
+    // named field means `totalTokens !== null`. A halves-reported set with no
+    // server total anywhere therefore returned the real figure (12) with
+    // `reported: false` here but `true` from `summarizeActivity` — a consumer
+    // migrating the Activity gate (`reported ? show : dash`) to `RowSummary`
+    // would silently dash a reported total. Aligned: reported ⇔ a total
+    // exists to show.
+    const s = summarizeRows([{ tokens_prompt: 5, tokens_completion: 7 }]);
+    expect(s.hasTokens).toBe(true);
+    expect(s.totalTokens).toBe(12);
+    expect(s.totalTokensReported).toBe(true);
+    const activity = summarizeActivity([
+      { date: '2026-01-01', model: 'a/model', prompt_tokens: 5, completion_tokens: 7 },
+    ] as never[]);
+    expect(activity.totalTokens).toBe(12);
+    expect(activity.totalTokensReported).toBe(true);
+  });
+
+  it('halves split across rows (no single row has both) still report the total', () => {
+    // `adaptRows` synthesises `tokens_total` only when one row carries both
+    // halves, so this shape arrives with no server-total column at all — yet
+    // both halves were reported across the set (`hasTokens` true), and the
+    // real total must not read unreported.
+    const s = summarizeRows([{ tokens_prompt: 5 }, { tokens_completion: 7 }]);
+    expect(s.hasTokens).toBe(true);
+    expect(s.totalTokens).toBe(12);
+    expect(s.totalTokensReported).toBe(true);
+  });
+
   it('a measured-zero total is reported (totalTokens 0), without inventing activity', () => {
     const s = summarizeRows([{ tokens_total: 0 }]);
     expect(s.totalTokensReported).toBe(true);
@@ -1339,5 +1397,179 @@ describe('spillover: summarizeActivity/summarizeRows skip non-object rows', () =
     expect(s.requests).toBe(2);
     expect(s.hasSpend).toBe(true);
     expect(s.totalTokens).toBe(15);
+  });
+});
+
+describe('impossible negative counts: floored at the final total, spend stays signed', () => {
+  it('summarizeRows zeroes negative request/token accumulations but keeps negative spend as credit', () => {
+    // The analytics row schema is an open record, so a negative
+    // `request_count`/`tokens_prompt` accumulated verbatim and rendered as a
+    // measured fact. Counts cannot be negative; spend legitimately can
+    // (a refund). Floored at the final total — not per row — below.
+    const s = summarizeRows([
+      {
+        total_usage: -5,
+        request_count: -5,
+        tokens_prompt: -3,
+        tokens_completion: -2,
+        reasoning_tokens: -1,
+      },
+    ]);
+    expect(s.totalCost).toBe(-5);
+    expect(s.requests).toBe(0);
+    expect(s.promptTokens).toBe(0);
+    expect(s.completionTokens).toBe(0);
+    expect(s.reasoningTokens).toBe(0);
+    expect(s.totalTokens).toBe(0);
+    expect(s.totalTokensReported).toBe(true);
+    expect(s.costPerRequest).toBeNull();
+    expect(s.tokensPerRequest).toBeNull();
+    expect(s.reasoningShare).toBeNull();
+    expect(s.hasActivity).toBe(true);
+    expect(s.spendIsZero).toBe(false);
+  });
+
+  it('summarizeRows floors a negative server-reported token total at 0', () => {
+    const s = summarizeRows([{ request_count: 3, tokens_total: -42 }]);
+    expect(s.requests).toBe(3);
+    expect(s.totalTokens).toBe(0);
+    expect(s.totalTokensReported).toBe(true);
+    expect(s.tokensPerRequest).toBe(0);
+  });
+
+  it('summarizeRows nets offsetting corrections before the floor (not per-row clamping)', () => {
+    // +10 then −3 is 7 requests: a per-row clamp would have reported 10 and
+    // discarded the legitimate correction.
+    const s = summarizeRows([
+      { request_count: 10, tokens_prompt: 10, tokens_completion: 4 },
+      { request_count: -3, tokens_prompt: -4, tokens_completion: -1 },
+    ]);
+    expect(s.requests).toBe(7);
+    expect(s.promptTokens).toBe(6);
+    expect(s.completionTokens).toBe(3);
+    expect(s.totalTokens).toBe(9);
+    expect(s.tokensPerRequest).toBeCloseTo(9 / 7, 10);
+  });
+
+  it('summarizeActivity zeroes negative headline and per-group counts, keeping the signed spend', () => {
+    const s = summarizeActivity([
+      {
+        date: '2026-01-01',
+        model: 'a/model',
+        provider_name: 'A',
+        usage: -5,
+        requests: -5,
+        prompt_tokens: -10,
+        completion_tokens: -5,
+        reasoning_tokens: -2,
+      },
+    ] as never[]);
+    expect(s.totalCost).toBe(-5);
+    expect(s.requests).toBe(0);
+    expect(s.promptTokens).toBe(0);
+    expect(s.completionTokens).toBe(0);
+    expect(s.reasoningTokens).toBe(0);
+    expect(s.totalTokens).toBe(0);
+    expect(s.costPerRequest).toBeNull();
+    expect(s.tokensPerRequest).toBeNull();
+    expect(s.reasoningShare).toBeNull();
+    expect(s.hasActivity).toBe(true);
+    // Per-group ranked figures floor the same way; the spend value does not.
+    expect(s.topModels[0]?.value).toBe(-5);
+    expect(s.topModels[0]?.requestCount).toBe(0);
+    expect(s.topModels[0]?.tokens).toBe(0);
+    expect(s.topProviders[0]?.requestCount).toBe(0);
+    expect(s.topProviders[0]?.tokens).toBe(0);
+  });
+
+  it('summarizeActivity nets offsetting per-group corrections before the floor', () => {
+    const s = summarizeActivity([
+      {
+        date: '2026-01-01',
+        model: 'a/model',
+        usage: 2,
+        requests: 10,
+        prompt_tokens: 10,
+        completion_tokens: 4,
+      },
+      {
+        date: '2026-01-02',
+        model: 'a/model',
+        usage: 1,
+        requests: -3,
+        prompt_tokens: -4,
+        completion_tokens: -1,
+      },
+    ] as never[]);
+    expect(s.requests).toBe(7);
+    expect(s.promptTokens).toBe(6);
+    expect(s.completionTokens).toBe(3);
+    expect(s.totalTokens).toBe(9);
+    expect(s.topModels[0]?.requestCount).toBe(7);
+    expect(s.topModels[0]?.tokens).toBe(9);
+  });
+});
+
+describe('summarizeActivity per-call clean caches: repeated spellings stay one group', () => {
+  it('padded and invisible-carrying variants of one date/model/provider group together over many rows', () => {
+    // The rollup repeats ≤30 dates and bounded model/provider spellings on
+    // every row; the per-call caches make the repeats cheap without changing
+    // any outcome — one day, one model, one provider, exact totals.
+    const spellings = [
+      { date: '2026-01-01', model: 'openai/gpt-5', provider_name: 'OpenAI' },
+      { date: ' 2026-01-01 ', model: ' openai/gpt-5 ', provider_name: ' OpenAI ' },
+      { date: '2026-01-01', model: 'openai/\uFE0Bgpt-5', provider_name: 'OpenAI' },
+    ];
+    const rows = Array.from({ length: 60 }, (_, i) => ({
+      ...spellings[i % spellings.length],
+      usage: 1,
+      requests: 1,
+      prompt_tokens: 1,
+      completion_tokens: 1,
+    }));
+    const s = summarizeActivity(rows as never[]);
+    expect(s.activeDays).toBe(1);
+    expect(s.distinctModels).toBe(1);
+    expect(s.distinctProviders).toBe(1);
+    expect(s.requests).toBe(60);
+    expect(s.totalCost).toBe(60);
+    expect(s.totalTokens).toBe(120);
+    expect(s.topModels).toHaveLength(1);
+    expect(s.topModels[0]?.key).toBe('openai/gpt-5');
+    expect(s.topProviders).toHaveLength(1);
+  });
+
+  it('cached null cleans (garbage date, blank/absent model) still fall back honestly', () => {
+    // `null` results are cached too (`Map.has`): a garbage date repeated on
+    // every row mints neither a day nor a duplicate group, and blank/absent
+    // models fold into the one `'unknown'` sentinel.
+    const rows = Array.from({ length: 10 }, (_, i) => ({
+      date: i % 2 === 0 ? '2026-02-30' : 'garbage',
+      model: i % 3 === 0 ? null : i % 3 === 1 ? '' : '   ',
+      provider_name: undefined,
+      usage: 1,
+      requests: 1,
+    }));
+    const s = summarizeActivity(rows as never[]);
+    expect(s.activeDays).toBe(0);
+    expect(s.distinctModels).toBe(0);
+    expect(s.distinctProviders).toBe(0);
+    expect(s.requests).toBe(10);
+    expect(s.topModels).toHaveLength(1);
+    expect(s.topModels[0]?.key).toBe('unknown');
+    expect(s.topModels[0]?.label).toBe('Model not reported');
+  });
+
+  it('numeric model cells stringify and repeat into one group', () => {
+    const rows = Array.from({ length: 3 }, () => ({
+      date: '2026-01-01',
+      model: 42,
+      usage: 1,
+      requests: 2,
+    }));
+    const s = summarizeActivity(rows as never[]);
+    expect(s.distinctModels).toBe(1);
+    expect(s.topModels[0]?.key).toBe('42');
+    expect(s.topModels[0]?.requestCount).toBe(6);
   });
 });

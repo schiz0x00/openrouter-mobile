@@ -1,6 +1,6 @@
 # Terms of Service — OpenRouter Mobile
 
-**Last updated:** 14 December 2026
+**Last updated:** 15 December 2026
 **Applies to:** OpenRouter Mobile for iOS and Android (bundle id / package `ai.openrouter.mobile`)
 **Contact:** makan.midyaty@gmail.com
 
@@ -72,9 +72,11 @@ bundle identifier. "Delete the App" is not necessarily a revoke. Use **Settings 
 
 ## 3. OpenRouter's own terms govern all actual API use
 
-3.1 Every request the App makes is a request **you** make, authenticated with **your**
-credential, against **OpenRouter's** servers. It is subject to
-[OpenRouter's Terms of Service](https://openrouter.ai/terms) and
+3.1 Every **account request** the App makes is a request **you** make, authenticated
+with **your** credential, against **OpenRouter's** servers. Two kinds of request
+carry no key: logo requests, and the public catalog reads (models, model
+endpoints, providers), which are made unauthenticated. All of these requests are
+subject to [OpenRouter's Terms of Service](https://openrouter.ai/terms) and
 [Privacy Policy](https://openrouter.ai/privacy), which the Developer does not control and
 is not a party to.
 

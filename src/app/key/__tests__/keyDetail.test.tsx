@@ -27,9 +27,10 @@
  */
 
 import { act, fireEvent } from '@testing-library/react-native';
-import { onlineManager } from '@tanstack/react-query';
+import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import React from 'react';
-import { AccessibilityInfo, Linking, Platform, StyleSheet } from 'react-native';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { AccessibilityInfo, InteractionManager, Linking, Platform, StyleSheet } from 'react-native';
 
 const mockUseIsFocused = jest.fn(() => true);
 // Every options object handed to Stack.Screen, in render order, so a test can
@@ -97,6 +98,8 @@ import {
   givenApiFailure,
   givenCredential,
   mockedOpenrouter,
+  registerHarnessQueryClient,
+  render,
   renderScreen,
   routerMock,
   setSearchParams,
@@ -105,6 +108,7 @@ import {
 import { ApiError } from '../../../lib/api/errors';
 import { useCredentialStore } from '../../../state/credential';
 import { formatTimestamp } from '../../../lib/format/dates';
+import { ThemeProvider } from '../../../theme/ThemeProvider';
 import { themes } from '../../../theme/tokens';
 /* eslint-enable import/first */
 
@@ -209,6 +213,11 @@ async function renderKey(overrides: KeyOverrides = {}) {
   setSearchParams({ hash: HASH });
   const result = await renderScreen(<KeyDetailScreen />);
   await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+  // The below-the-fold sections mount behind the deferred latch (they must
+  // not ride the push transition), so "settled" for these tests includes
+  // the latch having fired — otherwise every facts/danger assertion below
+  // would race the InteractionManager drain.
+  await waitFor(() => expect(result.getByText('Usage by window')).toBeTruthy());
   return result;
 }
 
@@ -296,6 +305,11 @@ describe('key detail hierarchy', () => {
       disabled.getByText(/^If this key is enabled and unexpired, OpenRouter will keep serving/)
     ).toBeTruthy();
     expect(disabled.queryByText(/^OpenRouter will keep serving requests/)).toBeNull();
+    // The balance sentence is prospective for a key that can currently spend
+    // nothing — never the unconditional present-tense claim beside the
+    // Disabled chip.
+    expect(disabled.getByText(/would be able to spend your entire balance/)).toBeTruthy();
+    expect(disabled.queryByText(/An uncapped key can spend your entire balance/)).toBeNull();
 
     // The inline warning under the selector (shown once the user re-selects
     // "No limit") carries the same conditional claim — never the
@@ -378,19 +392,31 @@ describe('key detail hierarchy', () => {
     expect(farResult.queryByText('Expiring soon')).toBeNull();
   });
 
-  it('tones an expired key’s Expiry value as a warning', async () => {
-    const expired = '2020-01-01T00:00:00.000Z';
-    const result = await renderKey({ expires_at: expired });
+  it('tones an expired key’s Expiry value with the chip’s danger severity, and soon as warning', async () => {
+    const coloredValues = (result: Awaited<ReturnType<typeof renderKey>>, stamp: string) =>
+      result.getAllByText(formatTimestamp(stamp)).map((value) => {
+        const flat = StyleSheet.flatten(value.props.style as never) as { color?: string };
+        return flat.color;
+      });
 
-    // The Created row formats to the same string, so among the matches the
-    // Expiry one is the warning-toned value.
-    const matches = result.getAllByText(formatTimestamp(expired));
+    const expired = '2020-01-01T00:00:00.000Z';
+    const expiredResult = await renderKey({ expires_at: expired });
+
+    // One fact, one severity: the Expired chip is danger red, so the Expiry
+    // fact value must wear danger too — not the softer warning amber it
+    // shared with expiring-soon. (The Created row formats to the same
+    // string, so the danger match is found among all matches.)
+    const dangerColors = [themes.light.colors.danger, themes.dark.colors.danger];
+    expect(
+      coloredValues(expiredResult, expired).some((c) => c !== undefined && dangerColors.includes(c))
+    ).toBe(true);
+
+    const soon = new Date(Date.now() + 7 * 86_400_000).toISOString();
+    const soonResult = await renderKey({ expires_at: soon });
     const warningColors = [themes.light.colors.warning, themes.dark.colors.warning];
-    const hasWarningTone = matches.some((value) => {
-      const flat = StyleSheet.flatten(value.props.style as never) as { color?: string };
-      return flat.color !== undefined && warningColors.includes(flat.color);
-    });
-    expect(hasWarningTone).toBe(true);
+    expect(
+      coloredValues(soonResult, soon).some((c) => c !== undefined && warningColors.includes(c))
+    ).toBe(true);
   });
 
   it('keeps the Stack.Screen options object identical while typing Name', async () => {
@@ -432,6 +458,39 @@ describe('key detail name validation', () => {
     expect(result.queryByText('A key needs a name.', { hidden: true })).toBeNull();
     // …while Save stays gated by the internal validation + dirty state.
     expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(true);
+
+    // The title's promise, actually exercised: typing a name and clearing
+    // it back to the (empty) server value is an edit to a key that never
+    // had a name — no error appears and nothing is dirty. (The wedge this
+    // pins against: touched-and-empty blocked Save forever, even for an
+    // unrelated Disabled toggle — see the urgent-save pin below.)
+    await fireEvent.changeText(result.getByLabelText('Name'), 'x');
+    await fireEvent.changeText(result.getByLabelText('Name'), '');
+    expect(result.queryByText('A key needs a name.', { hidden: true })).toBeNull();
+    expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(true);
+  });
+
+  it('still saves an unnamed key after touching and clearing Name — sending only the toggle', async () => {
+    const result = await renderKey({ name: null });
+
+    await fireEvent.changeText(result.getByLabelText('Name'), 'x');
+    await fireEvent.changeText(result.getByLabelText('Name'), '');
+    await fireEvent.press(result.getByRole('switch', { name: /Disabled/ }));
+
+    await waitFor(() =>
+      expect(result.queryByText('A key needs a name.', { hidden: true })).toBeNull()
+    );
+    expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(false);
+
+    givenApi({ updateApiKey: { ...KEY, name: null, disabled: true } });
+    await fireEvent.press(result.getByLabelText('Save changes'));
+    await waitFor(() =>
+      expect(mockedOpenrouter.updateApiKey).toHaveBeenCalledWith(
+        HASH,
+        { disabled: true },
+        expect.anything()
+      )
+    );
   });
 
   it('shows the name error after clearing a named key', async () => {
@@ -924,7 +983,7 @@ describe('offline first load', () => {
     }
   });
 
-  it('shows the offline retry as busy while paused, not as a dead tap target', async () => {
+  it('shows the offline retry as disabled while paused, not as a dead tap target', async () => {
     givenCredential('management');
     givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
     setSearchParams({ hash: HASH });
@@ -932,10 +991,14 @@ describe('offline first load', () => {
     try {
       const result = await renderScreen(<KeyDetailScreen />);
       await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
-      // retry goes through the shared latch handler and the paused term
-      // keeps it busy: a settled-or-paused latch alone resolves instantly
-      // offline and would paint an enabled, spinning-up-nothing button.
-      expect(result.getByLabelText('Try again').props.accessibilityState.busy).toBe(true);
+      // A fetch paused offline is NOT busy: the shared latch resolves
+      // instantly against a dead network (`settleOrPaused`), and painting
+      // a spinner for it misreads as "working". The paused term disables
+      // the retry instead — disabled without the spinner (the ErrorState
+      // paused contract the pending branch now passes through).
+      const retryState = result.getByLabelText('Try again').props.accessibilityState;
+      expect(retryState.disabled).toBe(true);
+      expect(retryState.busy).not.toBe(true);
     } finally {
       onlineManager.setOnline(true);
     }
@@ -1190,6 +1253,9 @@ describe('settled screen does not re-render per credential probe', () => {
       </React.Profiler>
     );
     await waitFor(() => expect(profiled.getByText('Edit')).toBeTruthy());
+    // Let the deferred below-the-fold latch fire before zeroing the counter:
+    // its reveal commit is a legitimate mount commit, not a probe commit.
+    await waitFor(() => expect(profiled.getByText('Usage by window')).toBeTruthy());
     await act(async () => {});
     commits = 0;
     await act(async () => {
@@ -1475,7 +1541,11 @@ describe('hash-less per-hash record', () => {
     await fireEvent.press(result.getByText('Delete permanently'));
 
     await waitFor(() =>
-      expect(mockedOpenrouter.deleteApiKey).toHaveBeenCalledWith(HASH, expect.anything())
+      expect(mockedOpenrouter.deleteApiKey).toHaveBeenCalledWith(
+        HASH,
+        expect.anything(),
+        expect.anything()
+      )
     );
     await waitFor(() => expect(routerMock.back).toHaveBeenCalled());
   });
@@ -2212,6 +2282,12 @@ describe('disabling the connected key warns before Save (#0)', () => {
       await waitFor(() =>
         expect(result.getByText('Disabling this key may sign the app out')).toBeTruthy()
       );
+      // The toggle announcement scopes its recovery claim to the connected
+      // case: in the false-match case the connected credential in this same
+      // form could simply toggle back on.
+      expect(spy).toHaveBeenCalledWith(
+        'Warning: Disabling this key looks like it would sign the app out. If it is the connected key, this app cannot re-enable it — re-enabling then requires openrouter.ai or another management key.'
+      );
       // The Notice body sits inside its accessible group, so it is queried
       // as a hidden element.
       expect(
@@ -2226,7 +2302,7 @@ describe('disabling the connected key warns before Save (#0)', () => {
       await fireEvent.press(result.getByLabelText('Save changes'));
       await waitFor(() =>
         expect(spy).toHaveBeenCalledWith(
-          'Saved. This key is disabled. If it is the key this app is connected with, this app can no longer load Management screens with it. Re-enable it from openrouter.ai or another management key.'
+          'Saved. This key is disabled. If it is the key this app is connected with, this app can no longer load Management screens with it, and re-enabling it then requires openrouter.ai or another management key.'
         )
       );
       expect(spy).not.toHaveBeenCalledWith('Saved. OpenRouter applied the change to this key.');
@@ -2365,5 +2441,352 @@ describe('beyond-page cold open never flashes the no-hash verdict (#11)', () => 
 
     resolveDetail(KEY);
     await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Final-round pins: tri-state disabled, deferred below-fold mount,   */
+/* probe busy state, epoch/hash reset completeness, scoped waits.     */
+/* ------------------------------------------------------------------ */
+
+describe('unreported disabled state', () => {
+  it('wears no green Active chip and keeps the uncapped serving claim conditional', async () => {
+    const result = await renderKey({ disabled: null, limit: null, limit_remaining: null });
+
+    // `disabled` is softBool-nullish: unreported must not read as enabled.
+    expect(result.queryByText('Active')).toBeNull();
+    expect(
+      result.getByText(/^If this key is enabled and unexpired, OpenRouter will keep serving/)
+    ).toBeTruthy();
+    expect(result.queryByText(/^OpenRouter will keep serving requests/)).toBeNull();
+    expect(result.getByText(/would be able to spend your entire balance/)).toBeTruthy();
+  });
+
+  it('shows Active only when the server reported enabled', async () => {
+    const reported = await renderKey({ disabled: false });
+    expect(reported.getAllByText('Active')).toHaveLength(1);
+  });
+});
+
+describe('below-the-fold sections defer past the push transition', () => {
+  it('mounts usage/facts/danger only after interactions drain', async () => {
+    const held: Parameters<typeof InteractionManager.runAfterInteractions>[0][] = [];
+    const spy = jest
+      .spyOn(InteractionManager, 'runAfterInteractions')
+      .mockImplementation((task) => {
+        held.push(task);
+        return { cancel: jest.fn() } as unknown as ReturnType<
+          typeof InteractionManager.runAfterInteractions
+        >;
+      });
+    try {
+      givenCredential('management');
+      givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+      setSearchParams({ hash: HASH });
+      const result = await renderScreen(<KeyDetailScreen />);
+      await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+
+      // Strip + form mounted in the first commit; the below-fold sections
+      // (and the delete path living in the danger zone) have not.
+      expect(result.queryByText('Usage by window')).toBeNull();
+      expect(result.queryByText('Danger zone')).toBeNull();
+      expect(result.queryByText('Delete CI runner')).toBeNull();
+
+      await act(async () => {
+        for (const task of held.splice(0)) {
+          if (typeof task === 'function') task();
+        }
+      });
+
+      await waitFor(() => expect(result.getByText('Usage by window')).toBeTruthy());
+      expect(result.getByText('Danger zone')).toBeTruthy();
+      expect(result.getByText('Delete CI runner')).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('post-delete probe busy state', () => {
+  it('keeps the sheet open and single-flight while the credential probe is in flight', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
+
+      givenApi({ deleteApiKey: { deleted: true } });
+      let resolveProbe: (value: unknown) => void = () => {};
+      (mockedOpenrouter.fetchKeyInfo as jest.Mock).mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveProbe = resolve as (value: unknown) => void;
+          })
+      );
+
+      await fireEvent.press(result.getByText('Delete CI runner'));
+      await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+      await fireEvent.press(
+        result.getByLabelText('I understand this may sign the app out if this is the connected key')
+      );
+      await fireEvent.press(result.getByText('Delete permanently'));
+      await waitFor(() => expect(mockedOpenrouter.fetchKeyInfo).toHaveBeenCalled());
+
+      // The DELETE has settled but the probe is still out: the sheet stays
+      // open, Keep is disabled, Delete is busy, and the scrim is dead. The
+      // deleted key's form behind the sheet must not be live and editable.
+      // (Waited on the busy state: between the DELETE settling and the
+      // probe latch landing there is one commit where the button is
+      // momentarily neither pending-queried by label nor busy.)
+      await waitFor(() =>
+        expect(result.getByLabelText('Delete permanently').props.accessibilityState.busy).toBe(true)
+      );
+      await waitFor(() =>
+        expect(result.getByLabelText('Keep the key').props.accessibilityState.disabled).toBe(true)
+      );
+      await fireEvent.press(
+        result.getByTestId('delete-key-sheet-scrim', { includeHiddenElements: true })
+      );
+      expect(result.getByLabelText('Delete permanently')).toBeTruthy();
+
+      // Single flight: a second confirm cannot re-fire the DELETE.
+      (mockedOpenrouter.deleteApiKey as jest.Mock).mockClear();
+      await fireEvent.press(result.getByLabelText('Delete permanently'));
+      expect(mockedOpenrouter.deleteApiKey).not.toHaveBeenCalled();
+
+      // The probe proves a same-label different key: session survives,
+      // sheet closes, we pop — exactly the previous completion path.
+      resolveProbe({ label: CONNECTED_LABEL });
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith(
+          'Key deleted. This app is still connected with a different key that shares the same label.'
+        )
+      );
+      await waitFor(() => expect(routerMock.back).toHaveBeenCalled());
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('credential swap settles mutation and form state', () => {
+  it('resets a save that fails after the swap instead of showing the old account’s error', async () => {
+    const result = await renderKey();
+    await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed runner');
+
+    let rejectSave: (error: unknown) => void = () => {};
+    (mockedOpenrouter.updateApiKey as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSave = reject as (error: unknown) => void;
+        })
+    );
+    await fireEvent.press(result.getByLabelText('Save changes'));
+    await waitFor(() => expect(mockedOpenrouter.updateApiKey).toHaveBeenCalled());
+
+    // Credential swaps while the save is in flight: its reset is deferred,
+    // not skipped — the settle below must still clear the error.
+    await act(async () => {
+      useCredentialStore.setState({
+        epoch: 42,
+        status: 'connected',
+        profile: { label: 'sk-or-v1-other…other', tier: 'management', userId: 'user_2' },
+      });
+    });
+    await act(async () => {
+      rejectSave(
+        new ApiError({ kind: 'unauthorized', message: 'The old credential was rejected.' })
+      );
+    });
+
+    await waitFor(() => expect(result.getByLabelText('Name')).toBeTruthy());
+    await waitFor(() => expect(result.queryByText('The old credential was rejected.')).toBeNull());
+    expect(result.queryByText('The old credential was rejected.')).toBeNull();
+  });
+
+  it('clears the Saved banner and pre-disconnect form edits on credential swap', async () => {
+    const result = await renderKey();
+    givenApi({ updateApiKey: { ...KEY, name: 'Renamed runner' } });
+    await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed runner');
+    await fireEvent.press(result.getByLabelText('Save changes'));
+    await waitFor(() =>
+      expect(result.getByText('Saved. OpenRouter applied the change to this key.')).toBeTruthy()
+    );
+
+    await fireEvent.changeText(result.getByLabelText('Name'), 'Pre-disconnect edit');
+    await act(async () => {
+      useCredentialStore.setState({
+        epoch: 42,
+        status: 'connected',
+        profile: { label: 'sk-or-v1-other…other', tier: 'management', userId: 'user_2' },
+      });
+    });
+
+    // The reconnected record seeds the form afresh: no resurrected edits,
+    // no unsaved state, and no Saved banner from the previous session.
+    await waitFor(() => expect(result.getByLabelText('Name').props.value).toBe('CI runner'));
+    expect(
+      String(result.getByTestId('saved-confirmation', { hidden: true }).props.children ?? '')
+    ).toBe('');
+    expect(result.queryByText('Unsaved changes')).toBeNull();
+    expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(true);
+  });
+});
+
+describe('Retry-After scoping to the answering authority', () => {
+  it('does not let a dead list 429 block pull-to-refresh once the per-hash read answered', async () => {
+    givenCredential('management');
+    givenApiFailure(
+      'fetchApiKeys',
+      new ApiError({
+        kind: 'server',
+        message: 'The key list is busy.',
+        retryAfterUntil: Date.now() + 3_600_000,
+      })
+    );
+    givenApi({ fetchApiKey: KEY });
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />);
+    await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+    (mockedOpenrouter.fetchApiKey as jest.Mock).mockClear();
+    const refreshControl = result.getByTestId('key-detail-screen').props
+      .refreshControl as React.ReactElement<{ onRefresh: () => void; enabled?: boolean }>;
+    // The pull control is not disabled by the non-authoritative list wait…
+    expect(refreshControl.props.enabled).not.toBe(false);
+    refreshControl.props.onRefresh();
+    // …and the refresh refetches the authority (per-hash) alone.
+    await waitFor(() => expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalled());
+    expect(mockedOpenrouter.fetchApiKeys).not.toHaveBeenCalled();
+  });
+
+  it('lets Try again retry the detail read behind a retained list 429', async () => {
+    givenCredential('management');
+    givenApiFailure(
+      'fetchApiKeys',
+      new ApiError({
+        kind: 'server',
+        message: 'The key list is busy.',
+        retryAfterUntil: Date.now() + 3_600_000,
+      })
+    );
+    givenApiFailure(
+      'fetchApiKey',
+      new ApiError({ kind: 'server', message: 'OpenRouter is busy.' })
+    );
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />);
+    await waitFor(() => expect(result.getByText('OpenRouter is busy.')).toBeTruthy());
+
+    (mockedOpenrouter.fetchApiKey as jest.Mock).mockClear();
+    await fireEvent.press(result.getByLabelText('Try again'));
+    await waitFor(() => expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalled());
+  });
+});
+
+describe('skeleton pull-to-refresh', () => {
+  it('offers pull-to-refresh on the credential-pending skeleton', async () => {
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />, { tier: 'management', hydrated: false });
+
+    expect(result.queryAllByLabelText('Loading').length).toBeGreaterThan(0);
+    const refreshControl = result.getByTestId('key-detail-screen').props.refreshControl as
+      React.ReactElement<{ onRefresh: () => void }> | undefined;
+    expect(refreshControl?.props.onRefresh).toBeInstanceOf(Function);
+  });
+
+  it('offers pull-to-refresh on the online data-loading skeleton and settles its latch', async () => {
+    let resolveList: (value: unknown) => void = () => {};
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveList = resolve as (value: unknown) => void;
+        })
+    );
+    setSearchParams({ hash: HASH });
+    const result = await renderScreen(<KeyDetailScreen />);
+    await waitFor(() => expect(result.queryAllByLabelText('Loading').length).toBeGreaterThan(0));
+
+    const refreshControl = result.getByTestId('key-detail-screen').props.refreshControl as
+      React.ReactElement<{ onRefresh: () => void }> | undefined;
+    expect(refreshControl?.props.onRefresh).toBeInstanceOf(Function);
+
+    resolveList([KEY]);
+    await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+  });
+});
+
+describe('in-place route-hash change', () => {
+  it('closes the delete sheet and clears the acknowledgement for the new key', async () => {
+    const otherHash = 'b'.repeat(64);
+    // Rendered manually (not via renderScreen/renderKey) so the SAME tree —
+    // same QueryClient, same component instance — can be rerendered with a
+    // changed route param: that in-place instance reuse is the production
+    // shape under test (navigate-in-place), which a fresh mount cannot model.
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 0 } },
+    });
+    registerHarnessQueryClient(client);
+    // A factory, not a reused element: rerendering the identical element
+    // object lets React bail out without re-rendering (and re-reading the
+    // route params) at all.
+    const makeUi = () => (
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <QueryClientProvider client={client}>
+          <ThemeProvider>
+            <KeyDetailScreen />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>
+    );
+    givenCredential('management');
+    givenApi({
+      fetchApiKeys: [{ ...KEY, label: CONNECTED_LABEL, is_management_key: true }],
+      fetchApiKey: { ...KEY, label: CONNECTED_LABEL, is_management_key: true },
+    });
+    setSearchParams({ hash: HASH });
+    const result = await render(makeUi());
+    await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+    await waitFor(() => expect(result.getByText('Usage by window')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Delete CI runner'));
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await fireEvent.press(
+      result.getByLabelText('I understand this may sign the app out if this is the connected key')
+    );
+    expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
+      false
+    );
+
+    const otherKey = {
+      ...KEY,
+      hash: otherHash,
+      name: 'Other key',
+      label: CONNECTED_LABEL,
+      is_management_key: true,
+    };
+    givenApi({ fetchApiKeys: [otherKey], fetchApiKey: otherKey });
+    setSearchParams({ hash: otherHash });
+    await result.rerender(makeUi());
+
+    await waitFor(() => expect(result.getAllByText('Other key').length).toBeGreaterThan(0));
+    // No resurrected sheet over the newly addressed key…
+    expect(result.queryByText('Delete permanently')).toBeNull();
+    // …and reopening its own delete sheet starts un-acknowledged.
+    await fireEvent.press(result.getByText('Delete Other key'));
+    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
+      true
+    );
   });
 });

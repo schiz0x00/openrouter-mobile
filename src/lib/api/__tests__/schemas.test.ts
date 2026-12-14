@@ -19,9 +19,11 @@ import {
   creditsSchema,
   deleteByokResponseSchema,
   frontendProviderListSchema,
+  frontendProviderSchema,
   freeModelQuotaSchema,
   generationContentSchema,
   generationSchema,
+  guardrailDataRegionSchema,
   guardrailListSchema,
   guardrailSchema,
   keyAssignmentListSchema,
@@ -31,12 +33,16 @@ import {
   modelEndpointSchema,
   modelListSchema,
   modelPricingSchema,
+  modelSchema,
   organizationMemberListSchema,
   organizationMemberSchema,
   unassignedCountSchema,
   providerListSchema,
+  providerResponseSchema,
+  providerSchema,
   modelEndpointsEnvelopeSchema,
   zdrEndpointListSchema,
+  zdrEndpointSchema,
   workspaceBudgetSchema,
   workspaceBudgetListSchema,
   validGenerationId,
@@ -44,7 +50,7 @@ import {
   workspaceSchema,
 } from '../schemas';
 import { GENERATION_ID_MAX_LENGTH as ACTIVITY_GENERATION_ID_MAX_LENGTH } from '../../../app/activity-generation-id';
-import { INTEGRATIONS_URL, KEYS_URL, WORKSPACES_URL } from '../capabilities';
+import { INTEGRATIONS_URL, KEYS_URL, MANAGEMENT_KEYS_URL, WORKSPACES_URL } from '../capabilities';
 import { ApiError } from '../errors';
 import {
   assignKeysToGuardrail,
@@ -1619,13 +1625,50 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
     await expect(deleteApiKey('h1')).rejects.toMatchObject({ kind: 'bad_request' });
     interceptFetch({ deleted: false });
     await expect(deleteApiKey('h1')).rejects.toMatchObject({ kind: 'bad_request' });
+    // No class reported: the remedy must not hardcode the regular-keys
+    // page (a Management key is not listed there) — it names both pages
+    // and links neither. The class-aware cases are pinned just below.
     calls = interceptFetch({});
     await expect(deleteApiKey('h1')).rejects.toMatchObject({
+      kind: 'bad_request',
+      remedy:
+        'Try again. If it persists, delete it at openrouter.ai/settings/keys or openrouter.ai/settings/management-keys.',
+      remedyUrl: null,
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('deleteApiKey unconfirmed remedy follows the key class (fix-29)', async () => {
+    // Management key: revoked under Settings > Management Keys — the
+    // regular-keys page this remedy used to hardcode does not list it.
+    interceptFetch({});
+    await expect(deleteApiKey('h1', undefined, { isManagementKey: true })).rejects.toMatchObject({
+      kind: 'bad_request',
+      remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/management-keys.',
+      remedyUrl: MANAGEMENT_KEYS_URL,
+    });
+    // Regular key: the API Keys page, text and link agreeing.
+    interceptFetch({});
+    await expect(deleteApiKey('h1', undefined, { isManagementKey: false })).rejects.toMatchObject({
       kind: 'bad_request',
       remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/keys.',
       remedyUrl: KEYS_URL,
     });
-    expect(calls).toHaveLength(1);
+    // Unknown class (no cached row, or the server did not report the flag):
+    // name both pages, link neither — a wrong tappable link is worse than
+    // none, and two destinations cannot share one link row.
+    for (const options of [undefined, {}, { isManagementKey: null }] as const) {
+      interceptFetch({});
+      await expect(deleteApiKey('h1', undefined, options)).rejects.toMatchObject({
+        kind: 'bad_request',
+        remedy:
+          'Try again. If it persists, delete it at openrouter.ai/settings/keys or openrouter.ai/settings/management-keys.',
+        remedyUrl: null,
+      });
+    }
+    // A confirmed deletion stays silent whatever class was reported.
+    interceptFetch({ deleted: true });
+    await expect(deleteApiKey('h1', undefined, { isManagementKey: true })).resolves.toBeUndefined();
   });
 
   it('deleteByokCredential is a DELETE confirmed only by {deleted:true}', async () => {
@@ -2012,7 +2055,9 @@ describe('display-string sanitisation at the schema boundary', () => {
     expect(parsed.success).toBe(true);
     if (!parsed.success) return;
     expect(parsed.data.data.map((p) => p.slug)).toEqual(['openai', 'anthropic']);
-    expect(frontendProviderListSchema.safeParse({ data: [{ slug: ' ' }] }).data?.data).toEqual([]);
+    // A list whose ONLY row is blank is total drift, not an empty catalog:
+    // `isolateRows` fails it rather than reporting a fake `[]` (round 9, #3).
+    expect(frontendProviderListSchema.safeParse({ data: [{ slug: ' ' }] }).success).toBe(false);
   });
 });
 
@@ -3419,5 +3464,336 @@ describe('analyticsQuerySchema per-row isolation (#5)', () => {
       { date__day: '2026-09-27', total_usage: '1.25' },
       { total_usage: 2 },
     ]);
+  });
+});
+
+/* ------------- round 9 (fix-16): provider_name catch (#0) ------------------ */
+
+describe('providerResponseSchema provider_name drift (#0)', () => {
+  it('survives a numeric/object/boolean provider_name with null, keeping the attempt beside it', () => {
+    for (const bad of [42, { name: 'OpenAI' }, true]) {
+      const parsed = providerResponseSchema.safeParse({
+        status: 503,
+        latency: 120,
+        model_permaslug: 'openai/gpt-x',
+        provider_name: bad,
+      });
+      expect(parsed.success).toBe(true);
+      if (!parsed.success) continue;
+      expect(parsed.data.provider_name).toBeNull();
+      expect(parsed.data.status).toBe(503);
+      expect(parsed.data.latency).toBe(120);
+      expect(parsed.data.model_permaslug).toBe('openai/gpt-x');
+    }
+  });
+
+  it('keeps the waterfall attempt inside a generation when its provider_name drifted', () => {
+    const parsed = generationSchema.safeParse({
+      data: {
+        id: 'gen-1',
+        provider_responses: [{ status: 200, latency: 10, provider_name: 7 }],
+      },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.data.provider_responses).toHaveLength(1);
+    expect(parsed.data.data.provider_responses?.[0]?.provider_name).toBeNull();
+    expect(parsed.data.data.provider_responses?.[0]?.status).toBe(200);
+  });
+});
+
+/* ------- round 9 (fix-16): containment lists sanitised per-entry (#1) ----- */
+
+describe('containment list display sanitisation (#1)', () => {
+  const spoofed = 'a‮b\nc';
+
+  it('sanitises BYOK allowed lists per entry, preserving length, duplicates and blanks', () => {
+    const parsed = byokCredentialSchema.safeParse({
+      id: 'byok-1',
+      allowed_models: [spoofed, ' anthropic/claude ', 'x', 'x', '   '],
+      allowed_api_key_hashes: ['hash​1'],
+      allowed_user_ids: ['user-1\t'],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    // BiDi override + newline stripped in place; duplicates and the
+    // blank-after-sanitising entry stay (length preserved, no dedupe).
+    expect(parsed.data.allowed_models).toEqual(['abc', 'anthropic/claude', 'x', 'x', '']);
+    expect(parsed.data.allowed_api_key_hashes).toEqual(['hash1']);
+    expect(parsed.data.allowed_user_ids).toEqual(['user-1']);
+  });
+
+  it('preserves the null vs [] vs missing line on BYOK lists', () => {
+    const inherited = byokCredentialSchema.safeParse({ id: 'b1', allowed_models: null });
+    const locked = byokCredentialSchema.safeParse({ id: 'b1', allowed_models: [] });
+    const missing = byokCredentialSchema.safeParse({ id: 'b1' });
+    expect(inherited.success && inherited.data.allowed_models).toBeNull();
+    expect(locked.success && locked.data.allowed_models).toEqual([]);
+    expect(missing.success && missing.data.allowed_models).toBeUndefined();
+  });
+
+  it('sanitises guardrail allow/ignore lists and unknown data regions, not known ones', () => {
+    const parsed = guardrailSchema.safeParse({
+      id: 'g1',
+      name: 'Containment',
+      allowed_models: [spoofed],
+      ignored_models: [' openai/gpt-x '],
+      allowed_providers: ['prov‮ider'],
+      ignored_providers: [],
+      allowed_data_regions: ['atlantis‮x', 'europe'],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.allowed_models).toEqual(['abc']);
+    expect(parsed.data.ignored_models).toEqual(['openai/gpt-x']);
+    expect(parsed.data.allowed_providers).toEqual(['provider']);
+    expect(parsed.data.ignored_providers).toEqual([]);
+    expect(parsed.data.allowed_data_regions).toEqual(['atlantisx', 'europe']);
+    // Known enum values pass verbatim; unknown ones are sanitised (case kept).
+    expect(guardrailDataRegionSchema.safeParse('us')).toEqual({ success: true, data: 'us' });
+    const unknown = guardrailDataRegionSchema.safeParse('Europe‮\n');
+    expect(unknown.success && unknown.data).toBe('Europe');
+  });
+
+  it('caps an oversized containment entry at 256 code points', () => {
+    const parsed = byokCredentialSchema.safeParse({
+      id: 'b1',
+      allowed_models: ['a'.repeat(300)],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.allowed_models?.[0]).toHaveLength(256);
+  });
+});
+
+/* ------- round 9 (fix-16): disabled_server_tools parsed + sanitised (#2) -- */
+
+describe('workspace disabled_server_tools (#2, schema side)', () => {
+  it('retains and sanitises disabled_server_tools, preserving null/[] semantics', () => {
+    const parsed = workspaceSchema.safeParse({
+      id: 'w1',
+      name: 'WS',
+      disabled_server_tools: ['web_search‮', ' code_interpreter '],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    expect(parsed.data.disabled_server_tools).toEqual(['web_search', 'code_interpreter']);
+
+    const inherited = workspaceSchema.safeParse({
+      id: 'w1',
+      name: 'WS',
+      disabled_server_tools: null,
+    });
+    const empty = workspaceSchema.safeParse({ id: 'w1', name: 'WS', disabled_server_tools: [] });
+    expect(inherited.success && inherited.data.disabled_server_tools).toBeNull();
+    expect(empty.success && empty.data.disabled_server_tools).toEqual([]);
+  });
+});
+
+/* ------- round 9 (fix-16): total shape drift is a parse error (#3) -------- */
+
+describe('isolateRows total-drift failure (#3)', () => {
+  it('fails a non-empty model/activity/analytics list where every row fails', () => {
+    expect(modelListSchema.safeParse({ data: [{ name: 'no id' }, { id: 42 }] }).success).toBe(
+      false
+    );
+    expect(activitySchema.safeParse({ data: ['junk', null] }).success).toBe(false);
+    expect(
+      analyticsQuerySchema.safeParse({
+        data: { data: [null, 'nope'], metadata: { query_time_ms: 1, row_count: 2 } },
+      }).success
+    ).toBe(false);
+    expect(zdrEndpointListSchema.safeParse({ data: [{ id: 'e1', pricing: 'nope' }] }).success).toBe(
+      false
+    );
+  });
+
+  it('still parses a genuinely empty list and a partially-bad list', () => {
+    const empty = modelListSchema.safeParse({ data: [] });
+    expect(empty.success).toBe(true);
+    if (empty.success) expect(empty.data.data).toEqual([]);
+
+    const partial = modelListSchema.safeParse({
+      data: [{ id: 'a/b' }, { name: 'bad' }],
+    });
+    expect(partial.success).toBe(true);
+    if (partial.success) expect(partial.data.data.map((m) => m.id)).toEqual(['a/b']);
+  });
+
+  it('still swallows total drift to null at the .catch(null) sites', () => {
+    const endpoints = modelEndpointsEnvelopeSchema.safeParse({
+      data: {
+        id: 'x/y',
+        endpoints: [{ provider_name: 'Broken', supports_tool_choice: 'sometimes' }],
+      },
+    });
+    expect(endpoints.success).toBe(true);
+    if (endpoints.success) expect(endpoints.data.data.endpoints).toBeNull();
+
+    const generation = generationSchema.safeParse({
+      data: { id: 'gen-1', provider_responses: ['junk', 42] },
+    });
+    expect(generation.success).toBe(true);
+    if (generation.success) expect(generation.data.data.provider_responses).toBeNull();
+  });
+});
+
+/* ------- round 9 (fix-16): secret-strip widening (#4) --------------------- */
+
+describe('secret strip: canonical carriers, digit suffixes, pwd/pass, provider values (#4)', () => {
+  it('drops authorization/cookie-named and digit-suffixed/pwd/pass fields at root, nested and in arrays', () => {
+    const parsed = apiKeyListSchema.safeParse({
+      data: [
+        {
+          hash: 'h1',
+          authorization: 'AUTHZ-SECRET',
+          'Proxy-Authorization': 'PAUTHZ-SECRET',
+          cookie: 'COOKIE-SECRET',
+          set_cookie: 'SETCOOKIE-SECRET',
+          pwd: 'PWD-SECRET',
+          pass: 'PASS-SECRET',
+          user_pwd: 'USERPWD-SECRET',
+          key1: 'KEY1-SECRET',
+          secrets2: 'SECRETS2-SECRET',
+          auth_token_2: 'AUTHTOKEN2-SECRET',
+          password2: 'PASSWORD2-SECRET',
+          note: 'sk-proj-abcdefgh12345678',
+          hint: 'Bearer\ttokenvalue123',
+          nested: {
+            authorization: 'N-AUTHZ-SECRET',
+            pwd: 'N-PWD-SECRET',
+            token_3: 'N-TOKEN3-SECRET',
+            keep_me: 'yes',
+          },
+          tags: ['ok', 'sk-ant-api03-abcdefgh12345678', 'Bearer\ttabtoken123'],
+          metadata: { sha256: 'abc', oauth2: 'xyz', keep: 'yes' },
+        },
+      ],
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const json = JSON.stringify(parsed.data);
+    for (const secret of [
+      'AUTHZ-SECRET',
+      'PAUTHZ-SECRET',
+      'COOKIE-SECRET',
+      'SETCOOKIE-SECRET',
+      'PWD-SECRET',
+      'PASS-SECRET',
+      'USERPWD-SECRET',
+      'KEY1-SECRET',
+      'SECRETS2-SECRET',
+      'AUTHTOKEN2-SECRET',
+      'PASSWORD2-SECRET',
+      'sk-proj-abcdefgh12345678',
+      'tokenvalue123',
+      'N-AUTHZ-SECRET',
+      'N-PWD-SECRET',
+      'N-TOKEN3-SECRET',
+      'sk-ant-api03-abcdefgh12345678',
+      'tabtoken123',
+    ]) {
+      expect(json).not.toContain(secret);
+    }
+    expect(json).toContain('yes');
+    const row = parsed.data.data[0] as unknown as Record<string, unknown>;
+    // Benign digit-suffixed names are not collateral.
+    expect(row.metadata).toEqual({ sha256: 'abc', oauth2: 'xyz', keep: 'yes' });
+    expect(row.tags).toEqual(['ok', '', '']);
+  });
+});
+
+/* ------- round 9 (fix-16): persisted catalogs are secret-stripped (#5) ---- */
+
+describe('public catalog secret strip (#5)', () => {
+  it('strips secret-shaped extras from model rows incl. record-unknown containers, keeping declared pricing fields', () => {
+    const parsed = modelSchema.safeParse({
+      id: 'openai/gpt-x',
+      name: 'GPT X',
+      api_key: 'MODEL-SECRET',
+      token_value: 'MODEL-TOK-SECRET',
+      links: { docs: 'https://example.com', api_key: 'LINK-SECRET', auth_token: 'LINK-TOK' },
+      default_parameters: { temperature: 0.5, secret: 'DP-SECRET' },
+      per_request_limits: { rpm: 10, password: 'PRL-SECRET' },
+      playground_settings: { note: 'sk-proj-abcdefgh12345678', keep: 1 },
+      pricing: { prompt: '0.1', overrides: [{ min_prompt_tokens: 1000, prompt: '0.2' }] },
+      top_provider: { context_length: 100, max_completion_tokens: 500 },
+      supported_parameters: ['temperature', 'sk-proj-abcdefgh12345678'],
+      metadata: { api_key: 'META-SECRET', keep_me: 'yes' },
+    });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    const json = JSON.stringify(parsed.data);
+    for (const secret of [
+      'MODEL-SECRET',
+      'MODEL-TOK-SECRET',
+      'LINK-SECRET',
+      'LINK-TOK',
+      'DP-SECRET',
+      'PRL-SECRET',
+      'sk-proj-abcdefgh12345678',
+      'META-SECRET',
+    ]) {
+      expect(json).not.toContain(secret);
+    }
+    expect(parsed.data.id).toBe('openai/gpt-x');
+    expect(parsed.data.links?.docs).toBe('https://example.com');
+    expect(parsed.data.default_parameters?.temperature).toBe(0.5);
+    // Declared nested token-count fields survive the name-based strip.
+    expect(parsed.data.pricing?.overrides?.[0]?.min_prompt_tokens).toBe(1000);
+    expect(parsed.data.top_provider?.max_completion_tokens).toBe(500);
+    expect(parsed.data.supported_parameters?.[0]).toBe('temperature');
+  });
+
+  it('strips provider, frontend-provider, ZDR and model-endpoint rows', () => {
+    const provider = providerSchema.safeParse({
+      slug: 'openai',
+      name: 'OpenAI',
+      api_key: 'PROV-SECRET',
+      nested: { authorization: 'NP-SECRET', city: 'SF' },
+    });
+    expect(provider.success).toBe(true);
+    if (provider.success) {
+      expect(provider.data.slug).toBe('openai');
+      expect(JSON.stringify(provider.data)).not.toContain('PROV-SECRET');
+      expect(JSON.stringify(provider.data)).not.toContain('NP-SECRET');
+    }
+
+    const frontend = frontendProviderSchema.safeParse({
+      slug: 'openai',
+      token: 'FE-SECRET',
+      icon: { url: '/i.svg', api_key: 'FE-KEY-SECRET' },
+    });
+    expect(frontend.success).toBe(true);
+    if (frontend.success) {
+      expect(frontend.data.icon?.url).toBe('/i.svg');
+      expect(JSON.stringify(frontend.data)).not.toContain('FE-SECRET');
+      expect(JSON.stringify(frontend.data)).not.toContain('FE-KEY-SECRET');
+    }
+
+    const zdr = zdrEndpointSchema.safeParse({
+      id: 'e1',
+      api_key: 'ZDR-SECRET',
+      pricing: { prompt: '0.1', overrides: [{ min_prompt_tokens: 5, prompt: '0.2' }] },
+    });
+    expect(zdr.success).toBe(true);
+    if (zdr.success) {
+      expect(JSON.stringify(zdr.data)).not.toContain('ZDR-SECRET');
+      expect(zdr.data.pricing?.overrides?.[0]?.min_prompt_tokens).toBe(5);
+    }
+
+    const endpoint = modelEndpointSchema.safeParse({
+      provider_name: 'OpenAI',
+      tag: 'openai',
+      api_key: 'EP-SECRET',
+      pricing: { prompt: '0.1', overrides: [{ min_prompt_tokens: 7, prompt: '0.3' }] },
+      perf_last_30m_by_workload: { api_key: 'PERF-SECRET', rpm: 1 },
+    });
+    expect(endpoint.success).toBe(true);
+    if (endpoint.success) {
+      expect(JSON.stringify(endpoint.data)).not.toContain('EP-SECRET');
+      expect(JSON.stringify(endpoint.data)).not.toContain('PERF-SECRET');
+      expect(endpoint.data.pricing?.overrides?.[0]?.min_prompt_tokens).toBe(7);
+    }
   });
 });

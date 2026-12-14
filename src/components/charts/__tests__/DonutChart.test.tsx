@@ -24,12 +24,16 @@ import { formatMoney } from '../../../lib/format/numbers';
 import { Radius, TypeScale, darkTheme, lightTheme } from '../../../theme/tokens';
 import { renderScreen } from '../../../testing/screen';
 import {
+  CENTRE_MIN_FONT_SCALE,
   DonutChart,
   MAX_CENTRE_FONT_SCALE,
   cappedCentreFontScale,
+  donutCentrePaddingHorizontal,
   donutCentreSizeScale,
   effectiveDonutMaxSlices,
   effectiveDonutThickness,
+  isPressableModelItem,
+  isPressableModelKey,
   prepareSlices,
 } from '../DonutChart';
 import { TimeSeriesChart } from '../TimeSeriesChart';
@@ -518,7 +522,7 @@ describe('DonutChart centre Dynamic Type (a11y-platform#3)', () => {
     expect(cappedCentreFontScale(Number.POSITIVE_INFINITY)).toBe(1);
   });
 
-  it('grows the centre source size at 2.0x, capped — no shrink-to-1x defeat', async () => {
+  it('grows the centre source size at 2.0x, capped — shrink-to-fit guards one line', async () => {
     const spy = mockWindowFontScale(2);
     try {
       const result = await renderScreen(<DonutChart items={twoSlices()} formatValue={money} />);
@@ -529,11 +533,40 @@ describe('DonutChart centre Dynamic Type (a11y-platform#3)', () => {
       expect(centre.fontSize).toBeGreaterThan(TypeScale.title2.fontSize);
       expect(centre.lineHeight).toBe(TypeScale.title2.lineHeight * MAX_CENTRE_FONT_SCALE);
       expect(centre.props.allowFontScaling).toBe(false);
-      // No shrink-to-fit: it shrank long totals below the chosen size (#32).
-      expect(centre.props.adjustsFontSizeToFit).toBeFalsy();
-      expect(centre.props.numberOfLines).toBe(2);
+      // One line, natively shrink-to-fit to the 0.45 floor: at DT 1.3+ an
+      // ordinary 7-glyph total exceeds the hole and previously *wrapped*
+      // mid-figure across the ring. jsdom-scale rendering cannot measure
+      // the shrink itself, so the props are the pin — the native text
+      // measurement they enable is the production mechanism.
+      expect(centre.props.numberOfLines).toBe(1);
+      expect(centre.props.adjustsFontSizeToFit).toBe(true);
+      expect(centre.props.minimumFontScale).toBe(CENTRE_MIN_FONT_SCALE);
+      expect(CENTRE_MIN_FONT_SCALE).toBe(0.45);
       // …and the full exact total is in the spoken label regardless.
       expect(result.getByLabelText(/Total \$15\.00/)).toBeTruthy();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('derives the centre overlay padding from the ring geometry, not a fixed inset', async () => {
+    // `size / 2 - innerRadius` == ring thickness + the 2pt outer inset:
+    // 24pt at the 168pt phone size, growing with a 248pt tablet ring, and
+    // following a caller-supplied thickness verbatim.
+    expect(donutCentrePaddingHorizontal(168)).toBe(24);
+    expect(donutCentrePaddingHorizontal(248)).toBe(34);
+    expect(donutCentrePaddingHorizontal(100)).toBe(20);
+    expect(donutCentrePaddingHorizontal(168, 10)).toBe(12);
+    expect(donutCentrePaddingHorizontal(Number.NaN)).toBe(24);
+
+    const spy = mockWindowFontScale(1);
+    try {
+      const result = await renderScreen(<DonutChart items={twoSlices()} formatValue={money} />);
+      const overlay = allHosts(result).find(
+        (h) => typeof flatStyle(h.props.style).paddingHorizontal === 'number'
+      );
+      if (!overlay) throw new Error('no centre overlay host');
+      expect(flatStyle(overlay.props.style).paddingHorizontal).toBe(24);
     } finally {
       spy.mockRestore();
     }
@@ -1053,10 +1086,11 @@ describe('DonutChart legend', () => {
 });
 
 describe('DonutChart isItemPressable predicate', () => {
-  it('honours a stricter caller predicate over the slash heuristic — unsafe ids render inert, safe ones route', async () => {
-    // Usage passes `(item) => isSafeIdentifier(item.key)`: a slash-bearing
-    // id the router would choke on (`%`) must not render as a chevroned
-    // button its own handler refuses, while a safe model id still routes.
+  it('honours a stricter caller predicate over the default rule — unsafe ids render inert, safe ones route', async () => {
+    // Usage passes the chart's own strict `isPressableModelItem` (stable
+    // `useCallback`): a slash-bearing id the router would choke on (`%`)
+    // must not render as a chevroned button its own handler refuses,
+    // while a safe model id still routes.
     const onPressItem = jest.fn();
     const result = await renderScreen(
       <DonutChart
@@ -1068,7 +1102,7 @@ describe('DonutChart isItemPressable predicate', () => {
         formatValue={money}
         legend
         onPressItem={onPressItem}
-        isItemPressable={(itemToCheck) => isSafeIdentifier(itemToCheck.key)}
+        isItemPressable={isPressableModelItem}
       />
     );
 
@@ -1141,6 +1175,78 @@ describe('DonutChart isItemPressable predicate', () => {
       expect(label).not.toContain('Unknown');
       expect(label).not.toContain('Other');
     }
+  });
+
+  it('pins the strict default rule: sentinels, slash-less, and unsafe ids never route', () => {
+    // The production predicate Usage/Activity share: safer than Overview's
+    // (`isSafeIdentifier` alone admits `unknown` and slash-less ids).
+    for (const key of ['a/model', 'openai/gpt-4o', 'openai/gpt-4o:free']) {
+      expect(isPressableModelKey(key)).toBe(true);
+      expect(isPressableModelItem(item(key, key, 1))).toBe(true);
+    }
+    for (const key of [
+      '__other__',
+      '__rest__',
+      'unknown',
+      'openai',
+      '',
+      'openai/\ud800gpt',
+      'a/../b',
+      'a/./b',
+      'bad%key/model',
+      'bad?key/model',
+      'bad#key/model',
+      'a/b c',
+      'a//b',
+      '/model',
+      'a/',
+      'a\\b/model',
+    ]) {
+      expect(isPressableModelKey(key)).toBe(false);
+    }
+  });
+
+  it('renders unsafe ids inert by default — no button, no chevron, no route (no predicate passed)', async () => {
+    // The round-8 residue: the strict predicate existed only as a test
+    // injection while the sole production caller passed none and the
+    // default was slash-only, so a lone-surrogate id rendered as a
+    // chevroned button whose tap threw `URIError` in the router. The
+    // default is now the strict rule itself, so even a caller that
+    // forgets `isItemPressable` cannot mint that button.
+    const onPressItem = jest.fn();
+    const result = await renderScreen(
+      <DonutChart
+        items={[
+          item('a/model', 'A model', 30),
+          item('bad%key/model', 'Bad percent', 10),
+          item('openai/\ud800gpt', 'Surrogate model', 9),
+          item('a/../b', 'Traversal model', 8),
+          item('a/b c', 'Spaced model', 7),
+          item('b/model', 'B model', 5),
+        ]}
+        formatValue={money}
+        legend
+        onPressItem={onPressItem}
+      />
+    );
+
+    // Only the two safe model rows are buttons; every unsafe row stays a
+    // visible, announced, inert row.
+    expect(result.getAllByRole('button')).toHaveLength(2);
+    for (const label of ['Bad percent', 'Surrogate model', 'Traversal model', 'Spaced model']) {
+      expect(result.queryByRole('button', { name: new RegExp(label) })).toBeNull();
+      expect(result.getByText(label)).toBeTruthy();
+    }
+    const chevrons = svgHosts(result, 'RNSVGPath').filter(
+      (p) => String(p.props.d) === 'M9 4.5L16.5 12L9 19.5'
+    );
+    expect(chevrons).toHaveLength(2);
+
+    await act(async () => {
+      await fireEvent(result.getByRole('button', { name: /A model/ }), 'press');
+    });
+    expect(onPressItem).toHaveBeenCalledTimes(1);
+    expect(onPressItem).toHaveBeenCalledWith('a/model');
   });
 });
 

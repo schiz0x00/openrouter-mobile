@@ -1474,6 +1474,15 @@ describe('root ErrorBoundary', () => {
     hide.mockClear();
     const replace = (require('expo-router') as { router: { replace: jest.Mock } }).router.replace;
     replace.mockClear();
+    // Both recovery paths await the public-catalog clear before retrying
+    // (pinned by ordering below); stub it resolved here so the real
+    // disk deletion (and its process-lifetime persist suppression) does
+    // not leak into the rest of this suite.
+    const queryCacheModule =
+      require('../../lib/storage/queryCache') as typeof import('../../lib/storage/queryCache');
+    const clearSpy = jest
+      .spyOn(queryCacheModule, 'clearPublicQueryCache')
+      .mockResolvedValue(undefined);
 
     // Rendered bare — no ThemeProvider, QueryClientProvider or SafeArea —
     // exactly the state of the tree when the boundary replaces it. Any
@@ -1486,6 +1495,11 @@ describe('root ErrorBoundary', () => {
     // clip the recovery buttons off both ends.
     expect(screen.getByTestId('root-error-scroll')).toBeTruthy();
     expect(screen.getByText('Something went wrong')).toBeTruthy();
+    // Honest recovery copy: the keychain key survives, but the persisted
+    // public catalog is cleared and the throwing screen's state is not —
+    // no blanket "everything else is untouched" promise.
+    expect(screen.getByText(/saved public catalog is cleared/)).toBeTruthy();
+    expect(screen.queryByText(/untouched/)).toBeNull();
     // The thrown message (which can carry identifiers from the bad datum)
     // is never put on screen.
     expect(screen.queryByText(/catalog exploded/)).toBeNull();
@@ -1528,6 +1542,10 @@ describe('root ErrorBoundary', () => {
     });
     expect(replace).toHaveBeenCalledTimes(1);
     expect(retry).toHaveBeenCalledTimes(2);
+    // Both escapes cleared the persisted catalog exactly once each (the
+    // awaited-before-retry ordering itself is pinned separately below).
+    expect(clearSpy).toHaveBeenCalledTimes(2);
+    clearSpy.mockRestore();
   });
 
   it('gives both recovery buttons Button press/hover/focus feedback at radius.md', async () => {
@@ -1599,6 +1617,312 @@ describe('root ErrorBoundary', () => {
       outlineWidth: 2,
       outlineStyle: 'solid',
     });
+  });
+
+  it('caps the fallback measure at the house 640pt instead of stretching edge-to-edge', async () => {
+    const { ErrorBoundary } = layout;
+    await render(
+      <ErrorBoundary error={new Error('catalog exploded')} retry={jest.fn(async () => undefined)} />
+    );
+    // Screen's central arrangement: full width, 640 cap, centred — the
+    // xl gutter still applies inside it. Without the cap a tablet/desktop
+    // crash screen sets ~950px lines from a 20pt gutter.
+    expect(screen.getByTestId('root-error-scroll').props.contentContainerStyle).toMatchObject({
+      width: '100%',
+      maxWidth: 640,
+      alignSelf: 'center',
+      flexGrow: 1,
+      justifyContent: 'center',
+    });
+    expect(screen.getByTestId('root-error-heading')).toBeTruthy();
+  });
+
+  it('awaits the public-cache clear before retrying, never racing the rehydration', async () => {
+    const { ErrorBoundary } = layout;
+    const queryCacheModule =
+      require('../../lib/storage/queryCache') as typeof import('../../lib/storage/queryCache');
+    const order: string[] = [];
+    let resolveClear: (() => void) | undefined;
+    const pending = new Promise<void>((resolve) => {
+      resolveClear = () => {
+        order.push('clear:done');
+        resolve();
+      };
+    });
+    const clearSpy = jest
+      .spyOn(queryCacheModule, 'clearPublicQueryCache')
+      .mockImplementation(() => {
+        order.push('clear:start');
+        return pending;
+      });
+    const retry = jest.fn(async () => {
+      order.push('retry');
+    });
+    try {
+      await render(<ErrorBoundary error={new Error('persisted datum')} retry={retry} />);
+      await act(async () => {
+        fireEvent.press(screen.getByTestId('root-error-retry'));
+      });
+      // Clear in flight: the retry must not have fired yet — a synchronous
+      // retry can rehydrate the poisoned datum before the delete lands.
+      expect(order).toEqual(['clear:start']);
+      expect(retry).not.toHaveBeenCalled();
+      await act(async () => {
+        resolveClear?.();
+        await pending;
+      });
+      await waitFor(() => expect(retry).toHaveBeenCalledTimes(1));
+      expect(order).toEqual(['clear:start', 'clear:done', 'retry']);
+    } finally {
+      clearSpy.mockRestore();
+    }
+  });
+
+  it('awaits the public-cache clear on the home path too, replacing only as the retry lands', async () => {
+    const { ErrorBoundary } = layout;
+    const queryCacheModule =
+      require('../../lib/storage/queryCache') as typeof import('../../lib/storage/queryCache');
+    const replace = (require('expo-router') as { router: { replace: jest.Mock } }).router.replace;
+    const order: string[] = [];
+    let resolveClear: (() => void) | undefined;
+    const pending = new Promise<void>((resolve) => {
+      resolveClear = () => {
+        order.push('clear:done');
+        resolve();
+      };
+    });
+    const clearSpy = jest
+      .spyOn(queryCacheModule, 'clearPublicQueryCache')
+      .mockImplementation(() => {
+        order.push('clear:start');
+        return pending;
+      });
+    replace.mockClear();
+    replace.mockImplementation(() => {
+      order.push('replace');
+    });
+    const retry = jest.fn(async () => {
+      order.push('retry');
+    });
+    try {
+      await render(<ErrorBoundary error={new Error('persisted datum')} retry={retry} />);
+      await act(async () => {
+        fireEvent.press(screen.getByTestId('root-error-home'));
+      });
+      // Neither the route replacement nor the retry fires under the
+      // still-mounted fallback while the delete is in flight: Overview
+      // reads the same catalog, so replacing early buys nothing.
+      expect(order).toEqual(['clear:start']);
+      expect(replace).not.toHaveBeenCalled();
+      expect(retry).not.toHaveBeenCalled();
+      await act(async () => {
+        resolveClear?.();
+        await pending;
+      });
+      await waitFor(() => expect(retry).toHaveBeenCalledTimes(1));
+      expect(order).toEqual(['clear:start', 'clear:done', 'replace', 'retry']);
+      expect(replace).toHaveBeenCalledWith('/');
+    } finally {
+      clearSpy.mockRestore();
+      replace.mockImplementation(() => undefined);
+      replace.mockClear();
+    }
+  });
+
+  it('announces the failure on Android instead of focusing, once per mount', async () => {
+    const { ErrorBoundary } = layout;
+    const platform = Platform as unknown as { OS: string };
+    const originalOS = platform.OS;
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(async () => true);
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    platform.OS = 'android';
+    // The RN accessibility mock is process-shared across this suite's
+    // earlier iOS renders; clear its history so only this mount counts.
+    announceSpy.mockClear();
+    focusSpy.mockClear();
+    try {
+      const retry = jest.fn(async () => undefined);
+      const utils = await render(<ErrorBoundary error={new Error('boom')} retry={retry} />);
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          'Something went wrong. This screen couldn’t be shown.'
+        )
+      );
+      expect(focusSpy).not.toHaveBeenCalled();
+      // Mount-once: the same boundary instance re-rendered (e.g. a retry
+      // rethrow landing back here) does not re-announce.
+      const callsAfterMount = announceSpy.mock.calls.length;
+      await utils.rerender(<ErrorBoundary error={new Error('again')} retry={retry} />);
+      expect(announceSpy.mock.calls.length).toBe(callsAfterMount);
+    } finally {
+      platform.OS = originalOS;
+      announceSpy.mockRestore();
+      focusSpy.mockRestore();
+    }
+  });
+
+  it('moves focus to the heading on iOS instead of announcing', async () => {
+    const { ErrorBoundary } = layout;
+    const platform = Platform as unknown as { OS: string };
+    const originalOS = platform.OS;
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(async () => true);
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    platform.OS = 'ios';
+    announceSpy.mockClear();
+    focusSpy.mockClear();
+    try {
+      await render(
+        <ErrorBoundary error={new Error('boom')} retry={jest.fn(async () => undefined)} />
+      );
+      await waitFor(() => expect(focusSpy).toHaveBeenCalled());
+      // Never both on one platform (double-speak) — the invalid-credential
+      // transition's platform split, applied to the crash swap.
+      expect(announceSpy).not.toHaveBeenCalledWith(
+        'Something went wrong. This screen couldn’t be shown.'
+      );
+    } finally {
+      platform.OS = originalOS;
+      announceSpy.mockRestore();
+      focusSpy.mockRestore();
+    }
+  });
+});
+
+describe('web bfcache restore cover', () => {
+  const layout = require('../_layout') as typeof import('../_layout');
+  const globals = globalThis as unknown as Record<string, unknown>;
+
+  interface FakeCoverElement {
+    style: Record<string, string>;
+    setAttribute: jest.Mock;
+    appendChild: jest.Mock;
+  }
+
+  interface BfcacheFakes {
+    created: FakeCoverElement[];
+    appended: FakeCoverElement[];
+    reload: jest.Mock;
+  }
+
+  function installBfcacheFakes(computedBackground: string, prefersDark: boolean): BfcacheFakes {
+    const created: FakeCoverElement[] = [];
+    const appended: FakeCoverElement[] = [];
+    const reload = jest.fn();
+    const makeElement = (): FakeCoverElement => {
+      const el: FakeCoverElement = {
+        style: {},
+        setAttribute: jest.fn(),
+        appendChild: jest.fn((child: FakeCoverElement) => {
+          appended.push(child);
+        }),
+      };
+      return el;
+    };
+    const body = makeElement();
+    globals.window = {
+      getComputedStyle: () => ({ backgroundColor: computedBackground }),
+      matchMedia: () => ({ matches: prefersDark }),
+      location: { reload },
+      addEventListener: jest.fn(),
+    };
+    globals.document = {
+      documentElement: makeElement(),
+      body,
+      createElement: () => {
+        const el = makeElement();
+        created.push(el);
+        return el;
+      },
+    };
+    return { created, appended, reload };
+  }
+
+  let prevWindow: unknown;
+  let prevDocument: unknown;
+
+  beforeEach(() => {
+    prevWindow = globals.window;
+    prevDocument = globals.document;
+  });
+
+  afterEach(() => {
+    if (prevWindow === undefined) delete globals.window;
+    else globals.window = prevWindow;
+    if (prevDocument === undefined) delete globals.document;
+    else globals.document = prevDocument;
+  });
+
+  it('paints the opaque cover synchronously before the sweep, and reloads only after it settles', async () => {
+    const { created, appended, reload } = installBfcacheFakes('rgb(3, 8, 10)', true);
+    const clipboardModule =
+      require('../../lib/storage/clipboardSecret') as typeof import('../../lib/storage/clipboardSecret');
+    let resolveClear: (() => void) | undefined;
+    const pending = new Promise<boolean>((resolve) => {
+      resolveClear = () => resolve(true);
+    });
+    const clearSpy = jest
+      .spyOn(clipboardModule, 'clearIfExpired')
+      .mockImplementation(() => pending);
+    try {
+      // A non-persisted pageshow is the normal load: no cover, no sweep.
+      layout.handlePersistedPageshow({ persisted: false });
+      expect(created).toHaveLength(0);
+      expect(clearSpy).not.toHaveBeenCalled();
+
+      layout.handlePersistedPageshow({ persisted: true });
+      // Synchronous assertions — no await since the handler ran: the cover
+      // already exists (computed theme colour, fixed inset, max z-index,
+      // pointer-blocking) while the sweep is still pending, so the frozen
+      // authenticated tree never sits painted/interactive under it. The
+      // reload has NOT fired yet: the sweep must finish first (it may be
+      // clearing a retained clipboard candidate only the frozen heap sees).
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(created).toHaveLength(1);
+      expect(created[0]?.style).toMatchObject({
+        position: 'fixed',
+        top: '0',
+        right: '0',
+        bottom: '0',
+        left: '0',
+        zIndex: '2147483647',
+        pointerEvents: 'auto',
+        backgroundColor: 'rgb(3, 8, 10)',
+      });
+      expect(created[0]?.setAttribute).toHaveBeenCalledWith('aria-hidden', 'true');
+      expect(appended).toContain(created[0]);
+      expect(reload).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveClear?.();
+        await pending;
+      });
+      await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    } finally {
+      clearSpy.mockRestore();
+    }
+  });
+
+  it('falls back to the theme token ground when the roots compute transparent', () => {
+    // Both roots transparent (the app ground lives on the RN root view,
+    // not <html>): the cover takes the token for the OS scheme — no
+    // hardcoded hex, and dark keeps a dark cover under a dark restore.
+    const dark = installBfcacheFakes('rgba(0, 0, 0, 0)', true);
+    layout.paintBfcacheCover();
+    expect(dark.created).toHaveLength(1);
+    expect(dark.created[0]?.style.backgroundColor).toBe(themes.dark.colors.background);
+
+    const light = installBfcacheFakes('rgba(0, 0, 0, 0)', false);
+    layout.paintBfcacheCover();
+    expect(light.created).toHaveLength(1);
+    expect(light.created[0]?.style.backgroundColor).toBe(themes.light.colors.background);
   });
 });
 
@@ -1900,6 +2224,7 @@ describe('cross-tab wipe propagation (web)', () => {
   interface FakeWindow {
     storage: Map<string, string>;
     windowListeners: Map<string, (() => void)[]>;
+    documentListeners: Map<string, (() => void)[]>;
     announceNodes: FakeAnnounceNode[];
   }
 
@@ -1958,7 +2283,7 @@ describe('cross-tab wipe propagation (web)', () => {
       removeEventListener: jest.fn(),
     };
     platform.OS = 'web';
-    return { storage, windowListeners, announceNodes };
+    return { storage, windowListeners, documentListeners, announceNodes };
   }
 
   let previousStatus: ReturnType<typeof useCredentialStore.getState>['status'];
@@ -2052,6 +2377,69 @@ describe('cross-tab wipe propagation (web)', () => {
       );
     } finally {
       announceSpy.mockRestore();
+    }
+  });
+
+  it('defers the layout-receipt settle announcement while hidden and speaks it on return', async () => {
+    // The residual race: the vault transport defers while `document.hidden`,
+    // but the layout receipt claimed the shared token and announced bare —
+    // into a live region nobody could hear, spending the token so the
+    // deferring path stayed silent. Driving the real broadcast receipt
+    // (not the helper in isolation) pins both halves: silent while hidden,
+    // spoken exactly once on the `visibilitychange` to visible.
+    const { documentListeners } = installWebFakes();
+    (globals.document as unknown as { hidden: boolean }).hidden = true;
+    const statesModule =
+      require('../../components/ui/States') as typeof import('../../components/ui/States');
+    const announceSpy = jest.spyOn(statesModule, 'announce');
+    const verifySpy = jest
+      .spyOn(useCredentialStore.getState(), 'verify')
+      .mockResolvedValue('verified');
+    // Jump the shared claim token's clock past any earlier suite claim
+    // (the token has no test reset; +60s puts this receipt outside its
+    // 3s window regardless of declaration order).
+    const nowBase = Date.now() + 60_000;
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(nowBase);
+    const settleMessage = 'Disconnected in another tab. This tab is now disconnected.';
+    try {
+      setRootPathname('/models');
+      await renderRoot();
+      await connectAfterMount();
+      announceSpy.mockClear();
+
+      const otherTab = new FakeBroadcastChannel(crossTab.CROSS_TAB_WIPE_CHANNEL);
+      await act(async () => {
+        otherTab.postMessage({
+          type: 'or.credential-wiped',
+          at: nowBase + 5_000,
+          kind: 'disconnect',
+          source: 'tab-a',
+        });
+      });
+      await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
+      // Dropped while hidden, but not spoken into the unheard live region.
+      expect(announceSpy.mock.calls.map((call) => call[0])).not.toContain(settleMessage);
+
+      // Return to the tab: the deferred announcement lands exactly once.
+      (globals.document as unknown as { hidden: boolean }).hidden = false;
+      const visibilityCallbacks = documentListeners.get('visibilitychange') ?? [];
+      expect(visibilityCallbacks.length).toBeGreaterThan(0);
+      await act(async () => {
+        visibilityCallbacks.forEach((callback) => callback());
+      });
+      const settleCalls = () =>
+        announceSpy.mock.calls.map((call) => call[0]).filter((m) => m === settleMessage);
+      expect(settleCalls()).toHaveLength(1);
+
+      // A further visibility flip does not re-speak the settled message.
+      await act(async () => {
+        visibilityCallbacks.forEach((callback) => callback());
+      });
+      expect(settleCalls()).toHaveLength(1);
+    } finally {
+      announceSpy.mockRestore();
+      verifySpy.mockRestore();
+      nowSpy.mockRestore();
     }
   });
 

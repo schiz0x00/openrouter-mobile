@@ -19,7 +19,10 @@
  *     `tabIndicatorActive` token rather than `accentSubtle`: the subtle wash
  *     measured as a smudge on the near-black bar, so selected state was
  *     carried almost entirely by tint. The token sits a full step further
- *     from the bar ground in both themes.
+ *     from the bar ground in both themes. Because Material paints that pill
+ *     behind the selected label too, the Android-light selected label is
+ *     set in `accentPressed` (6.08:1 on the fill) rather than `accent`
+ *     (4.24:1 — below AA for the 11pt label); see `selectedLabelColor`.
  *
  *   labelVisibilityMode — Android's Material bar shows only the selected
  *     label by default (`auto` flips to `selected` at five tabs), which left
@@ -73,6 +76,20 @@ const CHROME: ScreenChrome = { kind: 'native-tabs' };
 function NativeTabsBar({ labelVisibilityMode }: { labelVisibilityMode: 'selected' | 'labeled' }) {
   const theme = useTheme();
   const isDark = theme.name === 'dark';
+  // Android's Material bar paints the `tabIndicatorActive` pill behind BOTH
+  // the selected icon and its label, so the selected label's ground there
+  // is the indicator fill, not the bar surface. In light that pairing with
+  // `accent` measured 4.24:1 (`accent` on the equally-valued `accentMuted`
+  // is the token's documented trap) — below AA 4.5:1 for the 11pt micro
+  // label. `accentPressed` on the same fill measures 6.08:1 and preserves
+  // the pill's visibility against the white bar, which lightening the fill
+  // would erode. Scoped to Android-light only: iOS has no indicator (its
+  // label sits on the bar surface, where `accent` clears AA), and dark's
+  // `accent` on the indicator measures 11.97:1 — both stay untouched. The
+  // selected *icon* keeps `accent`: a graphical glyph needs only the 3:1
+  // floor the 4.24:1 pairing already clears.
+  const selectedLabelColor =
+    !isDark && Platform.OS === 'android' ? theme.colors.accentPressed : theme.colors.accent;
 
   return (
     <NativeTabs
@@ -97,7 +114,7 @@ function NativeTabsBar({ labelVisibilityMode }: { labelVisibilityMode: 'selected
           fontWeight: '500',
         },
         selected: {
-          color: theme.colors.accent,
+          color: selectedLabelColor,
           fontSize: theme.type.micro.fontSize,
           fontWeight: '600',
         },

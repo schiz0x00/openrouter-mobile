@@ -637,7 +637,11 @@ describe('clearAllLocalData', () => {
     // The worst outcome for a compliance control is a green check over a wipe
     // that did not happen. A throwing keychain must surface as an error, not
     // be swallowed into a cheerful `ok: true`.
-    secureStoreMock.deleteItemAsync.mockRejectedValueOnce(new Error('keychain locked'));
+    // The keychain delete is retried once (mirroring `disconnect()`), so a
+    // failure is only reported once both attempts refuse.
+    secureStoreMock.deleteItemAsync
+      .mockRejectedValueOnce(new Error('keychain locked'))
+      .mockRejectedValueOnce(new Error('keychain locked'));
 
     const result = await clearAllLocalData(makeClient());
 
@@ -657,9 +661,13 @@ describe('clearAllLocalData', () => {
     // failure carries a developer-facing message (here a file URI); it must
     // not leak into the sentence the user reads, and every line must stand
     // alone as a sentence when the lines are joined for display.
-    secureStoreMock.deleteItemAsync.mockRejectedValueOnce(
-      new Error('ENOENT file:///data/data/ai.openrouter/files/or.credential.v1')
-    );
+    secureStoreMock.deleteItemAsync
+      .mockRejectedValueOnce(
+        new Error('ENOENT file:///data/data/ai.openrouter/files/or.credential.v1')
+      )
+      .mockRejectedValueOnce(
+        new Error('ENOENT file:///data/data/ai.openrouter/files/or.credential.v1')
+      );
 
     const result = await clearAllLocalData(makeClient());
 
@@ -999,6 +1007,32 @@ describe('wipe with a registered clipboard secret', () => {
     // Nothing could compare against the copy, so it remains — reported,
     // never silently waved through.
     expect(clip.__state.current).toBe(RAW_KEY);
+    resetClipboardSecretRegistry();
+  });
+
+  it('does not report a clipboard failure when the capture fails twice but the pre-capture sweep matched-and-blanked a registered secret', async () => {
+    // Mirror of the credential store's disconnect test: the connected key
+    // is live on the clipboard under a registered (secondary) entry, and
+    // the vault reads that would capture it keep failing. The pre-capture
+    // sweep compares against that live registration, matched-and-blanks
+    // it, and the clipboard — which holds at most one thing — is now
+    // provably blank, so the failed capture must not resurrect a
+    // "copied key could not be cleared" verdict over it (exactly as in
+    // `disconnect()`).
+    const { secure } = rawStores();
+    await clearCredential(); // drop any mirror a previous test left behind
+    secure.set('or.credential.v1', RAW_KEY);
+    const getItemAsync = (SecureStore as unknown as { getItemAsync: jest.Mock }).getItemAsync;
+    getItemAsync
+      .mockRejectedValueOnce(new Error('keystore busy'))
+      .mockRejectedValueOnce(new Error('keystore busy'));
+    const clip = Clipboard as unknown as { __state: { current: string } };
+    clip.__state.current = RAW_KEY;
+    resetClipboardSecretRegistry();
+    rememberCopiedSecretSecondary(RAW_KEY);
+    const result = await clearAllLocalData(makeClient());
+    expect(result.errors.join(' ')).not.toMatch(/clipboard/i);
+    expect(clip.__state.current).toBe('');
     resetClipboardSecretRegistry();
   });
 

@@ -7,9 +7,13 @@
  *     label and read as a new row; the label line is now its own anchor.
  *   - The DESIGNED TO BE HONEST section is one sentence per line instead of
  *     a single ~500-character paragraph with no break.
- *   - The spend-cap sentence qualifies expiry as create-only: it exists only
- *     on key creation (the update route rejects `expires_at`), so the
- *     listing must not imply an existing key can be given an expiry in-app.
+ *   - The spend-cap sentence qualifies expiry as create-only on *both* limbs:
+ *     it exists only on key creation (the update route rejects `expires_at`),
+ *     so the listing must not imply an existing key can be given an expiry —
+ *     in the app or at openrouter.ai. The qualifier on the second limb
+ *     ("when you create a regular key at openrouter.ai") is the fix-29
+ *     residual of the in-app qualifier: "set both at openrouter.ai" read as
+ *     expiry-on-an-existing-key.
  *   - The stated character count in the prose stays honest against the
  *     fence itself, within Play's 4,000 limit.
  *
@@ -73,10 +77,28 @@ describe('play-store listing — full description format (fix-35)', () => {
   it('qualifies expiry as create-only in the spend-cap sentence', () => {
     expect(listingBlock).toContain(
       'Set a spend cap in the app with a Management key - and an expiry when you create the key - ' +
-        'or set both at openrouter.ai for a regular key.'
+        'or set both when you create a regular key at openrouter.ai.'
     );
     expect(listingBlock).not.toContain(
       'Set a spend cap and expiry with a Management key in the app,'
+    );
+    // The unqualified second limb must not come back: "set both at
+    // openrouter.ai" implies an expiry can be set on an existing regular
+    // key, which the update route and create-only expiry both refuse.
+    expect(listingBlock).not.toContain('or set both at openrouter.ai for a regular key.');
+  });
+
+  it('does not claim the Android key is readable only while unlocked (fix-29)', () => {
+    // `keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY` is iOS-only in
+    // expo-secure-store and is silently dropped on Android, where the entry
+    // lives in EncryptedSharedPreferences readable by the app process after
+    // first unlock. This is an Android listing, so the unlocked-only clause
+    // (and the `requireAuthentication` behaviour it implied, which the app
+    // deliberately does not use) must not be promised here. The neighbouring
+    // claims — Keystore storage, encryption, backup exclusion — are real.
+    expect(listingBlock).not.toContain('readable only while unlocked');
+    expect(listingBlock).toContain(
+      'It is stored in the Android Keystore, encrypted and excluded from backup.'
     );
   });
 });

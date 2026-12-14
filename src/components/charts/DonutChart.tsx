@@ -19,6 +19,7 @@ import { scheduleOnRN } from 'react-native-worklets';
 import Svg, { Circle, Path } from 'react-native-svg';
 
 import type { RankedItem } from '../../lib/analytics/series';
+import { isSafeIdentifier } from '../../lib/api/openrouter';
 import { formatExact, formatPercent } from '../../lib/format/numbers';
 import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
@@ -55,8 +56,21 @@ const SLICE_INSET_POINTS = 1;
  * genuinely grow inside the hole; shrink-to-fit remains only as the guard
  * for exceptionally long values, and the exact total is always carried by
  * the chart's accessibility label.
+ *
+ * That guard is real on the centre `Text` below — `numberOfLines={1}` with
+ * `adjustsFontSizeToFit` and `minimumFontScale={CENTRE_MIN_FONT_SCALE}` — so
+ * an ordinary 7-glyph total at Dynamic Type 1.3x shrinks *on one line*
+ * inside the hole instead of wrapping mid-figure (`$512.3` / `4`) with its
+ * first line painted across the ring's coloured slices (the chord near the
+ * hole's edge is far narrower than the diameter). Native measurement does
+ * the fitting — no per-glyph width estimate to drift — and the 0.45 floor
+ * keeps an exceptionally long value legible-but-contained rather than
+ * shrinking it towards zero; the exact total is always in the spoken label.
  */
 export const MAX_CENTRE_FONT_SCALE = 1.3;
+
+/** Shrink-to-fit floor for the centre value (see `MAX_CENTRE_FONT_SCALE`). */
+export const CENTRE_MIN_FONT_SCALE = 0.45;
 
 /** `systemScale` capped at `MAX_CENTRE_FONT_SCALE`; unusable input reads as 1. */
 export function cappedCentreFontScale(systemScale: number): number {
@@ -101,12 +115,63 @@ export function donutCentreSizeScale(size: number): number {
 }
 
 /**
+ * Horizontal padding for the centre overlay, derived from the ring geometry
+ * instead of a fixed inset: `size / 2 - innerRadius`. The ring's outer edge
+ * sits 2pt inside the box (`outer = size / 2 - 2`), so this is exactly
+ * `ringThickness + 2` — 24pt at the 168pt phone size (22pt ring), reaching
+ * the hole's edge all round, so the single shrink-to-fit line can use the
+ * full hole diameter at its widest chord. The previous fixed 28pt left a
+ * smaller box than the hole it centred in; a fixed inset also stops tracking
+ * the hole when a caller grows the ring to 248pt on tablet/web.
+ */
+export function donutCentrePaddingHorizontal(size: number, thickness?: number): number {
+  return effectiveDonutThickness(size, thickness) + 2;
+}
+
+/**
  * One legend slice as handed to `isItemPressable`: the (already filtered and
  * folded) ranked item the row stands for. The internal slice shape extends
  * this with its ring angles/colour, so a predicate written against
  * `DonutItem` is always called with at least the key/label/value it needs.
  */
 export type DonutItem = RankedItem;
+
+/**
+ * Whether a key may route to a model detail page — the one strict rule the
+ * donut's default pressability and the Usage/Activity screens share.
+ *
+ * Deliberately stricter than "contains a slash" and stricter than
+ * `isSafeIdentifier` alone: the folded sentinels (`__other__`, this chart's
+ * `__rest__`) and the producers' `unknown` fallback are not model ids
+ * (`isSafeIdentifier('unknown')` is true, and `unknown` has no slash), and
+ * `isSafeIdentifier` rejects the whitespace, `%`, `?`, `#`, empty/dot
+ * segments and ill-formed UTF-16 (lone surrogates) whose percent-encoding
+ * throws `URIError: URI malformed` synchronously in the router on tap — a
+ * crash on every press, behind a chevron that promised a detail page.
+ * Exported so production callers pass this stable predicate as
+ * `isItemPressable` (via `useCallback`) instead of re-deriving a slash-only
+ * heuristic that drifts from the handler's own guard. Usage threads its own
+ * `isModelPressable` — the same sentinel + slash + `isSafeIdentifier` checks,
+ * built inline and stabilised with `useCallback` — through `DonutChartBox` as
+ * `isItemPressable` rather than passing `isSafeIdentifier` directly, so the
+ * row state can never drift from its `openModelByKey` guard. Overview's bars use
+ * a looser predicate (it admits `unknown`/slash-less safe ids) — that is
+ * Overview's own routing decision, not this chart's.
+ */
+export function isPressableModelKey(key: string): boolean {
+  return (
+    key !== '__other__' &&
+    key !== '__rest__' &&
+    key !== 'unknown' &&
+    key.includes('/') &&
+    isSafeIdentifier(key)
+  );
+}
+
+/** The slice-shaped form of {@link isPressableModelKey}, for `isItemPressable`. */
+export function isPressableModelItem(item: DonutItem): boolean {
+  return isPressableModelKey(item.key);
+}
 
 export interface DonutChartProps {
   items: readonly RankedItem[];
@@ -128,8 +193,9 @@ export interface DonutChartProps {
    */
   legend?: boolean;
   /**
-   * Makes legend rows pressable. Only model-id keys — those containing '/'
-   * — route: the folded row and slash-less keys such as `unknown` stay
+   * Makes legend rows pressable. Only routable model ids route — by
+   * default exactly {@link isPressableModelKey} (safe `author/slug` ids):
+   * the folded row, slash-less keys such as `unknown`, and unsafe ids stay
    * inert, mirroring Usage's `openModelByKey` guard. Receives the slice's
    * `key`, so a model row can route to its detail the same way the ranked
    * bars below it do. Without a handler no row is pressable at all: every
@@ -138,14 +204,17 @@ export interface DonutChartProps {
   onPressItem?: (key: string) => void;
   /**
    * Whether a legend row is pressable, asked of the slice itself. When
-   * provided it replaces the default model-id heuristic
-   * (`key.includes('/')`) — a caller whose routing guard is stricter than
-   * "contains a slash" (Usage passes `isSafeIdentifier`, so an id whose
-   * characters would make the router throw never renders as a button its
-   * own press handler would refuse) gets its rule honoured by the row's
-   * pressable state, chevron and button role alike. The folded/unknown
-   * neutral rows stay inert regardless of the predicate. Keep the callback
-   * identity stable (`useCallback`): it keys the legend rows' memo.
+   * provided it replaces the default strict model-id rule
+   * ({@link isPressableModelItem}) — a caller whose routing guard differs
+   * (e.g. provider-dimension rows keyed by a slash-less vendor id) gets
+   * its rule honoured by the row's pressable state, chevron and button
+   * role alike. The folded/unknown neutral rows stay inert regardless of
+   * the predicate. Keep the callback identity stable (`useCallback`): it
+   * keys the legend rows' memo. Production model callers should pass
+   * {@link isPressableModelItem} itself so the row state can never drift
+   * from the handler's guard — the default already applies it, but passing
+   * it from the screen that owns the handler keeps that contract visible
+   * (and pinned) at the call site.
    */
   isItemPressable?: (item: DonutItem) => boolean;
   accessibilityHint?: string;
@@ -228,15 +297,22 @@ const DonutChartInner = memo(function DonutChartInner({
   );
   // The excluded negatives' own sum, for the all-negative empty state: the
   // ring has nothing positive to draw, but the credits are real and must not
-  // be reported as "No spend" beside ranked -$X rows below.
-  const negativeTotal = useMemo(
-    () =>
-      items.reduce(
-        (sum, item) => (Number.isFinite(item.value) && item.value < 0 ? sum + item.value : sum),
-        0
-      ),
-    [items]
-  );
+  // be reported as "No spend" beside ranked -$X rows below. Summed
+  // scaled-then-clamped exactly like the positive total above: two finite
+  // -1e308 credits sum to -Infinity raw, which the caller's formatter would
+  // render as its dash — scaling by the largest absolute credit keeps the
+  // scaled sum <= the credit count, and clamping at `Number.MAX_VALUE`
+  // keeps the result a finite (if saturated) -MAX_VALUE.
+  const negativeTotal = useMemo(() => {
+    const negatives = items.filter((item) => Number.isFinite(item.value) && item.value < 0);
+    if (negatives.length === 0) return 0;
+    const negMaxAbs = negatives.reduce((m, item) => Math.max(m, Math.abs(item.value)), 0);
+    if (!(negMaxAbs > 0)) return 0;
+    return -Math.min(
+      negatives.reduce((sum, item) => sum + Math.abs(item.value) / negMaxAbs, 0) * negMaxAbs,
+      Number.MAX_VALUE
+    );
+  }, [items]);
 
   const progress = useSharedValue(reduceMotion ? 1 : 0);
   // Entrance on first mount only: keying it on `total` replayed the scale-in
@@ -309,11 +385,14 @@ const DonutChartInner = memo(function DonutChartInner({
       // slash-less keys (`unknown` is not a model id) never route.
       // Validated *before* the latch, so a no-op press never arms it
       // against a real model press landing within the same 600ms. A
-      // caller-supplied `isItemPressable` replaces the slash heuristic
-      // here too — the handler must refuse exactly the rows it rendered
-      // inert, never a different set.
+      // caller-supplied `isItemPressable` replaces the default strict
+      // model-id rule here too — the handler must refuse exactly the rows
+      // it rendered inert, never a different set. The default is
+      // `isPressableModelKey`, not a slash check, so a caller that passes
+      // `onPressItem` without a predicate still cannot route an unsafe id
+      // (lone surrogate, `%`, `..`, …) into the router.
       if (isNeutralKey(key)) return;
-      const allowed = isItemPressable ? isItemPressable(item) : key.includes('/');
+      const allowed = isItemPressable ? isItemPressable(item) : isPressableModelKey(key);
       if (!allowed) return;
       const now = Date.now();
       if (now - lastPressRef.current < 600) return;
@@ -434,8 +513,8 @@ const DonutChartInner = memo(function DonutChartInner({
   // affordances do not jump ~11pt between the donut legend and the ranked
   // bars stacked under it. The slot height is the first caption line at
   // the legend's capped (1.3x, matching `maxFontSizeMultiplier` below)
-  // scale — not RankedBars' hard-coded 18pt, which would mis-centre at
-  // larger Dynamic Type.
+  // scale — the same first-line height RankedBars' chevron slot now uses,
+  // so neither surface mis-centres at larger Dynamic Type.
   const legendFirstLineHeight = Math.round(
     theme.type.caption.lineHeight * Math.min(1.3, windowFontScale)
   );
@@ -452,10 +531,10 @@ const DonutChartInner = memo(function DonutChartInner({
         // `openModelByKey`): folded sentinels and slash-less keys such as
         // `unknown` stay inert rows — visible and announced, but neither
         // pressable nor chevroned. A caller-supplied `isItemPressable`
-        // replaces the slash heuristic (`key.includes('/')`) with its own
-        // stricter rule; the neutral rows stay inert either way, so a
-        // predicate that would admit `__rest__`/`unknown` cannot mint a
-        // button routing a meaningless key. A handler must also exist:
+        // replaces the default strict rule (`isPressableModelKey`) with
+        // its own; the neutral rows stay inert either way, so a predicate
+        // that would admit `__rest__`/`unknown` cannot mint a button
+        // routing a meaningless key. A handler must also exist:
         // without `onPressItem` no row is a button at all — a handler-less
         // "Opens details" Pressable that fired a haptic and then
         // `onPressItem?.()` no-op was a fake button (RankedBars gates on
@@ -463,7 +542,7 @@ const DonutChartInner = memo(function DonutChartInner({
         const isPressable =
           onPressItem != null &&
           !isRest &&
-          (isItemPressable ? isItemPressable(slice) : slice.key.includes('/'));
+          (isItemPressable ? isItemPressable(slice) : isPressableModelKey(slice.key));
         const formatted = formattedSlices[index];
         const shareText = formatted?.shareText;
         const exact = formatted?.exact ?? formatExact(slice.value);
@@ -651,11 +730,19 @@ const DonutChartInner = memo(function DonutChartInner({
         ) : null}
 
         {centreText ? (
-          <View style={styles.overlay} pointerEvents="none">
+          <View
+            style={[
+              styles.overlay,
+              { paddingHorizontal: donutCentrePaddingHorizontal(size, thickness) },
+            ]}
+            pointerEvents="none"
+          >
             <Text
               variant="title2"
               tone="primary"
-              numberOfLines={2}
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              minimumFontScale={CENTRE_MIN_FONT_SCALE}
               allowFontScaling={false}
               style={{
                 fontSize: centreFontSize,
@@ -944,6 +1031,9 @@ export function prepareSlices(
 
 const styles = StyleSheet.create({
   center: { alignItems: 'center', justifyContent: 'center' },
+  // No fixed `paddingHorizontal`: the overlay's inset is derived from the
+  // ring geometry per size (`donutCentrePaddingHorizontal` — 24pt at the
+  // 168pt phone size) and applied inline where `size` is known.
   overlay: {
     position: 'absolute',
     top: 0,
@@ -952,7 +1042,6 @@ const styles = StyleSheet.create({
     left: 0,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 28,
   },
   // Capped centrally at 480pt and centred: on tablet/web the legend keeps a
   // readable measure instead of stretching label-to-value across the column.

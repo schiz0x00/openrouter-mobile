@@ -20,6 +20,61 @@ function vendorLogoUrl(
   return vendorLogoCandidates(name, icons, kind)[0] ?? null;
 }
 
+/**
+ * React Native's Blob `URL` simulated: `hostname` is a raw regex capture
+ * over the input string (`/^https?:\/\/(?:[^@]+@)?([^:\/?#]+)/`), with no
+ * WHATWG IPv4 normalisation or percent-decoding. Node's URL hides the
+ * whole class of non-canonical IP spellings by normalising them to a
+ * dotted quad up front, so pins for those spellings need this stub to mean
+ * anything: under it, `https://127.1/` really does present hostname
+ * `127.1`, exactly as on device.
+ */
+const RealURLForTest = URL;
+class RnLikeURL extends RealURLForTest {
+  private readonly rawInput: string;
+  constructor(input: string | URL, base?: string | URL) {
+    super(input, base);
+    this.rawInput = typeof input === 'string' ? input : input.href;
+    const raw = this.rawInput;
+    const parsedHostname = Object.getOwnPropertyDescriptor(
+      RealURLForTest.prototype,
+      'hostname'
+    )?.get;
+    Object.defineProperty(this, 'hostname', {
+      get: () => {
+        let rest: string | null = null;
+        const schemeEnd = raw.indexOf('://');
+        if (schemeEnd !== -1) rest = raw.slice(schemeEnd + 3);
+        else if (raw.startsWith('//')) rest = raw.slice(2);
+        if (rest === null) {
+          return parsedHostname ? parsedHostname.call(this) : '';
+        }
+        let authorityEnd = rest.length;
+        for (const separator of ['/', '?', '#', '\\', ':']) {
+          const idx = rest.indexOf(separator);
+          if (idx !== -1 && idx < authorityEnd) authorityEnd = idx;
+        }
+        let authority = rest.slice(0, authorityEnd);
+        const at = authority.lastIndexOf('@');
+        if (at !== -1) authority = authority.slice(at + 1);
+        // A port colon after an IPv6 bracket is consumed by the same
+        // separator scan above only when it precedes any `/`; brackets keep
+        // their colons in practice for the spellings exercised here.
+        return authority.toLowerCase();
+      },
+    });
+  }
+}
+
+function withRnLikeUrl(run: () => void): void {
+  globalThis.URL = RnLikeURL as unknown as typeof URL;
+  try {
+    run();
+  } finally {
+    globalThis.URL = RealURLForTest;
+  }
+}
+
 describe('normalizeVendor', () => {
   it('folds the author slug, the provider name and the variant prefix together', () => {
     expect(normalizeVendor('aion-labs')).toBe('aionlabs');
@@ -352,6 +407,57 @@ describe('icon URL hardening', () => {
     }
   });
 
+  it('rejects non-canonical IP spellings that a WHATWG fetcher normalises to private addresses', () => {
+    // Each of these is read by a WHATWG parser (the image-proxy's server
+    // fetcher) as 127.0.0.1 or 169.254.169.254. On native, RN's Blob URL
+    // never normalises them, so a denylist matching only canonical
+    // dotted-quads / single integers / single hex tokens lets them through
+    // to the proxy. The predicate must reject the spellings themselves:
+    // short forms, single-short last labels, hex-first-label, octal, and
+    // percent-encoded digits.
+    const spellings = [
+      'https://127.1/icon.png',
+      'https://127.0.1/icon.png',
+      'https://0.0/icon.png',
+      'https://169.254.43518/latest/meta-data',
+      'https://0x7f.0.0.1/icon.png',
+      'https://0x7f.1/icon.png',
+      'https://0177.1/icon.png',
+      'https://%31%32%37.0.0.1/icon.png',
+      'https://2130706433/icon.png',
+      'https://0x7f000001/icon.png',
+    ];
+    for (const bad of spellings) {
+      expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
+    }
+    // The same spellings under RN's raw-hostname URL (Jest's WHATWG parser
+    // would otherwise normalise them before the predicate ever sees them),
+    // direct and nested: as an image-proxy `url=` target and as a
+    // faviconV2 inner target the layer the proxy actually fetches must be
+    // the layer that was rejected.
+    withRnLikeUrl(() => {
+      for (const bad of spellings) {
+        expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
+        const nested = `https://openrouter.ai/api/frontend/v1/image-proxy?url=${encodeURIComponent(bad)}`;
+        expect(vendorLogoCandidates('new-lab', { newlab: nested })).toEqual([]);
+        const nestedTwice = `https://openrouter.ai/api/frontend/v1/image-proxy?url=${encodeURIComponent(nested)}`;
+        expect(vendorLogoCandidates('new-lab', { newlab: nestedTwice })).toEqual([]);
+      }
+      const faviconInner = 'https://t0.gstatic.com/faviconV2?url=https://127.1/icon.png&size=256';
+      expect(vendorLogoCandidates('new-lab', { newlab: faviconInner }, 'provider')).toEqual([]);
+      const faviconNested = `https://openrouter.ai/api/frontend/v1/image-proxy?url=${encodeURIComponent(faviconInner)}`;
+      expect(vendorLogoCandidates('new-lab', { newlab: faviconNested })).toEqual([]);
+      // Positive control under the same raw parser: an ordinary public
+      // host, and a legal trailing-dot FQDN, still validate.
+      expect(
+        vendorLogoCandidates('new-lab', { newlab: 'https://cdn.example.com/icon.png' }, 'provider')
+      ).toHaveLength(1);
+      expect(
+        vendorLogoCandidates('new-lab', { newlab: 'https://newlab.ai./icon.png' }, 'provider')
+      ).toHaveLength(1);
+    });
+  });
+
   it('rewrites the first-party faviconV2 size to 128', () => {
     const icons = {
       newlab: 'https://openrouter.ai/faviconV2?url=https://newlab.ai&size=256',
@@ -481,6 +587,76 @@ describe('icon URL hardening', () => {
     });
     expect(candidate).toContain('image-proxy?url=');
     expect(decodeURIComponent(candidate!.split('url=')[1]!)).toContain('size=128');
+  });
+});
+
+describe('malformed icon URLs under RN URL semantics', () => {
+  // Node's URL tolerates malformed %-escapes in search params and replaces
+  // lone surrogates with U+FFFD, so neither throw below can happen in Jest
+  // unaided. On native both throw `URIError`: RN's `URLSearchParams`
+  // decodeURIComponent's every pair up front, and its `encodeURIComponent`
+  // rejects a lone surrogate the record sanitiser let through. The stubs
+  // reintroduce each throw at the same boundary production touches, and
+  // the contract asserted is the module's own: a malformed record yields
+  // no candidate (falling back to the other source / initials), never a
+  // throw out of the render-path `vendorLogoCandidates` call.
+  it('falls back when searchParams decoding throws URIError on a lone-% proxy URL', () => {
+    const badProxy =
+      'https://openrouter.ai/api/frontend/v1/image-proxy?url=https://example.com/icon.png%';
+    const spy = jest.spyOn(URLSearchParams.prototype, 'get').mockImplementation(() => {
+      throw new URIError('URI malformed');
+    });
+    try {
+      expect(() => vendorLogoCandidates('new-lab', { newlab: badProxy }, 'provider')).not.toThrow();
+      expect(vendorLogoCandidates('new-lab', { newlab: badProxy }, 'provider')).toEqual([]);
+      // A throwing live-list URL falls back to the static table.
+      expect(vendorLogoCandidates('anthropic', { anthropic: badProxy }, 'provider')).toEqual([
+        'https://openrouter.ai/images/icons/Anthropic.svg',
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('falls back when encodeURIComponent throws URIError on a lone-surrogate icon URL', () => {
+    const bad = `https://cdn.example.com/${String.fromCharCode(0xd800)}.png`;
+    const realEncode = globalThis.encodeURIComponent;
+    globalThis.encodeURIComponent = ((value: string) => {
+      if (value.includes('cdn.example.com')) throw new URIError('URI malformed');
+      return realEncode(value);
+    }) as typeof encodeURIComponent;
+    try {
+      expect(() => vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).not.toThrow();
+      expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
+      expect(vendorLogoCandidates('anthropic', { anthropic: bad }, 'provider')).toEqual([
+        'https://openrouter.ai/images/icons/Anthropic.svg',
+      ]);
+    } finally {
+      globalThis.encodeURIComponent = realEncode;
+    }
+  });
+
+  it('falls back to the live list when the static source itself throws', () => {
+    // `voyageai` resolves through the static table's site source, whose
+    // proxied-favicon encoding throws under this stub; the live-list
+    // candidate (whose encoding does not touch the stubbed marker) must
+    // still be offered.
+    const realEncode = globalThis.encodeURIComponent;
+    globalThis.encodeURIComponent = ((value: string) => {
+      if (value.includes('faviconV2')) throw new URIError('URI malformed');
+      return realEncode(value);
+    }) as typeof encodeURIComponent;
+    try {
+      const candidates = vendorLogoCandidates(
+        'voyageai',
+        { voyageai: 'https://cdn.example.com/icon.png' },
+        'author'
+      );
+      expect(candidates).toHaveLength(1);
+      expect(candidates[0]).toContain('/image-proxy?url=');
+    } finally {
+      globalThis.encodeURIComponent = realEncode;
+    }
   });
 });
 

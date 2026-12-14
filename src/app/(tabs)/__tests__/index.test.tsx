@@ -33,7 +33,14 @@ import { act, fireEvent, screen } from '@testing-library/react-native';
 import * as Haptics from 'expo-haptics';
 import React from 'react';
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { AccessibilityInfo, Dimensions, Linking, StyleSheet } from 'react-native';
+import {
+  AccessibilityInfo,
+  AppState,
+  Dimensions,
+  Linking,
+  Platform,
+  StyleSheet,
+} from 'react-native';
 
 import { themes } from '@/theme/tokens';
 
@@ -49,7 +56,11 @@ import { formatMoney } from '@/lib/format/numbers';
 import { queryKeys } from '@/hooks/queryKeys';
 import { nowBucketStart } from '@/hooks/queries';
 import { useAnalyticsRangeStore } from '@/state/analyticsRange';
-import { CLIPBOARD_CLEAR_ERROR_MESSAGE, useCredentialStore } from '@/state/credential';
+import {
+  CLIPBOARD_CLEARED_MESSAGE,
+  CLIPBOARD_CLEAR_ERROR_MESSAGE,
+  useCredentialStore,
+} from '@/state/credential';
 import { saveCredential } from '@/lib/storage/vault';
 import {
   givenApi,
@@ -186,23 +197,6 @@ function routeAnalytics(handlers: AnalyticsHandlers, options: RouteAnalyticsOpti
       }
       const rows = (handlers.stats ?? (() => []))(input).map((row) => projectRow(row, input));
       return response(rows, options.truncatedStats ?? false);
-    }
-  );
-}
-
-/**
- * Stages a current-window row carrying a server-reported `tokens_total`
- * beside an incomplete token pair. Bypasses `projectRow`: the projection
- * would strip `tokens_total` (it is not among `OVERVIEW_STAT_METRICS`), but
- * the summary's reportable-total fallback — and the screen gates built on
- * it — must honour a total the server did report.
- */
-function routeServerTokenTotal(currentRows: Record<string, unknown>[]) {
-  (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
-    async (input: AnalyticsInput) => {
-      if (input.dimensions?.includes('model')) return response([]);
-      if (input.timeRange?.start !== currentWindowStart()) return response([]);
-      return response(currentRows);
     }
   );
 }
@@ -679,7 +673,16 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     // ("No spend cap" / "No limit" wording is the meter's, Display-owned);
     // no chip or icon repeats it.
     await waitFor(() => expect(screen.getAllByText(/^(No spend cap|No limit)$/).length).toBe(1));
-    expect(screen.getByText('A runaway loop bills the account until you notice.')).toBeTruthy();
+    // KEY_FIXTURE is free-tier: its free-model requests draw on the daily
+    // allowance instead of credits, so the consequence is bounded by that
+    // allowance — "bills the account" would contradict the free-model note
+    // rendered in the same card.
+    expect(
+      screen.getByText(
+        "A runaway loop burns through today's free allowance instead of your credits."
+      )
+    ).toBeTruthy();
+    expect(screen.queryByText('A runaway loop bills the account until you notice.')).toBeNull();
     expect(screen.queryByText(/blast radius/)).toBeNull();
     // No meter track for "no limit": the balance meter and the free-quota
     // mini-meter are the only tracks on screen.
@@ -942,6 +945,10 @@ describe('round-5 honesty pins', () => {
       'request_count',
       'tokens_prompt',
       'tokens_completion',
+      // Server-reported token total, so a tokens_total-only account can
+      // populate the model-breakdown token figures through the real wire
+      // projection (mirrors the stat read below).
+      'tokens_total',
     ]);
     // Contrast: the series read DOES send its bucket granularity.
     const seriesCall = analyticsCalls.find(
@@ -953,6 +960,9 @@ describe('round-5 honesty pins', () => {
       'request_count',
       'tokens_prompt',
       'tokens_completion',
+      // Server-reported token total, so a tokens_total-only account can
+      // populate the Tokens tile through the real wire projection.
+      'tokens_total',
       'reasoning_tokens',
       // `byok_usage` rides along so `summarizeRows`' free-spend gate can
       // engage its BYOK limb (a BYOK-only window must not read as free).
@@ -2100,20 +2110,13 @@ describe('fix-5 production-pass residuals', () => {
 
     // Leave and come back (the user backed out of /connect): the focus edge
     // must clear the latch, or Connect is dead for the whole session.
-    // The focus stub has no subscription, so each flip is paired with a
-    // store change the screen root actually subscribes to (`error`) to
-    // force the render that observes the edge — the root deliberately no
-    // longer subscribes to `isRevalidating` (only the checking-gate leaf
-    // does), so that slice can no longer be the pairing trigger here.
-    setIsFocused(false);
+    // The subscribing focus stub re-renders the screen on each flip, so
+    // the flips alone observe the edge — no paired store poke needed.
     await act(async () => {
-      useCredentialStore.setState({
-        error: new ApiError({ kind: 'unknown', message: 'Blur probe.' }),
-      });
+      setIsFocused(false);
     });
-    setIsFocused(true);
     await act(async () => {
-      useCredentialStore.setState({ error: null });
+      setIsFocused(true);
     });
 
     const freshAction = await waitFor(() => screen.getByText('Connect a key'));
@@ -2143,41 +2146,71 @@ describe('fix-5 production-pass residuals', () => {
   });
 
   it('shows a server-reported token total on the Tokens tile when the halves are incomplete', async () => {
-    routeServerTokenTotal([
-      {
-        date__day: currentWindowStart(),
-        total_usage: 5,
-        request_count: 5,
-        tokens_prompt: 100,
-        // No tokens_completion, but the server reported its own total: the
-        // summary's `totalTokens` exists, so the tile must not dash.
-        tokens_total: 5000,
-      },
-    ]);
+    // Through the real wire projection (`routeAnalytics`/`projectRow`): the
+    // row only reaches the summary if production actually requested
+    // `tokens_total`, which the captured-calls assertions below pin for
+    // both the stat and the model queries.
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 5,
+          request_count: 5,
+          tokens_prompt: 100,
+          // No tokens_completion, but the server reported its own total: the
+          // summary's `totalTokens` exists, so the tile must not dash.
+          tokens_total: 5000,
+        },
+      ],
+    });
 
     await renderScreen(<OverviewScreen />);
 
     await waitFor(() => expect(screen.getByText(/\$5\.00 total/)).toBeTruthy());
     expect(screen.getByText('5K')).toBeTruthy();
     expect(screen.queryByText('Tokens not reported')).toBeNull();
+    const statCall = analyticsCalls.find(
+      (call) => !call.dimensions && call.timeRange?.start === currentWindowStart()
+    );
+    expect(statCall?.metrics).toContain('tokens_total');
+    await waitFor(() =>
+      expect(
+        analyticsCalls.some(
+          (call) => call.dimensions?.includes('model') && call.metrics.includes('tokens_total')
+        )
+      ).toBeTruthy()
+    );
   });
 
   it('shows a server-reported token total in the free-spend hero when the halves are incomplete', async () => {
-    routeServerTokenTotal([
-      {
-        date__day: currentWindowStart(),
-        total_usage: 0,
-        request_count: 100,
-        tokens_prompt: 100,
-        tokens_total: 5000,
-      },
-    ]);
+    routeAnalytics({
+      stats: (input) => [
+        {
+          date__day: input.timeRange!.start,
+          total_usage: 0,
+          request_count: 100,
+          tokens_prompt: 100,
+          tokens_total: 5000,
+        },
+      ],
+    });
 
     await renderScreen(<OverviewScreen />);
 
     await waitFor(() => expect(screen.getByText('All requests free in this window')).toBeTruthy());
     expect(screen.getByLabelText('5,000 tokens')).toBeTruthy();
     expect(screen.queryByLabelText('Tokens not reported')).toBeNull();
+    const statCall = analyticsCalls.find(
+      (call) => !call.dimensions && call.timeRange?.start === currentWindowStart()
+    );
+    expect(statCall?.metrics).toContain('tokens_total');
+    await waitFor(() =>
+      expect(
+        analyticsCalls.some(
+          (call) => call.dimensions?.includes('model') && call.metrics.includes('tokens_total')
+        )
+      ).toBeTruthy()
+    );
   });
 
   it('does not call a net-zero refund window free', async () => {
@@ -2921,20 +2954,15 @@ describe('fix-0 round-8 residuals', () => {
       expect(secondaryCalls()).toBeGreaterThan(0);
 
       // Hero data goes stale (past the 30s live interval), then blur→focus.
-      // The focus stub has no subscription, so each flip is paired with an
-      // `error` store change the root subscribes to, forcing the render
-      // that observes the edge.
+      // The subscribing focus stub re-renders the screen on each flip,
+      // so the flips alone observe the edge.
       jest.setSystemTime(new Date('2026-01-08T10:00:31.000Z'));
       const before = secondaryCalls();
-      setIsFocused(false);
       await act(async () => {
-        useCredentialStore.setState({
-          error: new ApiError({ kind: 'unknown', message: 'Blur probe.' }),
-        });
+        setIsFocused(false);
       });
-      setIsFocused(true);
       await act(async () => {
-        useCredentialStore.setState({ error: null });
+        setIsFocused(true);
       });
       await act(async () => {
         await jest.advanceTimersByTimeAsync(0);
@@ -2952,6 +2980,413 @@ describe('fix-0 round-8 residuals', () => {
       });
       expect(secondaryCalls()).toBeGreaterThan(before);
     } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+/**
+ * Fix-11 round-9 residuals: AppState latch edge, retained Top-models under
+ * offline, external-remedy native announcement, clipboard-retry verdicts,
+ * section ErrorState mount announcements, PartialNotice announcement
+ * counts, net-zero window copy, and the free-tier uncapped warning.
+ */
+describe('fix-11 round-9 residuals', () => {
+  const fundedRow = (input: AnalyticsInput) => ({
+    date__day: input.timeRange!.start,
+    total_usage: 12.5,
+    request_count: 7,
+    tokens_prompt: 100,
+    tokens_completion: 50,
+  });
+
+  it('keeps the credit-billing runaway warning for a non-free-tier uncapped key', async () => {
+    givenApi({
+      fetchKeyInfo: { ...KEY_FIXTURE, is_free_tier: false, limit: null, limit_remaining: null },
+    });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByText('A runaway loop bills the account until you notice.')).toBeTruthy()
+    );
+  });
+
+  it('announces a failed external remedy on native, not only in the visible Notice', async () => {
+    givenApi({ fetchCredits: { total_credits: 20, total_usage: 20.48 } });
+    routeAnalytics({});
+    const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(false as never);
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    try {
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() => expect(screen.getByText('$20.48 of $20.00 used')).toBeTruthy());
+      announceSpy.mockClear();
+
+      await fireEvent.press(screen.getByText('Add credits at openrouter.ai/settings/credits'));
+
+      await waitFor(() => expect(screen.getByText("Couldn't open that page")).toBeTruthy());
+      expect(
+        announceSpy.mock.calls.some(
+          ([message]) =>
+            String(message) ===
+            "Couldn't open that page. Go to openrouter.ai/settings/credits yourself."
+        )
+      ).toBe(true);
+    } finally {
+      openURL.mockRestore();
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('announces the clipboard-clear verdict when the retry unmounts its own button', async () => {
+    const retryMock = jest.fn(async () => {
+      // The real store clears its error on success, which unmounts the
+      // focused button — the production path the earlier pin mocked away.
+      useCredentialStore.setState({ error: null });
+      return true;
+    });
+    useCredentialStore.setState({ retryClipboardClear: retryMock });
+    routeAnalytics({});
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    try {
+      await renderScreen(<OverviewScreen />, { tier: null });
+      await act(async () => {
+        useCredentialStore.setState({
+          error: new ApiError({
+            kind: 'unknown',
+            message: CLIPBOARD_CLEAR_ERROR_MESSAGE,
+            remedy: 'Copy something else to replace the stored key on the clipboard.',
+          }),
+        });
+      });
+      const retry = await waitFor(() => screen.getByText('Try clearing the clipboard again'));
+      announceSpy.mockClear();
+
+      await fireEvent.press(retry);
+
+      await waitFor(() =>
+        expect(screen.queryByText('Try clearing the clipboard again')).toBeNull()
+      );
+      expect(
+        announceSpy.mock.calls.some(([message]) => String(message) === CLIPBOARD_CLEARED_MESSAGE)
+      ).toBe(true);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('announces the clipboard-clear failure verdict too', async () => {
+    const retryMock = jest.fn(async () => false);
+    useCredentialStore.setState({ retryClipboardClear: retryMock });
+    routeAnalytics({});
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    try {
+      await renderScreen(<OverviewScreen />, { tier: null });
+      await act(async () => {
+        useCredentialStore.setState({
+          error: new ApiError({
+            kind: 'unknown',
+            message: CLIPBOARD_CLEAR_ERROR_MESSAGE,
+            remedy: 'Copy something else to replace the stored key on the clipboard.',
+          }),
+        });
+      });
+      const retry = await waitFor(() => screen.getByText('Try clearing the clipboard again'));
+      announceSpy.mockClear();
+
+      await fireEvent.press(retry);
+
+      await waitFor(() =>
+        expect(
+          announceSpy.mock.calls.some(
+            ([message]) => String(message) === CLIPBOARD_CLEAR_ERROR_MESSAGE
+          )
+        ).toBe(true)
+      );
+      expect(screen.getByText('Try clearing the clipboard again')).toBeTruthy();
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('does not wipe a retained Top-models ranking when the device goes offline', async () => {
+    (mockedOpenrouter.fetchCredits as jest.Mock).mockRejectedValue(
+      new ApiError({ kind: 'server', message: 'Credits unavailable.' })
+    );
+    (mockedOpenrouter.fetchKeyInfo as jest.Mock).mockRejectedValue(
+      new ApiError({ kind: 'server', message: 'Key unavailable.' })
+    );
+    routeAnalytics({
+      stats: () => {
+        throw new ApiError({ kind: 'server', message: 'Chart unavailable.' });
+      },
+      previous: () => {
+        throw new ApiError({ kind: 'server', message: 'Previous unavailable.' });
+      },
+      models: () => [
+        {
+          model: 'anthropic/claude-sonnet-4.5',
+          total_usage: 3,
+          request_count: 10,
+          tokens_prompt: 1000,
+          tokens_completion: 500,
+        },
+      ],
+    });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByText(/claude-sonnet/)).toBeTruthy());
+
+    onlineManager.setOnline(false);
+    try {
+      await act(async () => {});
+      // The ranking survives the offline flip; per-section offline states
+      // render around it instead of one whole-screen wipe.
+      expect(screen.getByText(/claude-sonnet/)).toBeTruthy();
+      expect(screen.getByText('Top models')).toBeTruthy();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it('labels a net-zero refund window as net-zero, not as nothing billed', async () => {
+    routeAnalytics({
+      stats: (input) => {
+        const start = new Date(input.timeRange!.start).getTime();
+        // Each day nets to zero: a charge and an equal refund in one bucket.
+        return [0, 1].flatMap((offset) =>
+          [5, -5].map((total) => ({
+            date__day: new Date(start + offset * 86_400_000).toISOString(),
+            total_usage: total,
+            request_count: 10,
+            tokens_prompt: 1000,
+            tokens_completion: 500,
+          }))
+        );
+      },
+    });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('No net spend in this window')).toBeTruthy());
+    expect(screen.queryByText('Nothing was billed in this window.')).toBeNull();
+    expect(screen.getByText('Requests')).toBeTruthy();
+  });
+
+  it('announces a failed previous-period read exactly once on native', async () => {
+    routeAnalytics({
+      stats: (input) => [fundedRow(input)],
+      previous: () => {
+        throw new ApiError({ kind: 'server', message: 'Previous unavailable.' });
+      },
+    });
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    try {
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() =>
+        expect(screen.getByText(/Couldn't load the previous period/)).toBeTruthy()
+      );
+
+      const phraseCalls = announceSpy.mock.calls.filter(
+        ([message]) =>
+          String(message) === "Couldn't load the previous period — comparisons unavailable"
+      );
+      expect(phraseCalls).toHaveLength(1);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('announces a section first-load failure as it replaces the skeleton', async () => {
+    (mockedOpenrouter.fetchCredits as jest.Mock).mockRejectedValue(
+      new ApiError({ kind: 'server', message: 'Credits unavailable.' })
+    );
+    routeAnalytics({ stats: (input) => [fundedRow(input)] });
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    try {
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() => expect(screen.getByText('Credits unavailable.')).toBeTruthy());
+      expect(
+        announceSpy.mock.calls.some(([message]) => String(message) === 'Credits unavailable.')
+      ).toBe(true);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('speaks a Top-models failed switch once, via the freshness flip — not again via the notice', async () => {
+    routeAnalytics({
+      stats: (input) => [fundedRow(input)],
+      models: () => [
+        {
+          model: 'anthropic/claude-sonnet-4.5',
+          total_usage: 3,
+          request_count: 10,
+          tokens_prompt: 1000,
+          tokens_completion: 500,
+        },
+      ],
+    });
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    try {
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() => expect(screen.getByText(/claude-sonnet/)).toBeTruthy());
+
+      (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+        async (input: AnalyticsInput) => {
+          if (input.dimensions?.includes('model')) {
+            throw new ApiError({ kind: 'server', message: 'Ranking unavailable.' });
+          }
+          return response([fundedRow(input)].map((row) => projectRow(row, input)));
+        }
+      );
+      announceSpy.mockClear();
+      await fireEvent.press(screen.getByText('30D'));
+
+      await waitFor(() =>
+        expect(
+          screen.getByLabelText('Retry loading the top models for the requested window')
+        ).toBeTruthy()
+      );
+      const announced = announceSpy.mock.calls.map(([message]) => String(message));
+      // The notice's own phrase is not announced (alert={false}); the
+      // FreshnessNote refresh-failed flip carries the single announcement.
+      expect(announced.filter((m) => m.includes('showing the previous window'))).toHaveLength(0);
+      expect(announced.some((m) => m.includes("Couldn't refresh · showing data from"))).toBe(true);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('dispatches a focus accessibility event for the 90d remedy on Android', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+    const sendSpy = jest.spyOn(AccessibilityInfo, 'sendAccessibilityEvent');
+    const announceSpy = jest.spyOn(AccessibilityInfo, 'announceForAccessibility');
+    try {
+      routeAnalytics({
+        stats: (input) => [
+          {
+            date__day: input.timeRange!.start,
+            total_usage: 0,
+            request_count: 0,
+            tokens_prompt: 0,
+            tokens_completion: 0,
+          },
+        ],
+      });
+
+      await renderScreen(<OverviewScreen />);
+      await waitFor(() => expect(screen.getByText(showNinetyDaysLabel())).toBeTruthy());
+      sendSpy.mockClear();
+      announceSpy.mockClear();
+
+      await fireEvent.press(screen.getByText(showNinetyDaysLabel()));
+
+      await waitFor(() =>
+        expect(announceSpy.mock.calls.some(([m]) => String(m) === showingNinetyDays())).toBe(true)
+      );
+      // Android's `setAccessibilityFocus` is an empty stub; the remedy must
+      // dispatch the focus event instead (announcement kept as fallback).
+      expect(sendSpy.mock.calls.some(([, event]) => String(event) === 'focus')).toBe(true);
+    } finally {
+      sendSpy.mockRestore();
+      announceSpy.mockRestore();
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('re-arms the secondary latch on a same-tab foreground return, then releases after the hero settles', async () => {
+    jest.useFakeTimers();
+    const listeners: ((state: string) => void)[] = [];
+    const appStateSpy = jest.spyOn(AppState, 'addEventListener').mockImplementation(((
+      _type: string,
+      cb: (s: string) => void
+    ) => {
+      listeners.push(cb);
+      return { remove: jest.fn() };
+    }) as never);
+    const originalState = AppState.currentState;
+    (AppState as { currentState: string | null }).currentState = 'active';
+    try {
+      jest.setSystemTime(new Date('2026-01-08T10:00:00.000Z'));
+      let heroCalls = 0;
+      let releaseHero: () => void = () => undefined;
+      analyticsCalls.length = 0;
+      (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+        async (input: AnalyticsInput) => {
+          analyticsCalls.push({
+            metrics: [...input.metrics],
+            dimensions: input.dimensions ? [...input.dimensions] : undefined,
+            timeRange: input.timeRange,
+            granularity: input.granularity,
+            limit: input.limit,
+            groupLimit: input.groupLimit,
+            orderBy: input.orderBy ? { ...input.orderBy } : undefined,
+          });
+          if (input.dimensions?.includes('model')) return response([]);
+          if (input.timeRange?.start !== currentWindowStart()) {
+            return response([fundedRow(input)].map((row) => projectRow(row, input)));
+          }
+          heroCalls += 1;
+          if (heroCalls === 1) {
+            return response([fundedRow(input)].map((row) => projectRow(row, input)));
+          }
+          return response(
+            await new Promise<Record<string, unknown>[]>((resolve) => {
+              releaseHero = () => resolve([fundedRow(input)].map((row) => projectRow(row, input)));
+            })
+          );
+        }
+      );
+      const secondaryCalls = () =>
+        analyticsCalls.filter(
+          (call) =>
+            call.dimensions?.includes('model') || call.timeRange?.start !== currentWindowStart()
+        ).length;
+      const fireAppState = (state: string) => {
+        (AppState as { currentState: string | null }).currentState = state;
+        for (const cb of [...listeners]) cb(state);
+      };
+
+      await renderScreen(<OverviewScreen />);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(listeners.length).toBeGreaterThan(0);
+      expect(secondaryCalls()).toBeGreaterThan(0);
+
+      // Background, then foreground on the SAME tab — nav focus never
+      // flips. The latch must still re-arm for the stale hero.
+      jest.setSystemTime(new Date('2026-01-08T10:00:31.000Z'));
+      const before = secondaryCalls();
+      await act(async () => {
+        fireAppState('background');
+      });
+      await act(async () => {
+        fireAppState('active');
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+
+      expect(secondaryCalls()).toBe(before);
+
+      await act(async () => {
+        releaseHero();
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(secondaryCalls()).toBeGreaterThan(before);
+    } finally {
+      (AppState as { currentState: string | null }).currentState = originalState;
+      appStateSpy.mockRestore();
       jest.useRealTimers();
     }
   });

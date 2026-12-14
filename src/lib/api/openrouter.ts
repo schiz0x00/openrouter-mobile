@@ -47,7 +47,7 @@
 
 import { request, requestTyped } from './client';
 import { FRONTEND_BASE_URL } from '../catalog/vendorLogos';
-import { INTEGRATIONS_URL, KEYS_URL, WORKSPACES_URL } from './capabilities';
+import { INTEGRATIONS_URL, KEYS_URL, MANAGEMENT_KEYS_URL, WORKSPACES_URL } from './capabilities';
 import { ApiError } from './errors';
 import {
   type ActivityItem,
@@ -660,6 +660,20 @@ export async function updateApiKey(
   return res.data;
 }
 
+/** Options for {@link deleteApiKey}'s unconfirmed-delete remedy. */
+export interface DeleteApiKeyOptions {
+  /**
+   * The class of the row being deleted, as the server reported it
+   * (`is_management_key` on the `/keys` record): `true` for a Management
+   * key, `false` for a regular key, and `null`/`undefined` when the class
+   * is unknown — no cached row, or a row whose flag the server did not
+   * report (the schema admits the flag as `softBool.nullish()`, so absent
+   * is a real state, not `false`). The caller resolves this from its cache
+   * (see `useDeleteApiKey` in `hooks/queries.ts`); this layer never guesses.
+   */
+  isManagementKey?: boolean | null;
+}
+
 /**
  * `DELETE /api/v1/keys/{hash}` — **Management key required.** Irreversible.
  *
@@ -667,8 +681,21 @@ export async function updateApiKey(
  * for an explicit `false` would report a 2xx carrying an unexpected body — a
  * 204, an empty object, a shape change — as a successful deletion, and a key
  * the user believes they deleted is worse than an error they can retry.
+ *
+ * The unconfirmed-delete remedy is class-aware, because the two key classes
+ * are revoked on different pages: a Management key lives under
+ * Settings → Management Keys, a regular key under Settings → API Keys, and
+ * sending the user (with a tappable link) to the regular-keys page for a
+ * Management key strands them on a page that does not list the key they are
+ * trying to delete. When the class is unknown the remedy names *both*
+ * pages and carries no link (`remedyUrl: null`) — two destinations cannot
+ * share one link row, and a wrong link is worse than none.
  */
-export async function deleteApiKey(hash: string, signal?: AbortSignal): Promise<void> {
+export async function deleteApiKey(
+  hash: string,
+  signal?: AbortSignal,
+  options?: DeleteApiKeyOptions
+): Promise<void> {
   const res = await request({
     method: 'DELETE',
     path: `/keys/${encodeURIComponent(hash)}`,
@@ -676,11 +703,22 @@ export async function deleteApiKey(hash: string, signal?: AbortSignal): Promise<
   });
   const parsed = deleteKeyResponseSchema.safeParse(res);
   if (!parsed.success || parsed.data.deleted !== true) {
+    const isManagementKey = options?.isManagementKey;
     throw new ApiError({
       kind: 'bad_request',
       message: 'OpenRouter did not confirm that key was deleted.',
-      remedy: 'Try again. If it persists, delete it at openrouter.ai/settings/keys.',
-      remedyUrl: KEYS_URL,
+      remedy:
+        isManagementKey === true
+          ? 'Try again. If it persists, delete it at openrouter.ai/settings/management-keys.'
+          : isManagementKey === false
+            ? 'Try again. If it persists, delete it at openrouter.ai/settings/keys.'
+            : 'Try again. If it persists, delete it at openrouter.ai/settings/keys or openrouter.ai/settings/management-keys.',
+      remedyUrl:
+        isManagementKey === true
+          ? MANAGEMENT_KEYS_URL
+          : isManagementKey === false
+            ? KEYS_URL
+            : null,
     });
   }
 }

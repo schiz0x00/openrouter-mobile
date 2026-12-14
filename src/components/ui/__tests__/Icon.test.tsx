@@ -161,7 +161,7 @@ describe('Icon tone resolution', () => {
       // to use was accepted by construction.
       const spy = mockSystemScheme(scheme);
       try {
-        const { root } = await renderIcon(<Icon name="check" tone={tone} />);
+        const { root } = await renderIcon(<Icon name="lock" tone={tone} />);
         expect(mustGlyphProps(root).tintColor).toBe(pick(themes[scheme].colors));
       } finally {
         spy.mockRestore();
@@ -172,7 +172,7 @@ describe('Icon tone resolution', () => {
   it('defaults to the secondary tone', async () => {
     const spy = mockSystemScheme('dark');
     try {
-      const { root } = await renderIcon(<Icon name="check" />);
+      const { root } = await renderIcon(<Icon name="lock" />);
       expect(mustGlyphProps(root).tintColor).toBe(themes.dark.colors.textSecondary);
     } finally {
       spy.mockRestore();
@@ -180,7 +180,7 @@ describe('Icon tone resolution', () => {
   });
 
   it('lets an explicit color override the tone', async () => {
-    const { root } = await renderIcon(<Icon name="check" tone="accent" color="#123456" />);
+    const { root } = await renderIcon(<Icon name="lock" tone="accent" color="#123456" />);
     expect(mustGlyphProps(root).tintColor).toBe('#123456');
   });
 });
@@ -277,8 +277,22 @@ describe('Icon catalogue', () => {
     expect(SYMBOL_KEPT_NAMES).toEqual(KEPT_NAMES.filter((name) => name !== 'copy'));
   });
 
+  // Unlabelled chevron/check/close/external dispatch to static SVG strokes
+  // (pinned in the static-dispatch suite below); the SymbolView spec is
+  // still the labelled rendering, so those four render labelled here.
+  const STATIC_ROW_PATHS: Partial<Record<IconName, string>> = {
+    chevron: 'M9 4.5L16.5 12L9 19.5',
+    check: 'M4.5 12.5l5 5L19.5 6.5',
+    close: 'M6 6l12 12M18 6L6 18',
+    external: 'M14 4h6v6M20 4L11 13M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5',
+  };
+
   it.each(SYMBOL_KEPT_NAMES)('renders the exact glyph spec for %s', async (name) => {
-    const { root } = await renderIcon(<Icon name={name} />);
+    const root = (
+      await renderIcon(
+        <Icon name={name} accessibilityLabel={STATIC_ROW_PATHS[name] ? name : undefined} />
+      )
+    ).root;
     const props = mustGlyphProps(root);
     expect(props.tintColor).toBeDefined();
     // Identity, not definedness: the full {ios, android} spec must equal
@@ -292,6 +306,18 @@ describe('Icon catalogue', () => {
     >;
     expect(flat.flexShrink).toBe(0);
   });
+
+  it.each(Object.entries(STATIC_ROW_PATHS) as [IconName, string][])(
+    'unlabelled %s dispatches to its static stroke path, no SymbolView',
+    async (name, expectedD) => {
+      const { root } = await renderIcon(<Icon name={name} />);
+      expect(glyphProps(root)).toBeNull();
+      const paths = hostsOfType(root, 'RNSVGPath');
+      expect(paths).toHaveLength(1);
+      expect(String(paths[0]?.d)).toBe(expectedD);
+      expect(paths[0]?.stroke).toBeDefined();
+    }
+  );
 });
 
 describe('Icon copy (static SVG dispatch)', () => {

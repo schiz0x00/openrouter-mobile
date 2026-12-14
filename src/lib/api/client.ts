@@ -26,6 +26,7 @@
 
 import { z } from 'zod';
 
+import { DISPLAY_CONTROL_RE } from '../format/display';
 import { loadCredential, VaultReadUnavailable } from '../storage/vault';
 import {
   API_MAX_ATTEMPTS,
@@ -371,13 +372,22 @@ function abortError(): Error {
 const MAX_SERVER_REMEDY_CHARS = 110;
 
 function singleLine(value: string): string {
-  // The full boundary set, not just C0/DEL: C1 controls (U+007F–U+009F), the
-  // BiDi marks/overrides (U+200E–U+200F, U+202A–U+202E, U+2066–U+2069) and the
-  // BOM (U+FEFF) must not survive into the rendered remedy either — a server
-  // string carrying them could reorder or invisibly pad what the user reads.
-  return value
-    .replace(/[\s\u0000-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]+/g, ' ')
-    .trim();
+  // The shared display-strip set (`lib/format/display.ts` — the one table
+  // the schema boundary and the vault restore also sanitise against), not a
+  // hand-mirrored subset: beyond C0/C1 and the BiDi marks/overrides, the
+  // fillers and format chars (U+00AD, U+034F, U+061C, U+115F-U+1160,
+  // U+17B4-U+17B5, U+180E, U+200B, U+2060-U+2069, U+20D0-U+20FF, U+3164,
+  // U+FFA0, U+FFF9-U+FFFB) and the invisible Unicode tags
+  // (U+E0001/U+E0020-U+E007F) must not survive into the rendered remedy
+  // either — a server string carrying them could reorder or invisibly pad
+  // what the user reads, and `ErrorState` renders this text verbatim.
+  // Reusing the shared global regex is safe: `String.replace` with a global
+  // pattern resets `lastIndex` (the `Symbol.replace` contract), so no
+  // caller's scan position can leak between remedies. Each stripped char
+  // becomes a separator (then whitespace collapses to the single line
+  // `ErrorState` renders), so a control standing between two words keeps
+  // them apart instead of joining them into one.
+  return value.replace(DISPLAY_CONTROL_RE, ' ').replace(/\s+/g, ' ').trim();
 }
 
 /** Truncates at a word boundary (never mid-word), with a single ellipsis. */

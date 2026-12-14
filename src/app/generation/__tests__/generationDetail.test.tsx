@@ -30,6 +30,7 @@ import {
   Dimensions,
   InteractionManager,
   Linking,
+  Platform,
   StyleSheet,
 } from 'react-native';
 
@@ -437,7 +438,7 @@ describe('cost prose', () => {
     // The full explanation is collapsed behind the disclosure at first…
     expect(result.queryByText(/documents usage and total_cost as equal/)).toBeNull();
 
-    await fireEvent.press(result.getByLabelText('Why these two figures can differ'));
+    await fireEvent.press(result.getByLabelText('What OpenRouter documents'));
 
     await waitFor(() =>
       expect(result.getByText(/documents usage and total_cost as equal/)).toBeTruthy()
@@ -809,6 +810,8 @@ describe('entry gates', () => {
     setSearchParams({ id: `gen-${'a'.repeat(200)}` });
     const result = await renderScreen(<GenerationDetailScreen />);
     await waitFor(() => expect(result.getByText('That is not a generation id')).toBeTruthy());
+    // The stated format rule includes the length bound the id broke (#9).
+    expect(result.getByText(/max 128 characters/)).toBeTruthy();
     expect(fetchGeneration).not.toHaveBeenCalled();
   });
 
@@ -1166,19 +1169,24 @@ describe('heavy payload deferral', () => {
       const result = await renderWith({ ...GENERATION, provider_responses: chain }, STORED);
       await waitFor(() => expect(result.getByText(GEN_ID)).toBeTruthy());
 
-      // Cheap, above-the-gate content is already on screen…
-      expect(result.getByText('Cost')).toBeTruthy();
+      // The waterfall's first page is already on screen…
       expect(result.getByLabelText(/attempt 1 of 12, Prov0, status 502/)).toBeTruthy();
       expect(result.getByText(/rest load when the screen settles/)).toBeTruthy();
-      // …but the stored-content payload and the waterfall overflow are not.
+      // …but the stored-content payload, the waterfall overflow and the
+      // below-fold cheap sections are not: their settled SectionHeaders
+      // stand over skeleton placeholders until the reveal (#2).
       expect(result.queryByText('Say hello')).toBeNull();
       expect(result.queryByLabelText(/attempt 9 of 12/)).toBeNull();
+      expect(result.getByText('Cost')).toBeTruthy();
+      expect(result.queryByText('Charged to you')).toBeNull();
+      expect(result.queryByText('Total tokens')).toBeNull();
 
       await act(async () => {
         reveal?.();
       });
 
       await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+      await waitFor(() => expect(result.getByText('Charged to you')).toBeTruthy());
       expect(result.getByLabelText(/attempt 9 of 12, Prov8, status 502/)).toBeTruthy();
     } finally {
       spy.mockRestore();
@@ -1271,11 +1279,13 @@ describe('clipboard claim consistency and singular units', () => {
     };
     const result = await renderWith(gen, STORED);
     await waitFor(() => expect(result.getByText('Tools & media')).toBeTruthy());
-    expect(result.getByText('fetch')).toBeTruthy();
+    // Unit composed into the value (#8): one spoken phrase, no orphan note.
+    expect(result.getByText('1 fetch')).toBeTruthy();
     expect(result.queryByText('fetche')).toBeNull();
-    expect(result.getByText('result')).toBeTruthy();
-    expect(result.getByText('item')).toBeTruthy();
-    expect(result.getByText('items')).toBeTruthy();
+    expect(result.getByLabelText('Fetches: 1 fetch')).toBeTruthy();
+    expect(result.getByText('1 result')).toBeTruthy();
+    expect(result.getByText('1 item')).toBeTruthy();
+    expect(result.getByText('2 items')).toBeTruthy();
   });
 });
 
@@ -1563,18 +1573,33 @@ describe('copied check contrast (#0)', () => {
     await fireEvent.press(result.getByLabelText('Copy debug summary'));
     await waitFor(() => expect(result.getByText('Copied')).toBeTruthy());
 
-    const tints: unknown[] = [];
+    // The unlabelled `check` in the Button's leading slot now dispatches
+    // inside `Icon` to its static stroke path (no SymbolView tintColor
+    // host), so the on-accent tone rides the SVG stroke instead —
+    // react-native-svg folds it to an ARGB brush payload (the Icon.test
+    // fillCarriesColour pattern), signed or unsigned.
+    const CHECK_PATH = 'M4.5 12.5l5 5L19.5 6.5';
+    const strokes: string[] = [];
     const walk = (node: unknown): void => {
       if (!node || typeof node !== 'object') return;
       const props = (node as { props?: Record<string, unknown> }).props;
-      if (props && 'tintColor' in props) tints.push(props.tintColor);
+      if (props && props.d === CHECK_PATH && 'stroke' in props)
+        strokes.push(JSON.stringify(props.stroke));
       const children = (node as { children?: unknown[] }).children;
       if (Array.isArray(children)) children.forEach(walk);
     };
     walk(result.root);
-    expect(
-      tints.some((t) => t === themes.dark.colors.onAccent || t === themes.light.colors.onAccent)
-    ).toBe(true);
+    const argbOf = (hex: string) => {
+      const rgb = Number.parseInt(hex.slice(1), 16);
+      const argb = (0xff000000 | rgb) >>> 0;
+      return [String(argb), String(argb | 0)];
+    };
+    const inkCandidates = [
+      ...argbOf(themes.dark.colors.onAccent),
+      ...argbOf(themes.light.colors.onAccent),
+    ];
+    expect(strokes.length).toBeGreaterThan(0);
+    expect(strokes.some((s) => inkCandidates.some((c) => s.includes(c)))).toBe(true);
   });
 });
 
@@ -1928,6 +1953,14 @@ describe('capture deadline (#21)', () => {
     } finally {
       const releaseHungFlight = releasePlatform as (() => void) | null;
       releaseHungFlight?.();
+      // Pin the compensation end-to-end: the late-landing platform call is
+      // abandoned, so its engage op must run the compensating allow rather
+      // than leave the flag set app-wide. Flush the op's continuation chain
+      // (release → abandonment check → compensating allow) before asserting.
+      await act(async () => {});
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(mockedScreenCapture.allowScreenCaptureAsync).toHaveBeenCalled();
       mockedScreenCapture.preventScreenCaptureAsync.mockImplementation(async () => undefined);
       announceSpy.mockRestore();
     }
@@ -2285,21 +2318,37 @@ describe('round-8 generation detail fixes', () => {
 
 describe('extreme magnitudes saturate instead of rendering as absent', () => {
   it('clamps token totals, the cost spread and output speed at Number.MAX_VALUE', async () => {
-    const result = await renderWith(
-      {
-        ...GENERATION,
-        total_cost: 1e308,
-        usage: 1e308,
-        upstream_inference_cost: -1e308,
-        tokens_prompt: 1e308,
-        tokens_completion: 1e308,
-        native_tokens_prompt: 1e308,
-        native_tokens_completion: 1e308,
-        generation_time: Number.MIN_VALUE,
-      },
-      STORED
-    );
-    // 1e308 − −1e308, 1e308 + 1e308 and 1e308 / (subnormal time) all overflow
+    // The wire fixture, not a bare Generation: production only ever shows
+    // what `fetchGeneration` parsed through `generationSchema`
+    // (`requestTyped` in `openrouter.ts`), so run the same parse first.
+    // A negative `upstream_inference_cost` would degrade to `null` there
+    // (`nonNegativeNumeric`) and could never render a spread — saturate
+    // instead through the schema-reachable pair: a refund-scale
+    // `total_cost` (plain `numeric`, negatives survive) against a
+    // BYOK-scale positive upstream cost.
+    const wire = {
+      ...GENERATION,
+      is_byok: true,
+      total_cost: -1e308,
+      usage: -1e308,
+      upstream_inference_cost: 1e308,
+      tokens_prompt: 1e308,
+      tokens_completion: 1e308,
+      native_tokens_prompt: 1e308,
+      native_tokens_completion: 1e308,
+      generation_time: Number.MIN_VALUE,
+    };
+    const parsed = generationSchema.safeParse({ data: wire });
+    expect(parsed.success).toBe(true);
+    if (!parsed.success) return;
+    // The parse really is production-shaped: the refund and the positive
+    // BYOK cost survive it, and the counts/duration pass their transforms.
+    expect(parsed.data.data.total_cost).toBe(-1e308);
+    expect(parsed.data.data.upstream_inference_cost).toBe(1e308);
+    expect(parsed.data.data.tokens_completion).toBe(1e308);
+    expect(parsed.data.data.generation_time).toBe(Number.MIN_VALUE);
+    const result = await renderWith(parsed.data.data, STORED);
+    // −1e308 − 1e308, 1e308 + 1e308 and 1e308 / (subnormal time) all overflow
     // to Infinity, which the exponential formatters render as '—'. Saturated,
     // each names its true magnitude instead (both token totals included).
     await waitFor(() =>
@@ -2310,46 +2359,57 @@ describe('extreme magnitudes saturate instead of rendering as absent', () => {
   });
 });
 
-describe('paused-waiting live regions are pre-mounted', () => {
-  it('mounts empty polite regions for both queries and fills neither while a verdict owns the wait', async () => {
-    const result = await renderGeneration(STORED);
-    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
-    const regionText = (testID: string) => String(result.getByTestId(testID).props.children ?? '');
-    for (const testID of [
-      'generation-record-waiting-live-region',
-      'generation-content-waiting-live-region',
-    ]) {
-      const region = result.getByTestId(testID);
-      expect(region.props.accessibilityLiveRegion).toBe('polite');
-      expect(regionText(testID)).toBe('');
-    }
-
-    // Offline refresh over retained content: the PartialNotice line owns the
-    // wait, so both regions stay empty and no waiting caption stands.
-    onlineManager.setOnline(false);
+describe('paused-waiting live regions are pre-mounted (web only, #3)', () => {
+  it('mounts empty polite regions for both queries on web and fills neither while a verdict owns the wait', async () => {
+    // The regions render on web only — native speaks through
+    // `useAnnouncePausedWaiting`, so mounting them natively too would
+    // double-speak. Drive the web platform for this pin.
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     try {
-      const scrollView = result.getByTestId('generation-detail');
-      const refreshControl = (
-        scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
-      ).refreshControl;
-      refreshControl?.props.onRefresh?.();
-      await waitFor(() =>
-        expect(
-          result.getByText('Showing last loaded content — refresh paused offline.')
-        ).toBeTruthy()
-      );
-      expect(regionText('generation-record-waiting-live-region')).toBe('');
-      expect(regionText('generation-content-waiting-live-region')).toBe('');
-      expect(
-        result.queryByText(
-          'Waiting for connection — will retry automatically when you are back online.'
-        )
-      ).toBeNull();
+      await webRegionsScenario();
     } finally {
-      onlineManager.setOnline(true);
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
     }
   });
 });
+
+async function webRegionsScenario() {
+  const result = await renderGeneration(STORED);
+  await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+  const regionText = (testID: string) => String(result.getByTestId(testID).props.children ?? '');
+  for (const testID of [
+    'generation-record-waiting-live-region',
+    'generation-content-waiting-live-region',
+  ]) {
+    const region = result.getByTestId(testID);
+    expect(region.props.accessibilityLiveRegion).toBe('polite');
+    expect(regionText(testID)).toBe('');
+  }
+
+  // Offline refresh over retained content: the PartialNotice line owns the
+  // wait, so both regions stay empty and no waiting caption stands.
+  onlineManager.setOnline(false);
+  try {
+    const scrollView = result.getByTestId('generation-detail');
+    const refreshControl = (
+      scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
+    ).refreshControl;
+    refreshControl?.props.onRefresh?.();
+    await waitFor(() =>
+      expect(result.getByText('Showing last loaded content — refresh paused offline.')).toBeTruthy()
+    );
+    expect(regionText('generation-record-waiting-live-region')).toBe('');
+    expect(regionText('generation-content-waiting-live-region')).toBe('');
+    expect(
+      result.queryByText(
+        'Waiting for connection — will retry automatically when you are back online.'
+      )
+    ).toBeNull();
+  } finally {
+    onlineManager.setOnline(true);
+  }
+}
 
 describe('generation copies persist no clipboard comparator', () => {
   it('registers id and summary in memory only — nothing reaches sessionStorage', async () => {
@@ -2438,5 +2498,312 @@ describe('deferred content skeleton never co-mounts with the error skeleton', ()
       release?.();
       mockedScreenCapture.preventScreenCaptureAsync.mockImplementation(async () => undefined);
     }
+  });
+});
+
+/* --------------------------- final-round pins (fix-5 lane) -- */
+
+const CHIP_BG_TONES: Record<string, string> = {};
+for (const t of [themes.dark, themes.light]) {
+  CHIP_BG_TONES[t.colors.accentSubtle] = 'accent';
+  CHIP_BG_TONES[t.colors.successSubtle] = 'success';
+  CHIP_BG_TONES[t.colors.warningSubtle] = 'warning';
+  CHIP_BG_TONES[t.colors.dangerSubtle] = 'danger';
+  CHIP_BG_TONES[t.colors.surfacePressed] = 'neutral';
+}
+
+/** The tone of the Chip wrapping a label node, read off its tinted fill. */
+function chipToneOf(node: { parent: unknown }): string | undefined {
+  for (const ancestor of ancestorsOf(node)) {
+    const flat = StyleSheet.flatten(ancestor.props.style as never) as Record<string, unknown>;
+    const bg = flat?.backgroundColor;
+    if (typeof bg === 'string' && CHIP_BG_TONES[bg]) return CHIP_BG_TONES[bg];
+  }
+  return undefined;
+}
+
+describe('final round: chip severity follows reported-ness (#0)', () => {
+  it('tones the header provider chip neutral when no provider was reported', async () => {
+    const result = await renderWith({ ...GENERATION, provider_name: null }, STORED);
+    await waitFor(() => expect(result.getByText('Provider not reported')).toBeTruthy());
+    expect(chipToneOf(result.getByText('Provider not reported'))).toBe('neutral');
+  });
+
+  it('tones the header provider chip accent when a provider was reported', async () => {
+    const result = await renderGeneration(STORED);
+    await waitFor(() => expect(result.getByText(GEN_ID)).toBeTruthy());
+    const tones = result.getAllByText('OpenAI').map((n) => chipToneOf(n));
+    expect(tones).toContain('accent');
+  });
+
+  it('tones a null error status neutral, never danger', async () => {
+    const result = await renderWith(GENERATION, {
+      ...FAILED,
+      error: { ...FAILED.error, status: null },
+    });
+    await waitFor(() => expect(result.getByText('Provider exploded')).toBeTruthy());
+    const tones = result.getAllByText('Not reported').map((n) => chipToneOf(n));
+    expect(tones).toContain('neutral');
+    expect(tones).not.toContain('danger');
+  });
+
+  it('maps earlier-attempt codes through status severity, not blanket amber', async () => {
+    const result = await renderWith(GENERATION, {
+      ...FAILED,
+      error: {
+        ...FAILED.error,
+        previous_errors: [
+          { code: 429, message: 'Rate limited', provider_name: 'Anthropic', raw: null },
+          { code: 503, message: 'Unavailable', provider_name: 'OpenAI', raw: null },
+        ],
+      },
+    });
+    await waitFor(() => expect(result.getByText('Rate limited')).toBeTruthy());
+    expect(chipToneOf(result.getByText('429'))).toBe('warning');
+    expect(chipToneOf(result.getByText('503'))).toBe('danger');
+    // The headline status chip keeps its danger for a reported 5xx.
+    expect(chipToneOf(result.getByText('HTTP 502'))).toBe('danger');
+  });
+});
+
+describe('final round: clipped annotations stay out of selectable copies (#6)', () => {
+  it('keeps the main error copy provider-only, caption separate', async () => {
+    const result = await renderWith(GENERATION, {
+      ...FAILED,
+      error: { ...FAILED.error, message: 'E'.repeat(1500) },
+    });
+    await waitFor(() =>
+      expect(result.getByText(/\(clipped, 1,500 characters total\)/)).toBeTruthy()
+    );
+    const selectable = result.getByText('E'.repeat(900));
+    expect(selectable.props.selectable).toBe(true);
+    const caption = result.getByText(/\(clipped, 1,500 characters total\)/);
+    expect(caption.props.selectable).not.toBe(true);
+  });
+
+  it('keeps retry-row copies provider-only while the spoken label keeps the suffix', async () => {
+    const result = await renderWith(GENERATION, {
+      ...FAILED,
+      error: {
+        ...FAILED.error,
+        previous_errors: [
+          { code: 429, message: 'R'.repeat(1000), provider_name: 'Anthropic', raw: null },
+        ],
+      },
+    });
+    await waitFor(() => expect(result.getByText('R'.repeat(900))).toBeTruthy());
+    expect(result.getByText('R'.repeat(900)).props.selectable).toBe(true);
+    expect(result.getByText(/\(clipped, 1,000 characters total\)/).props.selectable).not.toBe(true);
+    expect(result.getByLabelText(/clipped, 1,000 characters total/)).toBeTruthy();
+  });
+});
+
+describe('final round: length-promoted stacked fields (#7)', () => {
+  it('stacks a long origin and finish reason; short values stay inline', async () => {
+    const longOrigin = 'o'.repeat(60);
+    const longFinish = 'f'.repeat(60);
+    const result = await renderWith(
+      { ...GENERATION, origin: longOrigin, finish_reason: longFinish },
+      STORED
+    );
+    await waitFor(() => expect(result.getByText(longOrigin)).toBeTruthy());
+    expect(result.getByText(longOrigin).props.selectable).toBe(true);
+    expect(result.getByText(longFinish).props.selectable).toBe(true);
+
+    const short = await renderWith({ ...GENERATION, origin: 'my-app' }, STORED);
+    await waitFor(() => expect(short.getByText('my-app')).toBeTruthy());
+    expect(short.getByText('my-app').props.selectable).not.toBe(true);
+  });
+});
+
+describe('final round: honest small copy (#9/#11)', () => {
+  it('defines time-to-first-byte as the first byte, not the first token', async () => {
+    const result = await renderGeneration(STORED);
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    expect(
+      result.getByText('Queue plus provider time before the first byte was sent.')
+    ).toBeTruthy();
+  });
+});
+
+describe('final round: missing-key payload is nothing stored (#12)', () => {
+  it('shows the Not recorded verdict for an empty {} content payload', async () => {
+    const result = await renderWith(GENERATION, {});
+    await waitFor(() =>
+      expect(result.getByText('No content stored for this request')).toBeTruthy()
+    );
+    expect(result.getByText('Not recorded')).toBeTruthy();
+  });
+});
+
+describe('final round: copy disclosure covers every routing id (#5)', () => {
+  it('warns when the only routing value is external_user and nothing is stored', async () => {
+    const gen = { ...GENERATION, upstream_id: null, external_user: 'user@example.com' };
+    const result = await renderWith(gen, { input: null, output: null, error: null });
+    await waitFor(() =>
+      expect(result.getByText(/Copies you make by long-pressing selectable text/)).toBeTruthy()
+    );
+  });
+
+  it('stays silent when no payload and no routing ids are copyable', async () => {
+    const gen = { ...GENERATION, upstream_id: null, external_user: null };
+    const result = await renderWith(gen, { input: null, output: null, error: null });
+    await waitFor(() => expect(result.getByText('Not recorded')).toBeTruthy());
+    expect(result.queryByText(/Copies you make by long-pressing/)).toBeNull();
+  });
+});
+
+describe('final round: waterfall headline after-winner note (#15)', () => {
+  it('states later attempts are listed when the first attempt served', async () => {
+    const gen = {
+      ...GENERATION,
+      provider_responses: [
+        makeAttempt({ id: 'a1', status: 200, provider_name: 'A' }),
+        makeAttempt({ id: 'a2', status: 503, provider_name: 'B' }),
+      ],
+    };
+    const result = await renderWith(gen, STORED);
+    await waitFor(() =>
+      expect(
+        result.getByLabelText(
+          'Served on the first of 2 attempts. Attempts after the serving attempt are listed below.'
+        )
+      ).toBeTruthy()
+    );
+  });
+});
+
+describe('final round: error-card kind switch announces (#13)', () => {
+  it('announces a 500 after a 404 retry swaps the card branch', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApiFailure(
+        'fetchGeneration',
+        new ApiError({ kind: 'not_found', message: 'Not found.' })
+      );
+      givenApi({ fetchGenerationContent: STORED });
+      setSearchParams({ id: GEN_ID });
+      const result = await renderScreen(<GenerationDetailScreen />);
+      await waitFor(() => expect(result.getByText('That request was not found')).toBeTruthy());
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith(expect.stringContaining('That request was not found'))
+      );
+
+      givenApiFailure(
+        'fetchGeneration',
+        new ApiError({ kind: 'server', message: 'Boom after retry.', status: 500 })
+      );
+      spy.mockClear();
+      await fireEvent.press(result.getByLabelText('Retry'));
+      await waitFor(() => expect(result.getByText('Boom after retry.')).toBeTruthy());
+      expect(spy).toHaveBeenCalledWith('Boom after retry.');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('final round: header copy epoch guard (#14)', () => {
+  it('clears a copy that lands after a credential epoch change, without announcing', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    let resolveWrite: (value: boolean) => void = () => undefined;
+    mockedClipboard.setStringAsync.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveWrite = resolve;
+        })
+    );
+    mockedClipboard.setStringAsync.mockClear();
+    // Captured AFTER render below: the harness's givenCredential installs
+    // epoch 1 during render, so an epoch read before render (0 in a fresh
+    // process) would bump to 1 — the very value the handler captured at
+    // press — and no mismatch would ever fire (order-dependent flake).
+    let originalEpoch = useCredentialStore.getState().epoch;
+    try {
+      const result = await renderGeneration(STORED);
+      originalEpoch = useCredentialStore.getState().epoch;
+      await fireEvent.press(result.getByLabelText('Copy debug summary'));
+      const summary = mockedClipboard.setStringAsync.mock.calls.at(-1)?.[0] as string;
+      expect(typeof summary).toBe('string');
+      const clip = Clipboard as unknown as { getStringAsync: jest.Mock };
+      clip.getStringAsync.mockResolvedValue(summary);
+
+      // The account changes while the write is still in flight.
+      // Async act only: a sync act() after the async render leaves the
+      // renderer's scheduling wedged and every later test in the file hangs.
+      await act(async () => {
+        useCredentialStore.setState({ epoch: originalEpoch + 1 });
+      });
+      spy.mockClear();
+      await act(async () => {
+        resolveWrite(true);
+      });
+
+      // The just-written summary is swept immediately and no success is
+      // announced over the new account.
+      await waitFor(() => expect(mockedClipboard.setStringAsync).toHaveBeenCalledWith(''));
+      expect(spy).not.toHaveBeenCalledWith(expect.stringContaining('Debug summary copied'));
+      expect(result.queryByLabelText('Copy debug summary. Debug summary copied')).toBeNull();
+    } finally {
+      await act(async () => {
+        useCredentialStore.setState({ epoch: originalEpoch });
+      });
+      spy.mockRestore();
+      // mockResolvedValue does not clear a pending mockImplementationOnce; reset so
+      // an unconsumed never-resolving write cannot leak into later tests.
+      mockedClipboard.setStringAsync.mockReset();
+      mockedClipboard.setStringAsync.mockResolvedValue(true);
+      (Clipboard as unknown as { getStringAsync: jest.Mock }).getStringAsync.mockResolvedValue('');
+      resetClipboardSecretRegistry();
+    }
+  });
+});
+
+describe('final round: Android show-more focus successor (#4)', () => {
+  it('announces the first new message instead of the iOS-only focus stub', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+    const focusSpy = jest
+      .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
+      .mockImplementation(() => {});
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const messages = Array.from({ length: 81 }, (_, i) => ({
+        role: 'user',
+        content: `focus-body-${i}`,
+      }));
+      const result = await renderWith(GENERATION, {
+        input: { messages },
+        output: { completion: 'ok', reasoning: null },
+        error: null,
+      });
+      await waitFor(() => expect(result.getByText('focus-body-7')).toBeTruthy());
+
+      focusSpy.mockClear();
+      announceSpy.mockClear();
+      await fireEvent.press(result.getByTestId('show-more-messages'));
+      await waitFor(() => expect(result.getByText('focus-body-47')).toBeTruthy());
+      expect(focusSpy).not.toHaveBeenCalled();
+      expect(announceSpy).toHaveBeenCalledWith('Showing 48 of 81 messages');
+      expect(announceSpy).toHaveBeenCalledWith(expect.stringContaining('Message 9'));
+      expect(announceSpy).toHaveBeenCalledWith(expect.stringContaining('focus-body-8'));
+    } finally {
+      focusSpy.mockRestore();
+      announceSpy.mockRestore();
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('mounts no srOnly waiting regions natively (#3)', async () => {
+    const result = await renderGeneration(STORED);
+    await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
+    expect(result.queryByTestId('generation-record-waiting-live-region')).toBeNull();
+    expect(result.queryByTestId('generation-content-waiting-live-region')).toBeNull();
   });
 });

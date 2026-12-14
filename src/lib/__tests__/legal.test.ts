@@ -59,7 +59,9 @@ describe('buildDataSummary (native branch)', () => {
       'public https lab/provider icon URLs from OpenRouter’s provider list'
     );
     expect(DATA_SUMMARY).toContain('through the same proxy');
-    expect(DATA_SUMMARY).toContain('literal-IP, localhost and metadata-host targets');
+    expect(DATA_SUMMARY).toContain(
+      'literal-IP (including non-canonical spellings a WHATWG fetcher would normalise to one), localhost and metadata-host targets'
+    );
     expect(DATA_SUMMARY).toContain('rejected by the app before fetching');
     expect(DATA_SUMMARY).toContain('(syntactic checks only, no DNS resolution)');
     expect(DATA_SUMMARY).toContain(
@@ -159,13 +161,17 @@ describe('buildDataSummary platform branches', () => {
 
   it('discloses the two cross-tab coordination keys on web, and not on native', () => {
     // Sibling tabs learn of a wipe/disconnect through the vault tombstone
-    // and the wipe sentinel in localStorage (both web-only): a random
-    // nonce + timestamp / an epoch-ms string, never the key. Without
-    // this sentence the web disclosure claimed the sessionStorage hash
-    // was the only thing written, which these two keys contradict.
+    // and the wipe sentinel in localStorage (both web-only): the cleared
+    // tombstone holds a random nonce + timestamp, the wipe sentinel only an
+    // epoch-ms string — never the key. The two values are stated separately
+    // (mirroring the hosted policy §4), because the wipe key carries no
+    // nonce: a reviewer inspecting localStorage would find the conflated
+    // "a random nonce and timestamp" claim false of `or.credentialWipe.v1`.
+    // Without this sentence the web disclosure claimed the sessionStorage
+    // hash was the only thing written, which these two keys contradict.
     const web = buildDataSummary(true);
     expect(web).toContain(
-      'Two cross-tab coordination keys (or.credentialCleared.v1, or.credentialWipe.v1 — a random nonce and timestamp, never the key) may be present on web so other tabs learn of a wipe/disconnect.'
+      'Two cross-tab coordination keys may be present on web so other tabs learn of a wipe/disconnect: or.credentialCleared.v1 holds a random nonce and a timestamp, and or.credentialWipe.v1 holds an epoch-millisecond timestamp — never the key.'
     );
     const native = buildDataSummary(false);
     expect(native).not.toContain('or.credentialCleared.v1');
@@ -178,7 +184,8 @@ describe('buildDataSummary platform branches', () => {
     // web storage half was a single 687-char paragraph (~15 wrapped lines at
     // phone width) with profile, preferences, caches and the sessionStorage
     // hash in one breath. Each sentence is now its own paragraph (wording
-    // unchanged except the final `; it is deleted…` clause, now a sentence),
+    // unchanged except the final `; it is deleted…` clause, now a sentence,
+    // and the cross-tab sentence, which now separates the two keys' values),
     // so the panel can be skimmed by topic.
     const web = buildDataSummary(true);
     expect(web).toContain(
@@ -187,9 +194,9 @@ describe('buildDataSummary platform branches', () => {
     expect(web).toContain(
       'past its 60-second deadline.\nIt is deleted when the copy is cleared or when all local data is deleted.'
     );
-    // No storage paragraph (the four split lines after the key paragraph)
-    // is the old unbroken block any more.
-    for (const paragraph of web.split('\n').slice(1, 5)) {
+    // No storage paragraph (the five split lines after the key paragraph,
+    // the cross-tab sentence included) is the old unbroken block any more.
+    for (const paragraph of web.split('\n').slice(1, 6)) {
       expect(paragraph.length).toBeLessThan(400);
     }
     // The native branch is untouched by the split.
@@ -311,7 +318,9 @@ describe('hosted privacy policy (app-store/privacy-policy.md)', () => {
     for (const text of [shortVersion, section3, section5, section9]) {
       expect(text).toContain('public https lab/provider icon URLs from OpenRouter');
       expect(text).toContain('public https icon URLs are proxied');
-      expect(text).toContain('literal-IP, localhost and metadata-host targets');
+      expect(text).toContain(
+        'literal-IP (including non-canonical spellings a WHATWG fetcher would normalise to one), localhost and metadata-host targets'
+      );
       expect(text).toContain('rejected by the app before fetching');
       expect(text).toContain('(syntactic checks only, no DNS resolution)');
       expect(text).not.toContain('private-network targets are rejected');

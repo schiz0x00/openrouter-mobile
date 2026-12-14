@@ -342,7 +342,11 @@ describe('readString', () => {
     // by one of these group (and render) as different names.
     const extended = [
       0x034f, 0x2065, 0xfff9, 0xfffa, 0xfffb, 0x17b4, 0x17b5, 0x115f, 0x1160, 0x3164, 0xffa0,
-      0xfe00, 0xfe0e,
+      // U+2028/U+2029 LINE/PARAGRAPH SEPARATOR: the only Unicode separator
+      // code points, missed by every explicit range above them — internally
+      // they survive a trim and render as a forged line break in chart
+      // labels and a segment break in accessibility strings.
+      0x2028, 0x2029, 0xfe00, 0xfe0e,
       // Lockstep with `series.ts`'s `API_KEY_LABEL_STRIP_RE`: U+070F, U+08E2,
       // the U+180B–U+180F Mongolian range (superset of U+180E), U+206A–U+206F
       // (extending U+2060–U+2069), U+2800, U+FFF0–U+FFF8 (extending

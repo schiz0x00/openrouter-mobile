@@ -11,6 +11,15 @@
  * background, so mobile browser chrome does not stay white in dark mode)
  * by invoking `Root` and walking the element tree it returns. It renders
  * nothing: no DOM, no scheduler, nothing left running after the suite.
+ *
+ * Also pinned here: the Content-Security-Policy meta and the `no-referrer`
+ * Referrer-Policy meta. The web page's heap holds the API key in memory,
+ * so an absent CSP left it at the `default-src *` equivalent; and key /
+ * generation identifier URLs must not leak as `Referer` on external
+ * opens. The policy's `img-src`/`connect-src` naming
+ * `https://openrouter.ai` is load-bearing (lab logos and the API when the
+ * web build is hosted off that origin) and must not be "tidied" to
+ * `'self'` alone.
  */
 
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
@@ -108,6 +117,37 @@ describe('+html static document', () => {
     expect(layout).toMatch(/<title>\{documentTitleForPathname\(pathname\)\}<\/title>/);
     expect(layout).toContain("if (pathname === null) return 'OpenRouter Mobile';");
     expect(layout).toContain("return 'OpenRouter Mobile';");
+  });
+
+  it('ships a CSP meta boxing loads to self plus the OpenRouter origin', () => {
+    const csps = headElements().filter(
+      (el) => el.type === 'meta' && propsOf(el).httpEquiv === 'Content-Security-Policy'
+    );
+    expect(csps).toHaveLength(1);
+    const content = String(propsOf(csps[0]!).content);
+    expect(content).toContain("default-src 'self'");
+    expect(content).toContain("script-src 'self'");
+    expect(content).toContain("style-src 'self' 'unsafe-inline'");
+    // Lab/provider logos are served from openrouter.ai (hosted icons and
+    // its image-proxy), which is not 'self' off-origin — dropping it here
+    // breaks every logo on a differently-hosted web build.
+    expect(content).toContain("img-src 'self' https://openrouter.ai data: blob:");
+    expect(content).toContain("connect-src 'self' https://openrouter.ai");
+    expect(content).toContain("object-src 'none'");
+    expect(content).not.toContain('*');
+    expect(content).not.toMatch(/script-src[^;]*unsafe-eval/);
+    // A CSP meta governs only resources after it, so it must precede the
+    // style reset (and any preloaded asset) in the head.
+    const elements = headElements();
+    const cspIndex = elements.indexOf(csps[0]!);
+    const resetIndex = elements.findIndex((el) => el.type === ScrollViewStyleReset);
+    expect(resetIndex).toBeGreaterThan(cspIndex);
+  });
+
+  it('ships a no-referrer Referrer-Policy meta so identifier URLs never leak', () => {
+    // /key/<sha256…> and /generation/<id> URLs must not ride out as the
+    // Referer of an external open or a subresource fetch.
+    expect(metaProps('referrer')).toEqual([expect.objectContaining({ content: 'no-referrer' })]);
   });
 
   it('paints a scheme-matched document background before hydration', () => {

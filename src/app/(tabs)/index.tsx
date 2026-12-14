@@ -42,6 +42,7 @@ import {
 } from 'react-native';
 
 import { RankedBars, TimeSeriesChart } from '../../components/charts';
+import { isPressableModelItem } from '../../components/charts/DonutChart';
 import { FreshnessNote } from '../../components/FreshnessNote';
 import { ManagementGate } from '../../components/ManagementGate';
 import { ResetCountdown } from '../../components/ResetCountdown';
@@ -54,6 +55,7 @@ import {
   EmptyState,
   ErrorState,
   MoneyDisplay,
+  NoKeyState,
   Notice,
   PartialNotice,
   isOfflinePending,
@@ -84,11 +86,10 @@ import {
   useKeyInfo,
   useOverviewAnalytics,
   nowBucketStart,
-  useProviderIcons,
-  useProviderIconsUpdatedAt,
+  useProviderIconsWithMeta,
   type OverviewAnalyticsData,
 } from '../../hooks/queries';
-import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
+import { useIsAppActive, useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import {
   adaptRows,
   DIMENSIONS,
@@ -109,9 +110,8 @@ import {
 import { summarizeBalance, summarizeKeyUsage, summarizeRows } from '../../lib/analytics/summary';
 import { CREDITS_URL, KEYS_URL } from '../../lib/api/capabilities';
 import { ApiError, retryAfterRemainingMs, toApiError } from '../../lib/api/errors';
-import { isSafeIdentifier } from '../../lib/api/openrouter';
 import type { KeyInfo } from '../../lib/api/schemas';
-import { openExternal } from '../../lib/external';
+import { useSingleFlightExternalOpen } from '../../lib/external';
 import {
   RANGE_OPTIONS,
   buildTimeRange,
@@ -123,6 +123,7 @@ import {
 } from '../../lib/format/dates';
 import { formatInteger, formatMoney, formatPercent, formatTokens } from '../../lib/format/numbers';
 import {
+  CLIPBOARD_CLEARED_MESSAGE,
   CLIPBOARD_CLEAR_ERROR_MESSAGE,
   useCan,
   useCredentialEpoch,
@@ -155,6 +156,10 @@ const MODEL_METRICS = [
   METRICS.requestCount,
   METRICS.tokensPrompt,
   METRICS.tokensCompletion,
+  // Server-reported total, matching `OVERVIEW_STAT_METRICS`: a
+  // tokens_total-only account can only populate the model-breakdown token
+  // figures if the ranking read requests the column through the real wire.
+  METRICS.tokensTotal,
 ];
 /** Bars shown before buildRanked collapses the remainder into an "N more" row. */
 const MODEL_LIMIT = 6;
@@ -319,6 +324,7 @@ const NO_DELTA: BoundedDelta = { kind: 'none' };
 const RANGE_SEGMENT_OPTIONS = RANGE_OPTIONS.map((option) => ({
   value: option.key,
   label: option.shortLabel,
+  spokenLabel: `${option.shortLabel} — ${option.label}`,
 }));
 function plural(n: number, singular: string): string {
   return n === 1 ? `1 ${singular}` : `${formatInteger(n)} ${singular}s`;
@@ -479,6 +485,11 @@ export default function OverviewScreen() {
 
   const warm = useTabWarm();
   const online = useIsOnline();
+  // App-foreground signal for the secondary latch below: backgrounding the
+  // app on this same tab never flips nav focus, yet `useRefetchOnTabReturn`
+  // fires its hero refetch on the foreground edge — so the latch must re-arm
+  // on the full focused && app-active edge, not the nav-focus edge alone.
+  const appActive = useIsAppActive();
   const analyticsEnabled = connected && canAnalytics && warm;
 
   const keyQuery = useKeyInfo(tier, connected && warm);
@@ -586,19 +597,23 @@ export default function OverviewScreen() {
     setLatchHeroStamp(0);
   }
   if (!secondaryReady && heroLatchStamp > latchHeroStamp) setSecondaryReady(true);
-  // Re-arm on a blurred→focused return whose hero data is older than the
-  // analytics staleTime — the same burst the latch exists to prevent at
-  // launch recurs on every tab return otherwise: `useRefetchOnTabReturn`
-  // refires the hero and every already-enabled secondary read in one commit,
-  // during the tab-transition animation. Render-phase, like the episode
-  // reset above, so the secondary queries are disabled *in the return
-  // commit itself* and their tab-return refetch sees `enabled: false`. A
-  // quick flip with fresh hero data keeps the latch armed — nothing is
-  // stale, so nothing bursts.
-  const [latchWasFocused, setLatchWasFocused] = useState(isFocused);
-  if (isFocused !== latchWasFocused) {
-    const returning = isFocused && !latchWasFocused;
-    setLatchWasFocused(isFocused);
+  // Re-arm on a return whose hero data is older than the analytics
+  // staleTime — the same burst the latch exists to prevent at launch recurs
+  // on every return otherwise: `useRefetchOnTabReturn` refires the hero and
+  // every already-enabled secondary read in one commit. The edge is the
+  // full foreground triple (`isFocused && appActive`), not nav focus alone:
+  // backgrounding and foregrounding on this same tab never flips
+  // `useIsFocused`, yet the refetch fires on that foreground edge too, so a
+  // focus-only latch stayed released through exactly the resume burst it
+  // exists to prevent. Render-phase, like the episode reset above, so the
+  // secondary queries are disabled *in the return commit itself* and their
+  // tab-return refetch sees `enabled: false`. A quick return with fresh
+  // hero data keeps the latch armed — nothing is stale, so nothing bursts.
+  const latchForeground = isFocused && appActive;
+  const [latchWasForeground, setLatchWasForeground] = useState(latchForeground);
+  if (latchForeground !== latchWasForeground) {
+    const returning = latchForeground && !latchWasForeground;
+    setLatchWasForeground(latchForeground);
     if (returning && secondaryReady) {
       const heroUpdatedAt = overviewQuery.dataUpdatedAt;
       // eslint-disable-next-line react-hooks/purity -- a focus edge is an external event; the read is stable for the frame it adjusts (the FreshnessNote precedent)
@@ -652,12 +667,15 @@ export default function OverviewScreen() {
   // a management key the full, zod-parsed public list must not join the
   // cold-start hero burst, since no logo can render until the ranking read
   // the latch releases has settled anyway.
-  const providerIcons = useProviderIcons(secondaryAnalyticsEnabled);
-  // The icons read's success stamp, forwarded as the logos' `retryKey`
-  // (models/detail precedent): a successful refetch returning the same
-  // URLs must still re-enable URIs that transiently failed, and only a
-  // changed stamp says the read worked this time.
-  const providerIconsUpdatedAt = useProviderIconsUpdatedAt(secondaryAnalyticsEnabled);
+  // One observer for the map and its success stamp (`retryKey`, forwarded
+  // to the logos below: a successful refetch returning the same URLs must
+  // still re-enable URIs that transiently failed). Two separate
+  // subscriptions (`useProviderIcons` + `useProviderIconsUpdatedAt`) each
+  // carried their own tab-return edge and called `refetch()` in the same
+  // flush, racing cancel/restart — the single-observer WithMeta hook is
+  // the models/detail precedent.
+  const { icons: providerIcons, dataUpdatedAt: providerIconsUpdatedAt } =
+    useProviderIconsWithMeta(secondaryAnalyticsEnabled);
 
   const queryClient = useQueryClient();
   // Which external destination last failed to open (mirrors
@@ -665,8 +683,6 @@ export default function OverviewScreen() {
   // shape, and a remedy row that silently does nothing is a dead end on
   // a primary recovery action. The destination string selects the Notice
   // rendered beside the row that was tapped.
-  const [externalFailure, setExternalFailure] = useState<string | null>(null);
-
   // `openExternal` resolves `false` on every failure shape (no browser
   // handles the URL, a restricted work profile, a refused web popup).
   // A remedy row that discards that answer does literally nothing while
@@ -676,33 +692,23 @@ export default function OverviewScreen() {
   // — after the disconnected/checking early returns would flip the hook
   // count whenever a branch change crosses them.
   //
-  // Single-flight with a settlement token (ManagementGate's guard, ported):
-  // the pending ref is armed synchronously at handler entry so a double-tap
-  // cannot fire a second `openURL` stacking browser intents, and only the
-  // latest press may settle the failure Notice — a slow failure resolving
-  // after a later success must not overwrite it. Unmount bumps the token.
-  const externalPendingRef = useRef(false);
-  const externalTokenRef = useRef(0);
-  useEffect(
-    () => () => {
-      externalTokenRef.current += 1;
-    },
-    []
-  );
-  const openExternalDestination = useCallback(async (url: string, destination: string) => {
-    if (externalPendingRef.current) return;
-    externalPendingRef.current = true;
-    const token = (externalTokenRef.current += 1);
-    try {
-      const opened = await openExternal(url);
-      if (token !== externalTokenRef.current) return;
-      setExternalFailure(opened ? null : destination);
-    } finally {
-      if (token === externalTokenRef.current) {
-        externalPendingRef.current = false;
-      }
+  // The shared single-flight hook (`lib/external`, ManagementGate/
+  // Workspaces precedent) owns the pending ref + settlement token so the
+  // guard cannot drift between copies: a double-tap cannot stack browser
+  // intents, and only the latest press may settle the failure Notice.
+  //
+  // The Notice alone is not the whole failure feedback on native: its
+  // `alert` role is inert there, and a Notice mounting with this failure
+  // already present is seeded with its mount text, so it never speaks
+  // the arrival. So `onFailure` announces the sentence on native —
+  // gated off web, where the alert region already speaks the mount.
+  const announceExternalFailure = useCallback((destination: string) => {
+    if (Platform.OS !== 'web') {
+      announce(`Couldn't open that page. Go to ${destination} yourself.`);
     }
   }, []);
+  const { open: openExternalDestination, failedDest: externalFailure } =
+    useSingleFlightExternalOpen({ onFailure: announceExternalFailure });
   const openSetLimit = useCallback(() => {
     void openExternalDestination(KEYS_URL, 'openrouter.ai/settings/keys');
   }, [openExternalDestination]);
@@ -975,6 +981,23 @@ export default function OverviewScreen() {
   // credit spend only, by data availability rather than by claim.
   const spendFreeStats = stats?.spendFree ? stats : null;
 
+  // The previous-period read failed with nothing cached: the deltas simply
+  // vanish, pixel-identical to a genuinely empty previous window. Its
+  // PartialNotice mounts with that failure already present, and the query
+  // is excluded from `staleFailure` (no data), so no FreshnessNote flip
+  // covers it either. The notice therefore carries `announceOnMount`: the
+  // conditionally-mounted notice's mount IS the failure arriving, so its
+  // mount label speaks on native (web keeps the notice's alert role),
+  // still gated on focus + app-active without advancing its ref while
+  // inactive — a failure landing blurred speaks once on return.
+  const previousReadFailedNoData =
+    canAnalytics &&
+    displayedOverviewData !== undefined &&
+    !overviewQuery.isPlaceholderData &&
+    previousQuery.data === undefined &&
+    previousQuery.error !== null &&
+    !previousStatsForDelta;
+
   const modelsAdaptedRows = useMemo(
     () => (modelsQuery.data ? adaptRows(modelsQuery.data.rows) : []),
     [modelsQuery.data]
@@ -1014,12 +1037,22 @@ export default function OverviewScreen() {
   // previous-window hero with no scope label — one screen, two windows.
   // Held in its skeleton while the hero is merely placeholder-pending;
   // after a *failed* switch the new rows are valid data, so they render
-  // with the requested window named in the scope instead.
+  // with the requested window named in the scope instead. Offline is the
+  // same exception (Usage's `heroPausedOffline`): a hero read paused
+  // mid-switch never settles while paused, so holding the settled rows
+  // would pulse the skeleton forever until reconnect.
   const modelsSettledOnNewWindow = modelsQuery.data !== undefined && !modelsQuery.isPlaceholderData;
+  const heroPausedOffline =
+    overviewQuery.isPlaceholderData && (overviewQuery.fetchStatus === 'paused' || !online);
   const modelsHeldForHeroWindow =
-    overviewQuery.isPlaceholderData && !modelsShowFrozen && modelsSettledOnNewWindow;
+    overviewQuery.isPlaceholderData &&
+    !heroPausedOffline &&
+    !modelsShowFrozen &&
+    modelsSettledOnNewWindow;
   const modelsShowRequestedScope =
-    !modelsShowFrozen && showingFrozenAfterFailure && modelsSettledOnNewWindow;
+    !modelsShowFrozen &&
+    (showingFrozenAfterFailure || heroPausedOffline) &&
+    modelsSettledOnNewWindow;
   /** Top models' own failed switch: frozen rows on screen, failure unsaid. */
   const modelsFrozenFailed = modelsShowFrozen && modelsFailedNoData && frozenModels !== null;
   const topModelsRaw = useMemo(
@@ -1183,8 +1216,12 @@ export default function OverviewScreen() {
   // pressed — the range change unmounts the focused button and screen-reader
   // focus falls to the top of the screen. Pending-focus flag: set by the
   // remedy, consumed once the 90d commit lands, moving focus to the chart
-  // section (iOS `setAccessibilityFocus`; a no-op stub on Android) and
-  // announcing the new state on every platform, per Sheet.tsx's split.
+  // section and announcing the new state on every platform, per Sheet.tsx's
+  // split: iOS `setAccessibilityFocus`, Android a `focus`
+  // accessibility event via `sendAccessibilityEvent` (`setAccessibilityFocus`
+  // is an empty stub there; the event dispatch is best-effort and
+  // unverified on TalkBack, so the announcement below stays the fallback
+  // either way), web a DOM focus.
   const chartSectionRef = useRef<React.ElementRef<typeof Text>>(null);
   const remedyFocusPendingRef = useRef(false);
   // The remedy's own announce replaces the range-switch effect's generic
@@ -1199,7 +1236,24 @@ export default function OverviewScreen() {
     remedyFocusPendingRef.current = false;
     const node = chartSectionRef.current ? findNodeHandle(chartSectionRef.current) : null;
     const target = node ?? chartSectionRef.current;
-    if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+    if (Platform.OS === 'android') {
+      try {
+        if (chartSectionRef.current != null) {
+          AccessibilityInfo.sendAccessibilityEvent(chartSectionRef.current as never, 'focus');
+        }
+      } catch {
+        // Best-effort: the announcement below is the accepted fallback
+        // when the event does not land TalkBack focus.
+      }
+    } else if (Platform.OS === 'web') {
+      try {
+        (target as { focus?: () => void } | null)?.focus?.();
+      } catch {
+        // The announcement below still runs.
+      }
+    } else if (target != null) {
+      AccessibilityInfo.setAccessibilityFocus(target as never);
+    }
     announce(`Showing ${ninetyDaySentenceLabel()}`);
   }, [range]);
 
@@ -1407,12 +1461,15 @@ export default function OverviewScreen() {
       // `unknown` model cell — routing to `/model/unknown` lands on a model
       // screen that 404s. A model id is always `author/slug`. Checked before
       // the latch so a non-pressable row never arms it against a real press.
-      // `isSafeIdentifier`, not merely a slash: an id carrying a lone
-      // surrogate (or `%`, `?`, `#`, `..`, spaces) makes Expo Router's
-      // `encodeURIComponent` throw synchronously in this handler — an
-      // uncaught crash on every tap — and lesser invalid ids would land
-      // on the detail screen's invalid-id dead end behind a chevron.
-      if (item.key === '__other__' || !isSafeIdentifier(item.key)) return;
+      // The shared strict rule (`isPressableModelItem`): folded keys,
+      // `unknown`, slash-less keys and unsafe ids stay inert — an id
+      // carrying a lone surrogate (or `%`, `?`, `#`, `..`, spaces) makes
+      // Expo Router's `encodeURIComponent` throw synchronously in this
+      // handler — an uncaught crash on every tap — and lesser invalid ids
+      // would land on the detail screen's invalid-id dead end behind a
+      // chevron. The row predicate below is the same exported function, so
+      // pressable state can never drift from this guard.
+      if (!isPressableModelItem(item)) return;
       // Double-tap guard: on a slow device the second tap lands before the
       // transition and would stack a duplicate detail screen. Repeats inside
       // 600ms are ignored.
@@ -1424,10 +1481,7 @@ export default function OverviewScreen() {
     [router]
   );
 
-  const isModelPressable = useCallback(
-    (item: RankedItem) => item.key !== '__other__' && isSafeIdentifier(item.key),
-    []
-  );
+  const isModelPressable = useCallback((item: RankedItem) => isPressableModelItem(item), []);
 
   // Deps are the icon map and its success stamp ONLY. Focus/online are
   // deliberately not passed (Usage's `modelLeading` precedent): both flip
@@ -1472,72 +1526,69 @@ export default function OverviewScreen() {
   }
 
   if (status === 'disconnected' || status === 'invalid') {
+    // The shared NoKeyState card (Usage/Keys/Settings precedent): the same
+    // left-aligned bordered card on every tab, instead of a bespoke centred
+    // EmptyState whose 48pt top+bottom padding floated three buttons under
+    // a ~68pt void. The clipboard retry and "Browse models first" compose
+    // into the one secondary slot as a gap View when both are present.
     return (
-      <Screen testID="overview-connect-prompt" contentStyle={FILL}>
+      <Screen testID="overview-connect-prompt">
         <ScreenTitle title="Overview" />
-        <View style={{ flex: 1, justifyContent: 'center', paddingBottom: theme.spacing.huge }}>
-          <EmptyState
-            title={status === 'invalid' ? NO_KEY_HEADLINES.invalid : NO_KEY_HEADLINES.disconnected}
-            body={
-              status === 'invalid'
-                ? 'OpenRouter did not accept the stored key, so there is nothing to report. Connect a different key to continue.'
-                : 'OpenRouter has no way to tell this app who you are until it has a key. A Management key unlocks your balance, burn rate and top models; a regular key shows only its own spend and limits. You can browse the public model catalog without one.'
-            }
-          />
-          {credentialError ? (
-            <>
-              <Text
-                variant="caption"
-                tone="tertiary"
-                center
-                style={{ paddingHorizontal: theme.spacing.huge }}
-              >
-                {credentialError.message}
+        <NoKeyState
+          headline={status === 'invalid' ? NO_KEY_HEADLINES.invalid : NO_KEY_HEADLINES.disconnected}
+          copy={
+            <View style={{ gap: theme.spacing.sm }}>
+              <Text variant="callout" tone="secondary">
+                {status === 'invalid'
+                  ? 'OpenRouter did not accept the stored key, so there is nothing to report. Connect a different key to continue.'
+                  : 'OpenRouter has no way to tell this app who you are until it has a key. A Management key unlocks your balance, burn rate and top models; a regular key shows only its own spend and limits. You can browse the public model catalog without one.'}
               </Text>
-              {credentialError.remedy ? (
-                <Text
-                  variant="caption"
-                  tone="tertiary"
-                  center
-                  style={{ paddingHorizontal: theme.spacing.huge }}
-                >
-                  {credentialError.remedy}
-                </Text>
+              {credentialError ? (
+                <>
+                  <Text variant="caption" tone="tertiary">
+                    {credentialError.message}
+                  </Text>
+                  {credentialError.remedy ? (
+                    <Text variant="caption" tone="tertiary">
+                      {credentialError.remedy}
+                    </Text>
+                  ) : null}
+                </>
               ) : null}
-            </>
-          ) : null}
-          {/*
-            `router.push`, not `<Link asChild>`.
-          */}
-          <Button
-            label="Connect a key"
-            block
-            style={{ marginTop: theme.spacing.xl }}
-            onPress={pushConnect}
-          />
-          {credentialError?.message === CLIPBOARD_CLEAR_ERROR_MESSAGE ? (
-            <Button
-              label="Try clearing the clipboard again"
-              variant="secondary"
-              block
-              loading={clipboardRetrying}
-              style={{ marginTop: theme.spacing.md }}
-              onPress={() => {
-                setClipboardRetrying(true);
-                void retryClipboardClear().finally(() => setClipboardRetrying(false));
-              }}
-            />
-          ) : null}
-          <Button
-            label="Browse models first"
-            variant="ghost"
-            block
-            style={{ marginTop: theme.spacing.md }}
-            onPress={() => {
-              router.replace('/(tabs)/models');
-            }}
-          />
-        </View>
+            </View>
+          }
+          primaryAction={<Button label="Connect a key" block onPress={pushConnect} />}
+          secondaryAction={
+            <View style={{ gap: theme.spacing.sm }}>
+              {credentialError?.message === CLIPBOARD_CLEAR_ERROR_MESSAGE ? (
+                <Button
+                  label="Try clearing the clipboard again"
+                  variant="secondary"
+                  block
+                  loading={clipboardRetrying}
+                  onPress={() => {
+                    setClipboardRetrying(true);
+                    void retryClipboardClear()
+                      .then((cleared) =>
+                        announce(
+                          cleared ? CLIPBOARD_CLEARED_MESSAGE : CLIPBOARD_CLEAR_ERROR_MESSAGE
+                        )
+                      )
+                      .finally(() => setClipboardRetrying(false));
+                  }}
+                />
+              ) : null}
+              <Button
+                label="Browse models first"
+                variant="ghost"
+                block
+                onPress={() => {
+                  router.replace('/(tabs)/models');
+                }}
+              />
+            </View>
+          }
+        />
       </Screen>
     );
   }
@@ -1588,6 +1639,18 @@ export default function OverviewScreen() {
   // net refund/credit must not headline as "shows spend" over a negative
   // figure.
   const trimmedBucketIsCredit = series !== null && series.trimmedBucketValue < 0;
+  // Net-zero activity: charges and refunds cancelled per bucket, so every
+  // plotted bucket is zero while requests really happened (`stats` beside
+  // this panel shows them). "Nothing was billed" would contradict that —
+  // reserve it for zero-activity windows; this one is *net* zero. Gated on
+  // reported spend (`hasValue`) so unreported spend keeps its own panel.
+  const netZeroSpendWindow =
+    seriesEmpty &&
+    series !== null &&
+    series.hasValue &&
+    stats !== null &&
+    stats.hasActivity &&
+    !stats.isEmpty;
   const trimmedPeriodWord =
     series?.granularity === 'week' ? 'week' : series?.granularity === 'hour' ? 'hour' : 'period';
 
@@ -1641,21 +1704,15 @@ export default function OverviewScreen() {
       busy={overviewQuery.isFetching}
       paused={overviewQuery.fetchStatus === 'paused'}
       alert={false}
-      disabled={retryAfterWaiting(overviewQuery.error)}
+      disabledUntil={toApiError(overviewQuery.error).retryAfterUntil}
     />
   ) : null;
 
-  // The previous-period read failed with nothing cached: the deltas simply
-  // vanish, pixel-identical to a genuinely empty previous window. Say which
-  // it was, inline, with its own retry — distinct from the empty-previous
-  // no-delta state, which settles with data and never reaches this branch.
-  const previousReadFailedNoData =
-    canAnalytics &&
-    overviewSettled &&
-    !overviewQuery.isPlaceholderData &&
-    previousQuery.data === undefined &&
-    previousQuery.error !== null &&
-    !previousStatsForDelta;
+  // `previousReadFailedNoData` is computed with the stats above (its
+  // transition announce is a hook and must sit before the early returns).
+  // Say which it was, inline, with its own retry — distinct from the
+  // empty-previous no-delta state, which settles with data and never
+  // reaches this branch.
   const previousFailureNotice = previousReadFailedNoData ? (
     <PartialNotice
       failedCount={1}
@@ -1664,7 +1721,8 @@ export default function OverviewScreen() {
       onRetry={() => refetchUnlessWaiting(previousQuery)}
       busy={previousQuery.isFetching}
       paused={previousQuery.fetchStatus === 'paused'}
-      disabled={retryAfterWaiting(previousQuery.error)}
+      announceOnMount
+      disabledUntil={toApiError(previousQuery.error).retryAfterUntil}
     />
   ) : null;
 
@@ -1682,7 +1740,12 @@ export default function OverviewScreen() {
         onRetry={() => refetchUnlessWaiting(modelsQuery)}
         busy={modelsQuery.isFetching}
         paused={modelsQuery.fetchStatus === 'paused'}
-        disabled={retryAfterWaiting(modelsQuery.error)}
+        // `modelsFrozenFailed` rides `staleFailure`, so the FreshnessNote
+        // flip already announces this failure politely; the notice's own
+        // assertive alert role would speak it a second time on web
+        // (Usage breakdown / hero-notice precedent).
+        alert={false}
+        disabledUntil={toApiError(modelsQuery.error).retryAfterUntil}
       />
     ) : null;
 
@@ -1708,7 +1771,7 @@ export default function OverviewScreen() {
   const { peak, trend, tieCount: peakTies, peakLabel, shape } = chartCaption;
   const chartAccessibilityLabel =
     series && peak
-      ? `Spend over time. ${formatMoney(series.windowTotal)} total${series.trimmedPartialBucket && series.trimmedBucketValue !== 0 ? ` including the current ${series.granularity === 'week' ? 'week' : series.granularity === 'hour' ? 'hour' : 'partial period'} to date` : ''}. Peak ${formatMoney(peak.v ?? series.peak)}${peakTies > 1 ? '' : ` on ${peakLabel}`}. ${shape}. ${trendWord(trend)}.`
+      ? `Spend over time. ${formatMoney(series.windowTotal)} total${series.trimmedPartialBucket && series.trimmedBucketValue !== 0 ? ` including the current ${series.granularity === 'week' ? 'week' : series.granularity === 'hour' ? 'hour' : 'partial period'} to date` : ''}. Peak ${formatMoney(peak.v ?? series.peak)}${peakTies > 1 ? '' : ` ${series.granularity === 'week' ? 'in' : 'on'} ${peakLabel}`}. ${shape}. ${trendWord(trend)}.`
       : undefined;
 
   const externalFailureNotice = (destination: string) =>
@@ -1771,7 +1834,15 @@ export default function OverviewScreen() {
     !modelsShowFrozen &&
     creditsQuery.data === undefined &&
     keyQuery.data === undefined &&
-    overviewQuery.data === undefined
+    overviewQuery.data === undefined &&
+    // A retained Top-models ranking (or previous-period read) blocks the
+    // wipe too: hero/credits//key can each fail first-load with no data
+    // while the latch-released ranking succeeded and renders. Replacing
+    // the screen with one offline ErrorState discarded that ranking —
+    // asymmetric with `totalFailure` below, whose failureSet includes
+    // both reads (Usage's `!anySectionData`, mirrored here).
+    modelsQuery.data === undefined &&
+    previousQuery.data === undefined
   ) {
     return (
       <Screen
@@ -1830,6 +1901,7 @@ export default function OverviewScreen() {
             isOfflinePending(creditsQuery.isPending, creditsQuery.fetchStatus, online) ? (
               <ErrorState
                 compact
+                announceOnMount
                 style={STATE}
                 error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                 onRetry={
@@ -1847,6 +1919,7 @@ export default function OverviewScreen() {
             ) : (
               <ErrorState
                 compact
+                announceOnMount
                 style={STATE}
                 error={toApiError(creditsQuery.error)}
                 onRetry={
@@ -1933,6 +2006,7 @@ export default function OverviewScreen() {
           isOfflinePending(keyQuery.isPending, keyQuery.fetchStatus, online) ? (
             <ErrorState
               compact
+              announceOnMount
               style={STATE}
               error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
               onRetry={
@@ -1948,6 +2022,7 @@ export default function OverviewScreen() {
           ) : (
             <ErrorState
               compact
+              announceOnMount
               style={STATE}
               error={toApiError(keyQuery.error)}
               onRetry={
@@ -2004,6 +2079,7 @@ export default function OverviewScreen() {
                   isOfflinePending(overviewQuery.isPending, overviewQuery.fetchStatus, online) ? (
                     <ErrorState
                       compact
+                      announceOnMount
                       style={STATE}
                       error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                       onRetry={
@@ -2031,6 +2107,7 @@ export default function OverviewScreen() {
                   // the freshness line above reports the read as stale.
                   <ErrorState
                     compact
+                    announceOnMount
                     style={STATE}
                     error={toApiError(overviewQuery.error)}
                     onRetry={
@@ -2106,6 +2183,17 @@ export default function OverviewScreen() {
                       </Text>
                     ) : null}
                   </Surface>
+                ) : netZeroSpendWindow ? (
+                  <Surface level="base" padding={theme.spacing.lg}>
+                    <EmptyState
+                      compact
+                      icon="usage"
+                      style={STATE}
+                      title="No net spend in this window"
+                      body="Charges and refunds cancelled out in this window."
+                      action={showLast90DaysAction}
+                    />
+                  </Surface>
                 ) : (
                   <Surface level="base" padding={theme.spacing.lg}>
                     <EmptyState
@@ -2139,7 +2227,7 @@ export default function OverviewScreen() {
                       // only discovering the spike by scrubbing to a
                       // handle parked on it.
                       peak
-                        ? `peak ${formatMoney(peak.v ?? series.peak)}${peakTies > 1 ? '' : ` on ${peakLabel}`}`
+                        ? `peak ${formatMoney(peak.v ?? series.peak)}${peakTies > 1 ? '' : ` ${series.granularity === 'week' ? 'in' : 'on'} ${peakLabel}`}`
                         : null,
                       trendWord(trend),
                     ]
@@ -2305,6 +2393,7 @@ export default function OverviewScreen() {
           isOfflinePending(keyQuery.isPending, keyQuery.fetchStatus, online) ? (
             <ErrorState
               compact
+              announceOnMount
               style={STATE}
               error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
               onRetry={
@@ -2328,6 +2417,7 @@ export default function OverviewScreen() {
           ) : (
             <ErrorState
               compact
+              announceOnMount
               style={STATE}
               error={toApiError(keyQuery.error)}
               onRetry={
@@ -2363,7 +2453,9 @@ export default function OverviewScreen() {
                     stated the same fact three times. The sentence here is
                     the consequence, not a second statement of the cap. */}
                 <Text variant="caption" tone="secondary">
-                  A runaway loop bills the account until you notice.
+                  {keyUsage.isFreeTier
+                    ? "A runaway loop burns through today's free allowance instead of your credits."
+                    : 'A runaway loop bills the account until you notice.'}
                 </Text>
                 {/* No track for "no limit": an empty meter reads as broken,
                     and the tone never showed at 0% width. Label + "No
@@ -2526,6 +2618,7 @@ export default function OverviewScreen() {
                 isOfflinePending(modelsQuery.isPending, modelsQuery.fetchStatus, online) ? (
                   <ErrorState
                     compact
+                    announceOnMount
                     style={STATE}
                     error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
                     onRetry={
@@ -2546,6 +2639,7 @@ export default function OverviewScreen() {
               ) : modelsQuery.error ? (
                 <ErrorState
                   compact
+                  announceOnMount
                   style={STATE}
                   error={toApiError(modelsQuery.error)}
                   // Retry re-reads every analytics query, not only the

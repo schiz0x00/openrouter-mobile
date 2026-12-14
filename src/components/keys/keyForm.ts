@@ -172,8 +172,13 @@ export function capKeyNameForSubmit(value: string, max = KEY_NAME_MAX_LENGTH): s
  * absent (and falls back to "Unnamed key") rather than rendering as
  * invisible spoofable text. `null`/`undefined` stay absent, exactly as
  * before: they fall through to the same fallback.
+ *
+ * Exported for the Keys list search haystack: searching the raw `label`
+ * would match control characters the displayed title strips (and miss the
+ * capped form), so the haystack reads the same sanitised label the title
+ * shows — `{key.name ?? ''} {sanitiseLabelFallback(key.label) ?? ''}`.
  */
-function sanitiseLabelFallback(label: string | null | undefined): string | null {
+export function sanitiseLabelFallback(label: string | null | undefined): string | null {
   if (label == null) return null;
   const stripped = label.replace(LABEL_CONTROL_RE, '').trim();
   if (stripped === '') return null;

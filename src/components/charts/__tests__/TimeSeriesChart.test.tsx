@@ -16,13 +16,13 @@ import { AccessibilityInfo, Dimensions, I18nManager, Platform, StyleSheet } from
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { RenderResult } from '@testing-library/react-native';
-import { act, fireEvent } from '@testing-library/react-native';
+import { act, fireEvent, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { formatDurationAxis } from '../../../lib/format/numbers';
 import { darkTheme, lightTheme } from '../../../theme/tokens';
-import { ThemeProvider } from '../../../theme/ThemeProvider';
+import { resetAccessibilityPreferencesForTests, ThemeProvider } from '../../../theme/ThemeProvider';
 import { renderScreen, setIsFocused } from '../../../testing/screen';
 import { linearPathWithGaps } from '../geometry';
 import {
@@ -165,9 +165,12 @@ function setWindowFontScale(fontScale: number) {
  * tree under that container instead (same approach as the `Jan 5` check in
  * the a11y-hidden test above).
  */
-function tickLabels(result: RenderResult): { text: string; width: number }[] {
+function tickLabels(
+  result: RenderResult,
+  axisPattern: RegExp = /AM|PM/
+): { text: string; width: number }[] {
   const hidden = result.root?.queryAll((n) => n.props?.accessibilityElementsHidden === true) ?? [];
-  const axis = hidden.find((node) => /AM|PM/.test(textOf(node)));
+  const axis = hidden.find((node) => axisPattern.test(textOf(node)));
   if (!axis) return [];
   const out: { text: string; width: number }[] = [];
   const walk = (node: {
@@ -688,6 +691,75 @@ describe('pure scrub/domain helpers (charts#5/#8/#13/#16/#17)', () => {
     ).toEqual([0, 2, 4]);
   });
 
+  it('thins edge-aligned pairs by their real ink boxes, not the centred estimate', () => {
+    // iPhone XR geometry: 414pt container, ~298pt plot, 30 daily buckets.
+    // The tick budget at 1.15x selects stride-8 ticks 0,8,16,24,29 — the
+    // appended last pair is only 5 buckets (~51pt) apart, while day labels
+    // ink ~49pt ('Sep 28' at 1.15x). The last pair's true need is
+    // wA/2 + wB + 8 ≈ 82pt (right-aligned last label), not the centred
+    // (49+49)/2+8 = 57pt the old formula priced — which is why the dates
+    // used to overstrike by ~7pt. Box thinning drops 24, keeps endpoints.
+    const step = 298 / 29;
+    const xs = Array.from({ length: 30 }, (_, i) => 48 + i * step);
+    expect(
+      thinCollidingTickIndices({
+        indices: [0, 8, 16, 24, 29],
+        xs,
+        width: 414,
+        labelWidthFor: () => 49,
+        isProtected: () => false,
+      })
+    ).toEqual([0, 8, 16, 29]);
+    // First pair is edge-aligned too: the left-aligned first label extends
+    // its full width rightward, so a neighbour 7 buckets (~72pt) on still
+    // collides (true need 49 + 49/2 + 8 ≈ 82pt) where the centred estimate
+    // (57pt) passed.
+    expect(
+      thinCollidingTickIndices({
+        indices: [0, 7, 29],
+        xs,
+        width: 414,
+        labelWidthFor: () => 49,
+        isProtected: () => false,
+      })
+    ).toEqual([0, 29]);
+    // Endpoints only: nothing left to drop, the loop breaks instead of
+    // spinning or dropping an endpoint.
+    expect(
+      thinCollidingTickIndices({
+        indices: [0, 29],
+        xs,
+        width: 414,
+        labelWidthFor: () => 200,
+        isProtected: () => false,
+      })
+    ).toEqual([0, 29]);
+  });
+
+  it('keeps offset hour labels under box thinning when their ink boxes fit', () => {
+    // The rendered fall-back scenario at 320pt cannot keep its 95–140pt
+    // offset/stamped labels next to the edge-aligned endpoints (see the
+    // hour-axis suite below) — but on a wide plot the same candidate set
+    // survives whole, offsets intact. Pins the precompute↔thinning wiring
+    // at the width where survival is the correct outcome.
+    const hourMs = 60 * 60 * 1000;
+    const first = new Date(2026, 0, 5, 13).getTime();
+    const timestamps = Array.from({ length: 48 }, (_, i) => first + i * hourMs);
+    const precompute = createHourTickPrecompute(timestamps);
+    const xs = timestamps.map((_, i) => i * 40);
+    const result = thinCollidingTickIndices({
+      indices: [0, 12, 24, 36, 47],
+      xs,
+      width: 48 * 40,
+      labelWidthFor: (idx, indices) =>
+        Math.ceil((precompute.labelsForSet(indices).labels.get(idx) ?? '').length * 6.5) + 4,
+      isProtected: (idx, indices) => precompute.labelsForSet(indices).dayStartIndices.has(idx),
+    });
+    expect(result).toEqual([0, 12, 24, 36, 47]);
+    const labels = [...precompute.labelsForSet(result).labels.values()];
+    expect(labels.some((l) => /GMT[+-]\d+$/.test(l))).toBe(true);
+  });
+
   it('precomputes hour labels per surviving set: collisions and day stamps follow the set', () => {
     // Local-component construction: independent of the runner's timezone.
     // Same clock time 24h apart collides (distinct timestamps, one label);
@@ -860,6 +932,77 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
       expect(label.props.font?.fontWeight).toBe(600);
       expect(label.props.font?.letterSpacing).toBeCloseTo(0.3);
       expect(Number(label.props.font?.fontSize)).toBeGreaterThan(0);
+    }
+  });
+
+  it('bumps the y-axis label weight under OS Bold Text, like every ui/Text', async () => {
+    // The ui/Text bold fix (600→700 for the micro x labels) never reached
+    // the SVG y labels, which hard-coded 600 — for bold-text users the
+    // smaller axis was the only chart text not bolded, and lighter than x.
+    // Mirror ui/Text's own suite: mock before the preferences reset, and
+    // restore + reset after so the module-level bold cache cannot leak
+    // `true` into later tests in this file.
+    jest.spyOn(AccessibilityInfo, 'isBoldTextEnabled').mockResolvedValue(true);
+    jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+    resetAccessibilityPreferencesForTests();
+    try {
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      await waitFor(() => {
+        const yLabels = hosts(result, 'RNSVGText');
+        expect(yLabels.length).toBeGreaterThan(0);
+        for (const label of yLabels) {
+          expect(label.props.font?.fontWeight).toBe(700);
+        }
+      });
+    } finally {
+      jest.restoreAllMocks();
+      resetAccessibilityPreferencesForTests();
+    }
+  });
+
+  it('widens the y-axis gutter for bolder glyphs under OS Bold Text', async () => {
+    // 700-weight glyphs advance wider than the 600-weight per-char estimate,
+    // so the gutter derived from the longest tick label grows with the weight
+    // bump (`axisCharWidth`), or the wider labels clip at the Svg's left
+    // edge. Eight-char ticks at 1x: plain gutter ceil(8 × 6.5) + 4 = 56
+    // (labels end at x = 52); bold scales the estimate by 1.12 → gutter 63.
+    const formatTick = () => '$1234567';
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    try {
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      // Bold first: the preceding weight test's preferences reset settles
+      // asynchronously, so a plain render raced it and read the stale `true`.
+      jest.spyOn(AccessibilityInfo, 'isBoldTextEnabled').mockResolvedValue(true);
+      jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+      resetAccessibilityPreferencesForTests();
+      const bold = await renderChart([0.4, 0, 1.2, 0.6], { formatTick });
+      await waitFor(() => {
+        const labels = hosts(bold, 'RNSVGText');
+        expect(labels.length).toBeGreaterThan(0);
+        expect(labels[0]?.props.x).toEqual([59]);
+      });
+      await bold.unmount();
+      // Explicit `false`, not restore-to-original (the Text suite's pattern):
+      // the restored RN mock's answer is suite-order-dependent, a fresh
+      // explicit read is not.
+      jest.spyOn(AccessibilityInfo, 'isBoldTextEnabled').mockResolvedValue(false);
+      jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+      resetAccessibilityPreferencesForTests();
+      const plain = await renderChart([0.4, 0, 1.2, 0.6], { formatTick });
+      await waitFor(() => {
+        const labels = hosts(plain, 'RNSVGText');
+        expect(labels.length).toBeGreaterThan(0);
+        expect(labels[0]?.props.x).toEqual([52]);
+      });
+    } finally {
+      jest.restoreAllMocks();
+      resetAccessibilityPreferencesForTests();
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
     }
   });
 
@@ -1248,6 +1391,77 @@ describe('scrub state contract (charts#1/#4/#6/#7/#9/#13/#14/#15/#16/#17)', () =
     }
   });
 
+  it('clears a live selection when the same window switches to an all-zero series', async () => {
+    // Metric switch on the *same* timestamps grid: the window tuple is
+    // unchanged, so only the `hasData` edge can clear. Round-8 gated every
+    // creation path on `hasData` but never cleared an existing selection —
+    // the readout stayed frozen on the retained bucket (`$0.00`) beside
+    // "No activity", with no slider left to change or clear it.
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      await act(async () => {
+        await fireEvent(result.getByRole('adjustable'), 'accessibilityAction', {
+          nativeEvent: { actionName: 'increment' },
+        });
+      });
+      expect(result.getByText('$0.6000')).toBeTruthy();
+      expect(result.getByRole('adjustable')).toBeTruthy();
+      announce.mockClear();
+
+      await rerenderChart(result, timestamps(4), [0, 0, 0, 0]);
+      // Rest state restored: no frozen readout, no slider, summary speaks.
+      expect(result.queryByText('$0.6000')).toBeNull();
+      expect(result.queryByText('$0.00')).toBeNull();
+      expect(result.queryByRole('adjustable')).toBeNull();
+      expect(result.getByLabelText('No activity recorded in this period')).toBeTruthy();
+      // Treated like a tuple change, focused announcement included.
+      expect(announce).toHaveBeenCalledWith('Selection cleared, new window loaded');
+      announce.mockClear();
+
+      // Flipping back to data does not resurrect the stale selection or its
+      // shared-value crosshair/handle state.
+      await rerenderChart(result, timestamps(4), [0.4, 0, 1.2, 0.6]);
+      expect(result.getByRole('adjustable')).toBeTruthy();
+      expect(result.queryByText('$0.6000')).toBeNull();
+      expect(result.getByText('4 days')).toBeTruthy();
+    } finally {
+      announce.mockRestore();
+    }
+  });
+
+  it('drops a selection clear silently in a blurred tab', async () => {
+    // Native tabs keep charts mounted while blurred and an AT selection
+    // lasts the chart's life: the hourly/UTC-midnight bucket roll in a
+    // blurred tab must not speak "Selection cleared…" over the foreground
+    // screen. The clear itself still happens — silently.
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      const result = await renderChart([0.4, 0, 1.2, 0.6]);
+      await act(async () => {
+        await fireEvent(result.getByRole('adjustable'), 'accessibilityAction', {
+          nativeEvent: { actionName: 'increment' },
+        });
+      });
+      expect(result.getByText('$0.6000')).toBeTruthy();
+      announce.mockClear();
+
+      setIsFocused(false);
+      const shifted = timestamps(4).map((t) => t + 30 * DAY);
+      await rerenderChart(result, shifted, [0.4, 0, 1.2, 0.6]);
+      expect(result.queryByText('$0.6000')).toBeNull();
+      expect(result.getByText('4 days')).toBeTruthy();
+      expect(announce).not.toHaveBeenCalledWith('Selection cleared, new window loaded');
+    } finally {
+      announce.mockRestore();
+      setIsFocused(true);
+    }
+  });
+
   it('derives chart height from measured width on large screens (charts#3)', async () => {
     const result = await renderScreen(
       <TimeSeriesChart timestamps={timestamps(4)} values={[0.4, 0, 1.2, 0.6]} granularity="day" />
@@ -1597,23 +1811,29 @@ describe('hour axis ticks at the fall-back repeat', () => {
       // 48 hourly buckets at a 4-label budget: stride 12 selects buckets
       // 0, 12, 24, 36 (+47) — buckets 24/36 repeat the local clock times of
       // 0/12 one day later, the hermetic stand-in for a fall-back repeated
-      // hour (see dates.test), so colliding labels gain the UTC offset.
-      // The widened (offset + date-stamped) labels also enter the tick
-      // budget now: neighbours that would collide at their real widths are
-      // thinned, leaving the endpoints and the surviving day-stamp ticks
-      // (buckets 0, 24, 47 — the stamp migrates to 24 when 12 is dropped).
+      // hour (see dates.test), so in the candidate set the repeated labels
+      // gain the UTC offset and the day-start ticks gain a date stamp.
+      // Those labels ink 95–140pt, and at this 320pt width they cannot
+      // survive next to the edge-aligned endpoints under their *real* ink
+      // boxes: the left-aligned first label overstrikes the stamped tick
+      // 12h later, and each wide stamped tick overstrikes the next. Box
+      // thinning drops the interior ticks (the stamp migrates to the last
+      // tick) rather than letting them overstrike as the old centred
+      // estimate did; offset labels surviving at a fitting width are
+      // pinned in the pure thinning suite above.
       const result = await renderHourChart(48);
       const labels = tickLabels(result);
-      const offset = labels.filter((l) => /GMT[+-]\d+/.test(l.text));
-      expect(labels).toHaveLength(3);
-      expect(offset).toHaveLength(2);
-      expect(offset.map((l) => l.text)).toEqual(['1:00 PM GMT-11', 'Jan 5, 1:00 PM GMT-11']);
-      // The last tick carries the next day's stamp (no collision there).
-      expect(labels[2]?.text).toMatch(/^Jan 6, 12:00 PM$/);
-      // `1:00 PM GMT-11`-style labels are far wider than the 48pt base box;
-      // the tick box must have been widened to the longest label or the
-      // offset suffix clips.
-      for (const tick of offset) {
+      expect(labels).toHaveLength(2);
+      // Endpoints preserved; with its collision partner thinned away, the
+      // first label is plain again.
+      expect(labels[0]?.text).toMatch(/^\d{1,2}:\d{2} [AP]M$/);
+      // The last tick carries the migrated day stamp. (START is Jan 5
+      // 00:00 UTC = Jan 4 13:00 in the suite's Pacific/Midway timezone, so
+      // the +47h endpoint is Jan 6 local.)
+      expect(labels[1]?.text).toMatch(/^Jan 6, \d{1,2}:\d{2} [AP]M$/);
+      // The uniform tick box is widened to the longest *surviving* label
+      // (the stamped endpoint), far past the 48pt base, or it would clip.
+      for (const tick of labels) {
         expect(tick.width).toBeGreaterThan(48);
       }
     } finally {
@@ -1630,21 +1850,87 @@ describe('hour axis ticks at the fall-back repeat', () => {
       await act(async () => {
         setWindowFontScale(1);
       });
+      // Pin Bold Text ON, explicitly: the bold-scaled char width decides
+      // the tick budget/box widths, so the surviving set must not depend
+      // on a neighbouring test's leaked store value. waitFor below lets
+      // the pinned read settle.
+      jest.spyOn(AccessibilityInfo, 'isBoldTextEnabled').mockResolvedValue(true);
+      jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
+      resetAccessibilityPreferencesForTests();
       const result = await renderHourChart(24);
+      await waitFor(() => {
+        expect(tickLabels(result)).toHaveLength(3);
+      });
       const labels = tickLabels(result);
       expect(labels.length).toBeGreaterThan(0);
       // No collision in the selected set: no offset suffix is spent.
       expect(labels.some((l) => /GMT[+-]\d+/.test(l.text))).toBe(false);
       // A 24h window always crosses local midnight: exactly one tick — the
-      // first of the new day — is date-stamped, and neighbours that would
-      // collide with its widened label are thinned out (3 labels remain).
+      // first of the new day — is date-stamped. START is Jan 5 00:00 UTC =
+      // Jan 4 13:00 Pacific/Midway, so the new-day tick in the candidate
+      // set is the centred second label; real-ink-box thinning keeps it
+      // and both endpoints (their boxes do not overstrike at this width).
       const stamped = labels.filter((l) => /^\w{3} \d{1,2}, /.test(l.text));
       expect(stamped).toHaveLength(1);
       expect(stamped[0]?.text).toMatch(/^Jan 5, \d{1,2}:00 AM$/);
-      expect(labels).toHaveLength(3);
+      expect(labels[0]?.text).toMatch(/^\d{1,2}:\d{2} [AP]M$/);
+      expect(labels[labels.length - 1]?.text).toMatch(/^\d{1,2}:\d{2} [AP]M$/);
       // The (uniform) box is widened to fit the stamped label.
       for (const tick of labels) {
         expect(tick.width).toBeGreaterThanOrEqual(90);
+      }
+    } finally {
+      jest.restoreAllMocks();
+      resetAccessibilityPreferencesForTests();
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
+  });
+
+  it('thins the appended last-pair on a 30-day range at narrow widths', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    try {
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      const values = Array.from({ length: 30 }, (_, i) => (i % 5) + 1);
+      const result = await renderChart(values);
+      const labels = tickLabels(result, /Jan|Feb/);
+      // Stride-8 candidates 0,8,16,24,29: the appended last pair sits only
+      // 5 buckets (~46pt at this width) apart while the day labels ink
+      // ~43pt — the right-aligned last label needs wA/2 + wB + 8 ≈ 73pt of
+      // runway. Day/week ranges thin by their real ink boxes now, not just
+      // the hour path, so bucket 24 drops and the endpoints stay.
+      expect(labels.map((l) => l.text)).toEqual(['Jan 5', 'Jan 13', 'Jan 21', 'Feb 3']);
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
+  });
+
+  it('thins by the formatted strings a custom formatBucket renders', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    try {
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      const values = Array.from({ length: 30 }, (_, i) => (i % 5) + 1);
+      const result = await renderChart(values, { formatBucket: () => 'September 28' });
+      const labels = tickLabels(result, /September/);
+      // The candidates are still budgeted on the 48pt base box (stride 8:
+      // 0,8,16,24,29 at this width), but a 13-char custom label inks ~89pt —
+      // past every neighbour's real edge-aligned/colliding box — so box
+      // thinning priced off the *formatted strings* drops every interior
+      // tick. The hour-precompute path is bypassed for a custom formatter;
+      // this pins the fallback branch, endpoints preserved. The uniform
+      // tick box widens past the 48pt base to fit the surviving labels.
+      expect(labels).toHaveLength(2);
+      for (const label of labels) {
+        expect(label.width).toBeGreaterThan(48);
       }
     } finally {
       await act(async () => {

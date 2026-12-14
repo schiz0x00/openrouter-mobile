@@ -32,7 +32,6 @@
 import { onlineManager } from '@tanstack/react-query';
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
 import * as Clipboard from 'expo-clipboard';
-import * as ExpoRouter from 'expo-router';
 import React from 'react';
 import { AccessibilityInfo } from 'react-native';
 
@@ -48,6 +47,7 @@ import {
   renderScreen,
   resetApi,
   routerMock,
+  setIsFocused,
   waitFor,
 } from '../../testing/screen';
 
@@ -123,10 +123,6 @@ describe('the request lookup', () => {
   });
 
   it('does not re-push on blur→focus after a same-id retry, and pushes exactly once on changed data', async () => {
-    const focusSpy = jest.spyOn(
-      jest.requireMock('expo-router') as typeof ExpoRouter,
-      'useIsFocused'
-    );
     try {
       givenApi({ fetchGeneration: { id: 'gen-1' } });
       const result = await renderScreen(<ActivityScreen />);
@@ -137,11 +133,16 @@ describe('the request lookup', () => {
 
       // Blur → focus (Back from detail): the settled lookup effect re-runs
       // but the latch in `open` blocks a re-push — Back must stay live.
-      focusSpy.mockReturnValue(false);
+      // The subscribing focus stub re-renders on each flip by itself.
+      await act(async () => {
+        setIsFocused(false);
+      });
       await act(async () => {
         onlineManager.setOnline(false);
       });
-      focusSpy.mockReturnValue(true);
+      await act(async () => {
+        setIsFocused(true);
+      });
       await act(async () => {
         onlineManager.setOnline(true);
       });
@@ -159,7 +160,7 @@ describe('the request lookup', () => {
       });
       expect(routerMock.push).toHaveBeenCalledTimes(2);
     } finally {
-      focusSpy.mockRestore();
+      setIsFocused(true);
     }
   });
 
@@ -687,7 +688,7 @@ describe('the 30-day rollup', () => {
     expect(
       result.getByText('Billed to your provider, not OpenRouter · estimated at market rates').props
         .numberOfLines
-    ).toBe(4);
+    ).toBe(6);
   });
 
   it('announces each By-day row as one stop with its figures, and hints the model rows', async () => {
@@ -727,10 +728,12 @@ describe('the 30-day rollup', () => {
     await waitFor(() => expect(result.getByText('All requests free in this window')).toBeTruthy());
 
     // Requests branch: the promoted figure is the request count itself, so
-    // the label stops there instead of adding "0 tokens, $0.00".
-    expect(result.getByLabelText(/, 3 requests$/).props.accessibilityLabel).toMatch(
-      /, 3 requests$/
-    );
+    // the label stops there instead of adding "0 tokens, $0.00". (The model
+    // and provider bar rows now also end in the unit-carrying "3 requests",
+    // so this matches several stops — every one of them is the count.)
+    const requestStops = result.getAllByLabelText(/, 3 requests$/);
+    expect(requestStops.length).toBeGreaterThanOrEqual(1);
+    expect(requestStops[0]?.props.accessibilityLabel).toMatch(/, 3 requests$/);
     expect(result.queryByLabelText(/0 tokens/)).toBeNull();
   });
 
@@ -950,7 +953,8 @@ describe('rollup honesty regressions', () => {
       ],
     });
     const result = await renderScreen(<ActivityScreen />);
-    await waitFor(() => expect(result.getByText('Spend by model')).toBeTruthy());
+    // Net-zero bars re-value onto tokens, so the heading names tokens now.
+    await waitFor(() => expect(result.getByText('Tokens by model')).toBeTruthy());
 
     expect(result.queryByText('All requests free in this window')).toBeNull();
     expect(result.getAllByText('$5.00').length).toBeGreaterThan(0);
@@ -971,7 +975,10 @@ describe('rollup honesty regressions', () => {
     givenApi({ fetchActivity: [{ ...DATED, usage: 0 }] });
     const result = await renderScreen(<ActivityScreen />);
     await waitFor(() => expect(result.getByText('All requests free in this window')).toBeTruthy());
-    expect(result.getByText('Spend by model')).toBeTruthy();
+    // Zero-spend revaluation ranks by tokens, so the headings say so.
+    expect(result.getByText('Tokens by model')).toBeTruthy();
+    expect(result.getByText('Tokens by provider')).toBeTruthy();
+    expect(result.queryByText('Spend by model')).toBeNull();
     expect(result.getAllByText('All $0 · ranked by tokens')).toHaveLength(2);
   });
 
@@ -1467,12 +1474,6 @@ describe('lookup branches', () => {
   });
 
   it('delivers a lookup that completes while blurred on refocus, instead of dropping it', async () => {
-    // Spy on the raw mock exports (what the screen's import reads), not this
-    // file's interop namespace copy.
-    const focusSpy = jest.spyOn(
-      jest.requireMock('expo-router') as typeof ExpoRouter,
-      'useIsFocused'
-    );
     try {
       let resolveFetch: (value: { id: string }) => void = () => {};
       const pending = new Promise<{ id: string }>((resolve) => {
@@ -1489,7 +1490,9 @@ describe('lookup branches', () => {
 
       // Activity blurs (tab switch / model row tap) while the fetch is in
       // flight; the answer must not consume the navigation latch here…
-      focusSpy.mockReturnValue(false);
+      await act(async () => {
+        setIsFocused(false);
+      });
       await act(async () => {
         resolveFetch({ id: 'gen-1' });
       });
@@ -1498,10 +1501,11 @@ describe('lookup branches', () => {
       });
       expect(routerMock.push).not.toHaveBeenCalled();
 
-      // …so refocusing delivers it. The online toggle re-renders the
-      // lookup through its own subscription (the stub's focus value carries
-      // no subscription of its own, unlike React Navigation's hook).
-      focusSpy.mockReturnValue(true);
+      // …so refocusing delivers it (the subscribing stub re-renders on
+      // the flip, observing the refocus edge).
+      await act(async () => {
+        setIsFocused(true);
+      });
       await act(async () => {
         onlineManager.setOnline(false);
       });
@@ -1515,7 +1519,7 @@ describe('lookup branches', () => {
         })
       );
     } finally {
-      focusSpy.mockRestore();
+      setIsFocused(true);
     }
   });
 });
@@ -1812,7 +1816,16 @@ describe('unreported-spend and token honesty', () => {
         'Billed to your provider, not OpenRouter · not reported for every row — reported rows only · estimated at market rates'
       )
     ).toBeTruthy();
-    expect(result.getByText(/may be incomplete/)).toBeTruthy();
+    // Only the BYOK ledger is incomplete here (usage was reported on every
+    // row): the footnote names BYOK, and must not blame the credit spend
+    // the hero above states exactly.
+    expect(
+      result.getByText(/BYOK spend is incomplete: some rows did not report BYOK spend/)
+    ).toBeTruthy();
+    expect(
+      result.queryByText(/Spend above is OpenRouter credit only and may be incomplete/)
+    ).toBeNull();
+    expect(result.getByText(/the sum of the two reported subtotals is/)).toBeTruthy();
   });
 
   it('never spells unreported or partial tokens as measured figures in By-day rows', async () => {
@@ -1892,5 +1905,245 @@ describe('unreported-spend and token honesty', () => {
     });
     await waitFor(() => expect(fetchGeneration.mock.calls.length).toBeGreaterThan(genCalls));
     expect(fetchActivity.mock.calls.length).toBeGreaterThan(actCalls);
+  });
+});
+
+/* ------------- gauntlet round 9 fixes (#0-#16, activity lane) ------------- */
+
+describe('lookup error branching (round 9 #0)', () => {
+  it('does not stack a false Management-key remedy over a generation 403', async () => {
+    givenApiFailure(
+      'fetchGeneration',
+      new ApiError({
+        kind: 'forbidden_management_key',
+        message: 'This feature requires a Management API key.',
+      })
+    );
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(field, 'gen-403case');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    // Both key classes can read GET /generation, so the management-key
+    // headline/remedy must not render above the cannot-see-it microcopy.
+    await waitFor(() => expect(result.getByText('This key cannot see this request.')).toBeTruthy());
+    expect(result.queryByText(/requires a Management API key/)).toBeNull();
+    expect(result.queryByText(/needs a Management API key/)).toBeNull();
+    expect(
+      result.getByText('Nothing was opened. The id was not found, or this key cannot see it.')
+    ).toBeTruthy();
+  });
+
+  it('gives bad_request its own microcopy instead of "not found / cannot see it"', async () => {
+    givenApiFailure(
+      'fetchGeneration',
+      new ApiError({ kind: 'bad_request', message: 'OpenRouter rejected the request.' })
+    );
+    const result = await renderScreen(<ActivityScreen />);
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(field, 'gen-badreq1');
+    await fireEvent.press(result.getByLabelText('Open request'));
+    await waitFor(() => expect(result.getByText('OpenRouter rejected the request.')).toBeTruthy());
+    expect(
+      result.getByText(
+        'Nothing was opened. OpenRouter rejected the request — check the id was copied exactly and try again.'
+      )
+    ).toBeTruthy();
+    expect(result.queryByText(/The id was not found, or this key cannot see it/)).toBeNull();
+  });
+
+  it('names the response-body id field in the where-the-id-appears disclosure (#7)', async () => {
+    const result = await renderScreen(<ActivityScreen />);
+    await fireEvent.press(result.getByLabelText('Where the id appears'));
+    expect(
+      result.getByText(/`id` field of the completion response body and in the X-Generation-Id/)
+    ).toBeTruthy();
+    expect(result.getByText(/whether the response was streamed or not/)).toBeTruthy();
+    expect(result.queryByText(/in the body of \/generation/)).toBeNull();
+  });
+});
+
+describe('combined-spend footnote split (round 9 #1)', () => {
+  it('keeps a complete credit hero exact when only BYOK is unreported', async () => {
+    givenApi({
+      fetchActivity: [
+        { ...DATED, usage: 2, byok_usage_inference: 1 },
+        { ...DATED, date: '2026-10-02', usage: 3, byok_usage_inference: null },
+      ],
+    });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('BYOK spend')).toBeTruthy());
+    // Hero: $5 credit spend, stated exactly (usage reported on every row).
+    expect(result.getAllByText('$5.00').length).toBeGreaterThan(0);
+    expect(result.getByText('OpenRouter credit spend only')).toBeTruthy();
+    // Footnote: BYOK incomplete only; combined is the sum of the two
+    // reported subtotals ($5 + $1), not a same-rows subtotal.
+    expect(result.getByText(/BYOK spend is incomplete/)).toBeTruthy();
+    expect(result.getByText(/the sum of the two reported subtotals is \$6\.00/)).toBeTruthy();
+    expect(
+      result.queryByText(/Spend above is OpenRouter credit only and may be incomplete/)
+    ).toBeNull();
+  });
+});
+
+describe('revalued rankings carry their unit (round 9 #2)', () => {
+  it('announces token figures with the unit on pressable model rows', async () => {
+    givenApi({ fetchActivity: [{ ...DATED, usage: 0 }] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Tokens by model')).toBeTruthy());
+    const row = result.getByRole('button', { name: /gpt-4o, 150 tokens/ });
+    expect(row).toBeTruthy();
+  });
+});
+
+describe('unsafe model ids never navigate (round 9 #4)', () => {
+  it('renders lone-surrogate and %-carrying model rows plain, with no press', async () => {
+    givenApi({
+      fetchActivity: [
+        DATED,
+        {
+          ...DATED,
+          date: '2026-10-02',
+          model: 'openai/\uD800bad',
+          model_permaslug: 'openai/\uD800bad',
+          endpoint_id: 'openai/\uD800bad',
+          usage: 0.5,
+        },
+        {
+          ...DATED,
+          date: '2026-10-03',
+          model: 'openai/%2e%2e',
+          model_permaslug: 'openai/%2e%2e',
+          endpoint_id: 'openai/%2e%2e',
+          usage: 0.25,
+        },
+      ],
+    });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Spend by model')).toBeTruthy());
+    // The well-formed row still navigates…
+    expect(result.queryByRole('button', { name: /gpt-4o/ })).toBeTruthy();
+    // …but the ill-formed ones render as inert stops, never buttons whose
+    // tap would throw inside encodeURIComponent.
+    expect(result.queryByRole('button', { name: /bad/ })).toBeNull();
+    expect(result.queryByRole('button', { name: /%2e%2e/ })).toBeNull();
+    expect(routerMock.push).not.toHaveBeenCalled();
+  });
+});
+
+describe('saturated By-day buckets (round 9 #11)', () => {
+  it('renders two max-magnitude same-day rows as a huge figure, not a dash', async () => {
+    givenApi({
+      fetchActivity: [
+        { ...DATED, usage: Number.MAX_VALUE, prompt_tokens: 10, completion_tokens: 5 },
+        { ...DATED, usage: Number.MAX_VALUE, requests: 1, prompt_tokens: 10, completion_tokens: 5 },
+      ],
+    });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Spend by model')).toBeTruthy());
+    // The bucket saturates at MAX_VALUE: the exponential figure renders in
+    // the row (and its label) instead of formatMoney(Infinity) === '—'.
+    expect(result.getAllByText(/e\+308/).length).toBeGreaterThanOrEqual(2);
+    expect(result.queryByLabelText(/spend not reported/)).toBeNull();
+    expect(result.queryByLabelText(/—, — tokens/)).toBeNull();
+  });
+});
+
+describe('grid reserves and detail caps (round 9 #5/#16)', () => {
+  it('raises the grid detail cap so long details survive 2x Dynamic Type', async () => {
+    givenApi({ fetchActivity: [DATED] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Cost per request')).toBeTruthy());
+    expect(result.getByText('Days with at least one request').props.numberOfLines).toBe(4);
+  });
+});
+
+describe('cross-tier swap keeps the typed id (round 9 #12)', () => {
+  it('preserves typed lookup text when the tier flips regular to management', async () => {
+    const result = await renderScreen(<ActivityScreen />, { tier: 'regular' });
+    const field = await waitFor(() => result.getByLabelText('Generation ID'));
+    await fireEvent.changeText(field, 'gen-keepme1');
+    expect(field.props.value).toBe('gen-keepme1');
+
+    await act(async () => {
+      useCredentialStore.setState({
+        profile: { label: 'sk-or-v1-test…test', tier: 'management', userId: 'user_1' },
+      });
+    });
+    // Stable keys keep LookupSection mounted across the sibling reorder:
+    // the typed (unsubmitted) id survives, exactly as the epoch-clear
+    // promises for same-tier swaps.
+    await waitFor(() =>
+      expect(result.getByLabelText('Generation ID').props.value).toBe('gen-keepme1')
+    );
+  });
+});
+
+describe('Retry-After gates retained-data retries (round 9 #3)', () => {
+  it('disables the PartialNotice retry inside the server wait', async () => {
+    givenApi({ fetchActivity: [DATED] });
+    const result = await renderScreen(<ActivityScreen />);
+    await waitFor(() => expect(result.getByText('Last 30 completed days')).toBeTruthy());
+
+    const fetchActivity = mockedOpenrouter.fetchActivity as unknown as jest.Mock;
+    fetchActivity.mockRejectedValueOnce(
+      new ApiError({ kind: 'rate_limited', message: 'Rate limit reached.', retryAfterMs: 60_000 })
+    );
+    const scrollView = result.getByTestId('activity-screen');
+    const refreshControl = (
+      scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
+    ).refreshControl;
+    await act(async () => {
+      refreshControl?.props.onRefresh?.();
+    });
+    await waitFor(() => expect(result.getByText("Couldn't refresh")).toBeTruthy());
+    // Inside the wait the label gains the countdown ("Retry — try again
+    // in 1 minute"), so match the Retry segment, not the trimmed form.
+    const retry = result.getByLabelText(/Retry — try again in 1 minute/);
+    expect(retry.props.accessibilityState?.disabled).toBe(true);
+
+    // The pull handler is gated in code too: a pull inside the wait must
+    // not re-earn a fresh 429 (iOS strips the native disabled state).
+    const callsBefore = fetchActivity.mock.calls.length;
+    // Re-read the control: its `onRefresh` closure is recreated per render
+    // (the in-handler gate reads the deadline that render captured), so the
+    // element captured before the error settled holds the pre-error handler.
+    const freshControl = (
+      result.getByTestId('activity-screen').props as {
+        refreshControl?: { props: { onRefresh?: () => void } };
+      }
+    ).refreshControl;
+    await act(async () => {
+      freshControl?.props.onRefresh?.();
+    });
+    expect(fetchActivity.mock.calls.length).toBe(callsBefore);
+  });
+});
+
+describe('credential settle announces the NoKey verdict (round 9 #15)', () => {
+  it('speaks once on pending to settled, and stays silent when mounted settled', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      const result = await renderScreen(<ActivityScreen />, { tier: null });
+      await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
+      await act(async () => {});
+      // Mounted already settled: no pulse was replaced, so no announcement.
+      expect(
+        spy.mock.calls.filter((c) => String(c[0]).includes('No account connected'))
+      ).toHaveLength(0);
+
+      await act(async () => {
+        useCredentialStore.setState({ status: 'checking' });
+      });
+      await act(async () => {
+        useCredentialStore.setState({ status: 'disconnected' });
+      });
+      await waitFor(() =>
+        expect(spy).toHaveBeenCalledWith(expect.stringContaining('No account connected'))
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

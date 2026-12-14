@@ -15,7 +15,8 @@
  * importing modules — cannot disagree. The set is exactly the schema
  * boundary's: C0/C1 controls, U+00AD, U+034F, U+061C, the fillers
  * U+115F/U+1160/U+3164/U+FFA0, U+17B4–U+17B5, U+180E, U+200B, the bidi marks
- * U+200E/U+200F, U+202A–U+202E, U+2060–U+2069 (contiguous — U+2065 included),
+ * U+200E/U+200F, the line/paragraph separators U+2028–U+2029,
+ * U+202A–U+202E, U+2060–U+2069 (contiguous — U+2065 included),
  * combining enclosing marks U+20D0–U+20FF, U+FEFF, the interlinear anchors
  * U+FFF9–U+FFFB, and the Unicode tags U+E0001/U+E0020–U+E007F.
  */
@@ -30,6 +31,7 @@ const DISPLAY_STRIPPED_RANGES: readonly (readonly [number, number])[] = [
   [0x180e, 0x180e],
   [0x200b, 0x200b],
   [0x200e, 0x200f],
+  [0x2028, 0x2029],
   [0x202a, 0x202e],
   [0x2060, 0x2069],
   [0x20d0, 0x20ff],

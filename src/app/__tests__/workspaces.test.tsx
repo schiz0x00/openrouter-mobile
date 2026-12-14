@@ -73,10 +73,51 @@ import {
  */
 const mockW2CardRenders = { count: 0 };
 
+/**
+ * Every Sheet render's display props, recorded by the mock below. Pins the
+ * visible=false commit that starts the dismiss animation: on iOS/web the
+ * sheet's children stay mounted through slide-out, so that commit's
+ * title/subtitle/testID are what the user sees (and SR users hear) while the
+ * sheet leaves — a retained-target regression flipped them to the null
+ * fallbacks ('Daily cap', blank subtitle) in exactly that commit.
+ */
+const mockSheetRenders: {
+  title?: string;
+  subtitle?: string;
+  testID?: string;
+  visible?: boolean;
+}[] = [];
+
+/**
+ * Every Sheet `onDismiss` invocation (by sheet testID), recorded by the mock
+ * below as it calls through. Pins that the Sheet's dismissal-completion
+ * chain actually reached the caller's cleanup (`clearEditorReturnFocus`)
+ * — the real-path editor-focus tests assert on this instead of firing the
+ * Modal's `onDismiss` prop by hand.
+ */
+const mockSheetDismissals: string[] = [];
+
 jest.mock('../../components/ui', () => {
   const React = jest.requireActual('react') as typeof import('react');
   const actual = jest.requireActual('../../components/ui') as typeof import('../../components/ui');
   const ActualRowGroup = actual.RowGroup;
+  const ActualSheet = actual.Sheet;
+
+  function Sheet(props: React.ComponentProps<typeof ActualSheet>) {
+    mockSheetRenders.push({
+      title: props.title,
+      subtitle: props.subtitle,
+      testID: props.testID,
+      visible: props.visible,
+    });
+    const onDismiss = props.onDismiss
+      ? () => {
+          mockSheetDismissals.push(props.testID ?? props.title ?? '');
+          props.onDismiss?.();
+        }
+      : undefined;
+    return React.createElement(ActualSheet, { ...props, onDismiss });
+  }
 
   function RowGroup(props: React.ComponentProps<typeof ActualRowGroup>) {
     if (props.testID !== 'workspace-w2') {
@@ -94,7 +135,7 @@ jest.mock('../../components/ui', () => {
     );
   }
 
-  return { ...actual, RowGroup };
+  return { ...actual, RowGroup, Sheet };
 });
 
 const WORKSPACE = {
@@ -1263,31 +1304,44 @@ describe('round-5 corrections', () => {
     }
   });
 
-  it('returns focus to the invoking budget row when the editor dismisses', async () => {
+  it('returns focus to the invoking budget row when the editor dismisses (iOS order)', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
       .mockImplementation(() => undefined);
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
     try {
       const result = await openEditor('Monthly');
-      // Capture the Modal's onDismiss while presented (the harness prunes a
-      // hidden Modal from the tree, and its mock never fires onDismiss
-      // itself). Production fires this prop when the live instance's visible
-      // flips false — which now happens on a stable-key instance instead of
-      // an unmount (RN never calls onDismiss on unmount).
+      // iOS variant: capture the Modal's onDismiss while presented (the
+      // harness prunes a hidden Modal from the tree, and its mock never
+      // fires onDismiss itself). RN's real iOS order is: the Sheet's
+      // `visible` flips false on the stable-key instance (real Save close
+      // below), the slide-out plays, and only then does the Modal fire
+      // this prop — so fire it strictly after the flip, never before.
       const fireDismiss = captureModalOnDismiss(result);
+      const dismissalsBefore = mockSheetDismissals.length;
 
       const field = result.getByTestId('budget-input-monthly');
       await userEvent.type(field, '250');
-      await fireEvent.press(result.getByTestId('budget-save-monthly'));
-      await waitFor(() => expect(result.queryByTestId('budget-save-monthly')).toBeNull());
-
-      // The sheet closed via the real Save path first; now fire dismissal.
+      // Drop the Sheet's presentation focus call (focusTitle onShow), so
+      // only the dismissal-completion call can count below.
       spy.mockClear();
+      await fireEvent.press(result.getByTestId('budget-save-monthly'));
+      await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
+
+      // The visible flip alone does not complete an iOS dismissal: no
+      // return-focus and no `clearEditorReturnFocus` cleanup yet.
+      expect(spy).not.toHaveBeenCalled();
+      expect(mockSheetDismissals.slice(dismissalsBefore)).not.toContain('budget-editor-monthly');
+
+      // The Modal's animation-end event, in RN's real order.
       await act(async () => {
         fireDismiss();
       });
       expect(spy).toHaveBeenCalled();
+      expect(mockSheetDismissals.slice(dismissalsBefore)).toContain('budget-editor-monthly');
     } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
       spy.mockRestore();
     }
   });
@@ -1410,7 +1464,7 @@ describe('credential checking states (#11)', () => {
         error: null,
       });
     });
-    await waitFor(() => expect(result.getByLabelText(/Loading/)).toBeTruthy());
+    await waitFor(() => expect(result.getAllByLabelText(/Loading/)).toHaveLength(2));
     expect(result.queryByText('No account connected')).toBeNull();
     expect(result.queryByText('Connect a key')).toBeNull();
   });
@@ -1614,12 +1668,17 @@ describe('round-6 pinned branches (credential invalid, logging/BYOK matrix)', ()
     const row = await waitFor(() => result.getByTestId('budget-monthly'));
     await fireEvent.press(row);
     await waitFor(() => expect(result.getByTestId('budget-input-monthly')).toBeTruthy());
+    // The refusal is scoped to non-BYOK requests first (mirroring the 'off'
+    // branch); only BYOK inclusion is hedged. Scoping the whole refusal on
+    // the BYOK condition implied the cap refuses nothing when BYOK is
+    // excluded — backwards.
     expect(
-      result.getByText(/if your own provider keys count against this cap/, {
-        includeHiddenElements: true,
-      })
+      result.getByText(
+        'What Production can spend per month before OpenRouter starts refusing requests that do not use your own provider keys, and possibly requests that do use them if your own provider keys count against this cap',
+        { includeHiddenElements: true }
+      )
     ).toBeTruthy();
-    expect(result.getByText(/may not cover them/)).toBeTruthy();
+    expect(result.getByText(/may or may not cover them/)).toBeTruthy();
   });
 
   it('qualifies the editor hint when BYOK spend is not counted', async () => {
@@ -1994,16 +2053,23 @@ describe('non-positive limits', () => {
     givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, limit_usd: -500 }] });
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result);
-    await waitFor(() => expect(result.getByText('No caps')).toBeTruthy());
+    await waitFor(() => expect(result.getAllByText('Cap unavailable').length).toBeGreaterThan(0));
     expect(result.queryByText('-$500.00')).toBeNull();
     // `formatCap` owns the negative boundary: the row reads the shared
     // unavailable label, never a negative amount presented as a real cap.
-    expect(result.getAllByText('Cap unavailable').length).toBeGreaterThan(0);
     expect(result.queryByText('1 capped')).toBeNull();
+    expect(result.queryByText('No caps')).toBeNull();
     expect(result.getAllByText('No spend cap').length).toBeGreaterThan(0);
+    // The prose agrees with the value: an unavailable amount is not asserted
+    // to be no cap at all — on the heading or the row subtitle.
+    await waitFor(() => expect(result.getByText(/no working spend cap is confirmed/)).toBeTruthy());
+    expect(result.queryByText(/No spend cap is set on this workspace/)).toBeNull();
     await waitFor(() =>
-      expect(result.getByText(/No spend cap is set on this workspace/)).toBeTruthy()
+      expect(
+        result.getByText(/Refills every month\. The reported cap amount is unavailable/)
+      ).toBeTruthy()
     );
+    expect(result.queryByText(/Refills every month\. No cap set/)).toBeNull();
   });
 });
 
@@ -2328,30 +2394,33 @@ describe('editor dismissal return focus', () => {
     const announceSpy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => undefined);
-    const platform = Platform as { OS: string };
-    const originalOS = platform.OS;
-    platform.OS = 'android';
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
     try {
       const result = await openEditor('Monthly');
-      const fireDismiss = captureModalOnDismiss(result);
-      // Close through the real Cancel path first (untouched amount closes
+      const dismissalsBefore = mockSheetDismissals.length;
+      // Real timers throughout: the Android completion is synthesised from
+      // the Sheet's `visible` falling edge after the ~300ms slide settle,
+      // so this test must wait real time for it — and must not fire the
+      // captured Modal `onDismiss` prop by hand (RN never dispatches it
+      // on Android; production rescues the chain inside Sheet.tsx).
+      announceSpy.mockClear();
+      // Close through the real Cancel path (untouched amount closes
       // directly): the frozen label must survive the close commit — it used
       // to live on the editing target nullified by that very close, so the
-      // Android announcement read `undefined` and stayed silent. (The mock
-      // Modal never fires onDismiss itself, so fire the captured prop after
-      // the real close — the call production's visible flip now makes on
-      // the stable-key instance.)
+      // Android announcement read `undefined` and stayed silent.
       await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
       await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
-      announceSpy.mockClear();
-      await act(async () => {
-        fireDismiss();
-      });
-      expect(announceSpy).toHaveBeenCalledWith(
-        'Monthly, Refills every month. No cap set, No spend cap'
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          'Monthly, Refills every month. No cap set, No spend cap'
+        )
       );
+      // The chained caller cleanup (`clearEditorReturnFocus`, the Sheet's
+      // `onDismiss`) ran in the same completion, after the announcement.
+      expect(mockSheetDismissals.slice(dismissalsBefore)).toContain('budget-editor-monthly');
     } finally {
-      platform.OS = originalOS;
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
       announceSpy.mockRestore();
     }
   });
@@ -2387,6 +2456,62 @@ describe('expanded card order and description (Spend caps first)', () => {
     expect(
       hostTextProps(result.root, 'Primary production account for the main app')?.numberOfLines
     ).toBe(5);
+  });
+});
+
+describe('disabled server tools (expanded card)', () => {
+  it('renders the disabled-tools row only when expanded, with its value and label', async () => {
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, disabled_server_tools: ['web_search'] }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByTestId('workspace-expand-w1')).toBeTruthy());
+
+    // Collapsed: no row, no value — and the expand hint names what opening
+    // reveals, server tools included.
+    expect(result.queryByText('Disabled server tools')).toBeNull();
+    expect(result.queryByText('web_search')).toBeNull();
+    expect(result.queryByLabelText('Disabled server tools, web_search')).toBeNull();
+    expect(result.getByTestId('workspace-expand-w1').props.accessibilityHint).toMatch(
+      /server tools/i
+    );
+
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('Disabled server tools')).toBeTruthy());
+    expect(result.getByText('web_search')).toBeTruthy();
+    expect(result.getByLabelText('Disabled server tools, web_search')).toBeTruthy();
+  });
+
+  it('renders no disabled-tools row when the tools are null or empty', async () => {
+    givenApi({
+      fetchWorkspaces: [
+        { ...WORKSPACE, disabled_server_tools: null },
+        {
+          ...WORKSPACE,
+          id: 'w2',
+          name: 'Staging',
+          slug: 'staging',
+          disabled_server_tools: [],
+        },
+      ],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result, 'w1');
+    await expandCard(result, 'w2');
+    // Both expanded bodies are mounted (one records heading per card), so
+    // the absence below is of mounted bodies, not of unmounted ones.
+    await waitFor(() => expect(result.getAllByText('What this workspace records')).toHaveLength(2));
+    expect(result.queryByText('Disabled server tools')).toBeNull();
+    expect(result.queryByLabelText(/Disabled server tools/)).toBeNull();
+    // The expand hint only names server tools when the workspace has any.
+    expect(result.getByTestId('workspace-expand-w1').props.accessibilityHint).not.toMatch(
+      /server tools/i
+    );
+    expect(result.getByTestId('workspace-expand-w2').props.accessibilityHint).not.toMatch(
+      /server tools/i
+    );
   });
 });
 
@@ -2770,5 +2895,353 @@ describe('empty-state external open single-flight', () => {
     } finally {
       openURL.mockRestore();
     }
+  });
+
+  it('is busy while the open is in flight, so a dropped second tap gets no haptic', async () => {
+    givenApi({ fetchWorkspaces: { data: [], totalCount: 0 } });
+    let resolveOpen: ((value: void) => void) | undefined;
+    const openURL = jest.spyOn(Linking, 'openURL').mockImplementation(
+      (() =>
+        new Promise<void>((resolve) => {
+          resolveOpen = resolve;
+        })) as never
+    );
+    try {
+      const result = await renderScreen(<WorkspacesScreen />);
+      await waitFor(() =>
+        expect(result.getByText('Workspaces at openrouter.ai/workspaces')).toBeTruthy()
+      );
+      const button = result.getByText('Workspaces at openrouter.ai/workspaces');
+      await fireEvent.press(button);
+      await waitFor(() =>
+        expect(
+          hostWithTextAndState(result.root, 'Workspaces at openrouter.ai/workspaces')
+        ).toMatchObject({ props: { accessibilityState: { disabled: true, busy: true } } })
+      );
+      await act(async () => {
+        resolveOpen?.();
+      });
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+
+  it('shows a visible failure notice naming the address when no browser handles the open', async () => {
+    givenApi({ fetchWorkspaces: { data: [], totalCount: 0 } });
+    const openURL = jest
+      .spyOn(Linking, 'openURL')
+      .mockImplementation((() => Promise.reject(new Error('no browser'))) as never);
+    try {
+      const result = await renderScreen(<WorkspacesScreen />);
+      await waitFor(() =>
+        expect(result.getByText('Workspaces at openrouter.ai/workspaces')).toBeTruthy()
+      );
+      await fireEvent.press(result.getByText('Workspaces at openrouter.ai/workspaces'));
+      await waitFor(() => expect(result.getByText("Couldn't open that page")).toBeTruthy());
+      expect(result.getByText(/Go to openrouter\.ai\/workspaces yourself/)).toBeTruthy();
+    } finally {
+      openURL.mockRestore();
+    }
+  });
+});
+
+describe('intro gating on loaded workspaces', () => {
+  it('does not render the intro over the loading skeleton or the empty state', async () => {
+    // Empty account: the intro would merely repeat the EmptyState body.
+    givenApi({ fetchWorkspaces: { data: [], totalCount: 0 } });
+    const empty = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(empty.getByText('No workspaces')).toBeTruthy());
+    expect(empty.queryByText(/always shows the workspaces of the connected key/)).toBeNull();
+    expect(empty.queryByText('Why this matters')).toBeNull();
+
+    // Loading: the intro must not assert facts over the skeleton.
+    let resolveList: ((value: unknown) => void) | undefined;
+    (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveList = resolve;
+        })
+    );
+    const loading = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(loading.getAllByLabelText('Loading a workspace')).toHaveLength(2));
+    expect(loading.queryByText(/always shows the workspaces of the connected key/)).toBeNull();
+    await act(async () => {
+      resolveList?.({ data: [WORKSPACE], totalCount: 1 });
+    });
+    await waitFor(() =>
+      expect(loading.getByText(/always shows the workspaces of the connected key/)).toBeTruthy()
+    );
+  });
+
+  it('does not render the intro over a first-load failure', async () => {
+    givenApiFailure(
+      'fetchWorkspaces',
+      new ApiError({ kind: 'server', message: 'The list broke badly.' })
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByText('The list broke badly.')).toBeTruthy());
+    expect(result.queryByText(/always shows the workspaces of the connected key/)).toBeNull();
+  });
+});
+
+describe('workspace card header focus ring and identifier rows', () => {
+  it('insets the focused outline so the overflow-hidden card cannot clip it', async () => {
+    const result = await renderScreen(<WorkspacesScreen />);
+    await waitFor(() => expect(result.getByTestId('workspace-expand-w1')).toBeTruthy());
+    const header = result.getByTestId('workspace-expand-w1');
+    // The host's style prop is already resolved by RN with focused=false
+    // (and a test-env focus event does not flip Pressable's internal state),
+    // so walk the fiber chain to the header's own Pressable element and
+    // invoke the very style function RN calls with its focus state — the
+    // activity.test fiber-walk precedent for RNTL 14's host-only root.
+    type FiberLike = {
+      type?: unknown;
+      return?: FiberLike | null;
+      memoizedProps?: Record<string, unknown> | null;
+    };
+    let fiber = (header as unknown as { unstable_fiber?: FiberLike }).unstable_fiber;
+    let styleFn: ((state: { pressed: boolean; focused: boolean }) => unknown) | undefined;
+    while (fiber) {
+      if (
+        fiber.memoizedProps?.testID === 'workspace-expand-w1' &&
+        typeof fiber.memoizedProps?.style === 'function'
+      ) {
+        styleFn = fiber.memoizedProps.style as typeof styleFn;
+        break;
+      }
+      fiber = fiber.return ?? undefined;
+    }
+    expect(styleFn).toBeTruthy();
+    const flat = (styleFn?.({ pressed: false, focused: true }) as unknown[]).flat(Infinity) as ({
+      outlineOffset?: unknown;
+    } | null)[];
+    expect(flat).toContainEqual(
+      expect.objectContaining({ outlineWidth: 2, outlineOffset: -2, outlineStyle: 'solid' })
+    );
+  });
+
+  it('gives the full slug and UUID five value lines in the expanded body', async () => {
+    const uuid = '12345678-1234-1234-1234-1234567890ab';
+    givenApi({
+      fetchWorkspaces: [{ ...WORKSPACE, id: uuid, slug: 'production-slug' }],
+      fetchWorkspaceBudgets: [],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result, uuid);
+    await waitFor(() => expect(result.getByText(uuid)).toBeTruthy());
+    expect(hostTextProps(result.root, uuid)?.numberOfLines).toBe(5);
+    expect(hostTextProps(result.root, 'production-slug')?.numberOfLines).toBe(5);
+  });
+});
+
+describe('workspace skeleton shape', () => {
+  it('sizes blocks from the header token line heights in both loading branches', async () => {
+    // Credential-checking branch: the card skeleton, not the generic list.
+    const checking = await renderScreen(<WorkspacesScreen />, { tier: null });
+    await act(async () => {
+      useCredentialStore.setState({
+        status: 'checking',
+        profile: { label: 'sk-or-v1-test…test', tier: 'management', userId: 'user_1' },
+        hydrated: true,
+        error: null,
+      });
+    });
+    await waitFor(() => expect(checking.getAllByLabelText('Loading a workspace')).toHaveLength(2));
+    // Token line heights at the harness scale (fontScale 2): bodyStrong/
+    // callout 22×2=44, mono 18×2=36 — never the old glyph-size stand-ins
+    // (16/13/14 ×2 = 32/26/28). Host View styles carry the block heights
+    // (Skeleton renders a plain View with the height in its style).
+    const heights = findAllByType(checking.root, 'View').flatMap((node) => {
+      const styleList = (
+        Array.isArray(node.props.style) ? node.props.style : [node.props.style]
+      ) as ({ height?: unknown } | null)[];
+      return styleList.flatMap((entry) =>
+        typeof entry?.height === 'number' ? [entry.height] : []
+      );
+    });
+    expect(heights).toContain(44);
+    expect(heights).toContain(36);
+    expect(heights).not.toContain(32);
+    expect(heights).not.toContain(26);
+    expect(heights).not.toContain(28);
+  });
+});
+
+describe('negative cap editor honesty', () => {
+  it('labels the removal of an unreadable seeded value honestly, end to end', async () => {
+    givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, limit_usd: -500 }] });
+    const result = await openEditor('Monthly');
+    expect(result.getByText('Remove unreadable cap value')).toBeTruthy();
+    await fireEvent.press(result.getByTestId('budget-request-clear-monthly'));
+    await waitFor(() => expect(result.getByTestId('budget-clear-monthly')).toBeTruthy());
+    expect(result.getByText('Remove this unreadable cap value?')).toBeTruthy();
+    expect(result.getByText(/does not remove a working cap/)).toBeTruthy();
+    expect(result.queryByText(/will have no monthly limit from this cap/)).toBeNull();
+    expect(result.getByText('Remove unreadable value')).toBeTruthy();
+    expect(result.getByText('Keep this value')).toBeTruthy();
+  });
+
+  it('qualifies an unknown-cadence negative row instead of claiming no cap', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [
+        { ...MONTHLY_CAP, id: 'b9', reset_interval: 'yearly', limit_usd: -5 },
+      ],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(result.getByText(/The reported cap amount is unavailable/)).toBeTruthy()
+    );
+    expect(result.queryByText(/No cap was reported at this interval/)).toBeNull();
+  });
+
+  it('qualifies a lifetime negative row instead of claiming no amount', async () => {
+    givenApi({
+      fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, reset_interval: null, limit_usd: -100 }],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(result.getByText(/no working cap can be confirmed here/)).toBeTruthy()
+    );
+  });
+});
+
+describe('blocked back during a pending editor operation', () => {
+  it('announces removing (not saving) while a cap removal is in flight', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    const deferred: { resolve?: (value: unknown) => void } = {};
+    (mockedOpenrouter.deleteWorkspaceBudget as jest.Mock).mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          deferred.resolve = resolve;
+        })
+    );
+    try {
+      givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+      const result = await openEditor('Monthly');
+      await fireEvent.press(result.getByTestId('budget-request-clear-monthly'));
+      await fireEvent.press(result.getByTestId('budget-clear-monthly'));
+      await waitFor(() =>
+        expect(result.getByLabelText('Keep cap').props.accessibilityState).toMatchObject({
+          disabled: true,
+        })
+      );
+      spy.mockClear();
+      const modal = findModalNode(result);
+      await act(async () => {
+        (modal?.props?.onRequestClose as (() => void) | undefined)?.();
+      });
+      expect(spy).toHaveBeenCalledWith('Removing the cap...');
+      expect(spy).not.toHaveBeenCalledWith('Saving the cap...');
+      expect(result.getByTestId('budget-clear-monthly')).toBeTruthy();
+    } finally {
+      deferred.resolve?.(undefined);
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('per-card budget retry labels', () => {
+  const SECOND = { ...WORKSPACE, id: 'w2', name: 'Storage', slug: 'storage' };
+
+  it('distinguishes two cards’ failed cap reads in the buttons rotor', async () => {
+    givenApi({
+      fetchWorkspaces: [WORKSPACE, SECOND],
+      fetchWorkspaceBudgets: [],
+    });
+    givenApiFailure(
+      'fetchWorkspaceBudgets',
+      new ApiError({ kind: 'server', message: 'Caps broke badly.' })
+    );
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result, 'w1');
+    await expandCard(result, 'w2');
+    await waitFor(() => expect(result.getAllByText('Caps broke badly.').length).toBeGreaterThan(0));
+    await waitFor(() => expect(result.getByLabelText('Retry caps for Storage')).toBeTruthy());
+    expect(result.getByLabelText('Retry caps for Production')).toBeTruthy();
+  });
+
+  it('names the card on a retained-caps refresh failure notice', async () => {
+    givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('$500.00')).toBeTruthy());
+    (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'server', message: 'Refresh broke badly.' })
+    );
+    await invalidateBudgets('w1');
+    await waitFor(() => expect(result.getByLabelText('Retry caps for Production')).toBeTruthy());
+  });
+});
+
+describe('observability flag consequences', () => {
+  it('states what broadcast and data-discount logging do, never a tautology', async () => {
+    givenApi({
+      fetchWorkspaces: [
+        {
+          ...WORKSPACE,
+          is_observability_broadcast_enabled: true,
+          is_data_discount_logging_enabled: false,
+        },
+      ],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() => expect(result.getByText('Observability broadcast')).toBeTruthy());
+    expect(result.getByText(/webhook destinations configured for broadcast/)).toBeTruthy();
+    expect(result.getByText(/no data-logging discount is recorded/)).toBeTruthy();
+    expect(result.queryByText(/observability broadcast is on for this workspace/)).toBeNull();
+    expect(result.queryByText(/data-discount logging is off for this workspace/)).toBeNull();
+  });
+});
+
+describe('0% sample rate with per-key logging scope', () => {
+  it('qualifies both 0% bodies when per-key ids are reported', async () => {
+    givenApi({
+      fetchWorkspaces: [
+        {
+          ...WORKSPACE,
+          is_observability_io_logging_enabled: true,
+          io_logging_sampling_rate: 0,
+          io_logging_api_key_ids: [7, 8],
+        },
+      ],
+    });
+    const result = await renderScreen(<WorkspacesScreen />);
+    await expandCard(result);
+    await waitFor(() =>
+      expect(result.getAllByText(/specific keys with their own logging scope/)).toHaveLength(2)
+    );
+    expect(result.getAllByText(/may still be stored/).length).toBeGreaterThanOrEqual(2);
+    expect(
+      result.queryByText(
+        /sample rate is 0%, so prompt and completion text is not stored for this workspace\. The Request screen/
+      )
+    ).toBeNull();
+    expect(
+      result.queryByText(
+        'At a 0% sample rate, no prompt or completion text is stored for this workspace, so logging stores nothing right now.'
+      )
+    ).toBeNull();
+  });
+});
+
+describe('editor dismissal animation retained target', () => {
+  it('keeps the monthly title/subtitle in the visible=false commit that starts dismissal', async () => {
+    const result = await openEditor('Monthly');
+    mockSheetRenders.length = 0;
+    await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
+    await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
+    const closing = mockSheetRenders.filter((render) => render.visible === false);
+    expect(closing.length).toBeGreaterThan(0);
+    const last = closing[closing.length - 1];
+    expect(last).toMatchObject({
+      title: 'Monthly cap',
+      subtitle: 'Production',
+      testID: 'budget-editor-monthly',
+    });
   });
 });

@@ -47,6 +47,7 @@ import {
   countGuardrailAssignments,
   guardrailMemberAssignmentsKey,
   isAmbiguousCreateFailure,
+  OVERVIEW_STAT_METRICS,
   queryKeys,
   settleOrPaused,
   simpleHash,
@@ -317,15 +318,19 @@ describe('useModel seed vs in-flight detail fetch', () => {
     // V1 lands first (served via initialData/placeholder while the detail
     // fetch is still in flight), then the pull-refresh V2: now the seed
     // effect — not initialData — must cancel the stale fetch and write.
+    // Fresh timestamps keep this pin about the cancel only: a stale seed
+    // now also invalidates (see the stale-seed test below), which would
+    // re-fire the mocked fetch and blur what this asserts.
+    const now = Date.now();
     await act(async () => {
       client.setQueryData(queryKeys.models(), [{ id: 'm_1', name: 'CatalogV1' }], {
-        updatedAt: 1_000_000,
+        updatedAt: now - 2_000,
       });
     });
     await flush();
     await act(async () => {
       client.setQueryData(queryKeys.models(), [{ id: 'm_1', name: 'CatalogV2' }], {
-        updatedAt: 2_000_000,
+        updatedAt: now - 1_000,
       });
     });
     await flush();
@@ -343,6 +348,70 @@ describe('useModel seed vs in-flight detail fetch', () => {
     });
     await flush();
     expect(result.current.data).toMatchObject({ name: 'CatalogV2' });
+    // A fresh seed needs no re-ask: the cancelled fetch is not replaced.
+    expect(mockedOpenrouter.fetchModel).toHaveBeenCalledTimes(1);
+  });
+
+  it('a stale catalog seed invalidates and re-asks exactly once, landing the newer record', async () => {
+    const firstFetch = deferred<never>();
+    let calls = 0;
+    mockedOpenrouter.fetchModel.mockImplementation(() => {
+      calls += 1;
+      return calls === 1
+        ? firstFetch.promise
+        : Promise.resolve({ id: 'm_1', name: 'DetailFresh' } as never);
+    });
+    const client = makeClient();
+    jest.spyOn(client, 'invalidateQueries');
+
+    const { result } = await renderHook(() => useModel('m_1'), { wrapper: wrapper(client) });
+    await flush();
+    expect(calls).toBe(1);
+
+    // A disk-restored catalog hydrating after the detail mounted: its
+    // preserved timestamp is hours old and the detail fetch is still in
+    // flight. The first arrival applies via `initialData` (the fetch
+    // still in flight will land fresh, so no re-ask yet)…
+    await act(async () => {
+      client.setQueryData(queryKeys.models(), [{ id: 'm_1', name: 'CatalogStale1' }], {
+        updatedAt: Date.now() - 2 * 60 * 60_000,
+      });
+    });
+    await flush();
+    await flush();
+    expect(calls).toBe(1);
+    expect(result.current.data).toMatchObject({ name: 'CatalogStale1' });
+
+    // …then a second, still-stale catalog write (newer timestamp than
+    // the seed, still past the 60-minute staleTime) reaches the seed
+    // effect, which cancels the in-flight fetch and writes the stale
+    // record — the cancel itself was the loss: without the invalidate
+    // nothing ever re-asks and the stale pricing strands.
+    await act(async () => {
+      client.setQueryData(queryKeys.models(), [{ id: 'm_1', name: 'CatalogStale2' }], {
+        updatedAt: Date.now() - 90 * 60_000,
+      });
+    });
+    await flush();
+    await flush();
+    await flush();
+
+    expect(calls).toBe(2);
+    expect(
+      invalidateCallsWith(client, queryKeys.model('m_1')).some((c) => c[0]?.exact === true)
+    ).toBe(true);
+    expect(result.current.data).toMatchObject({ name: 'DetailFresh' });
+
+    // The discarded first fetch resolving later cannot overwrite it, and
+    // no further fetch fires: the landed record is newer than the seed,
+    // so the seed guard stops any loop.
+    await act(async () => {
+      firstFetch.resolve({ id: 'm_1', name: 'DetailV0' } as never);
+    });
+    await flush();
+    await flush();
+    expect(result.current.data).toMatchObject({ name: 'DetailFresh' });
+    expect(calls).toBe(2);
   });
 });
 
@@ -375,6 +444,56 @@ describe('generation content retention', () => {
     ).toBeUndefined();
     expect(client.getQueryState(queryKeys.generationContent('gen-g2', EPOCH_BEFORE))).toBeDefined();
     expect(client.getQueryState(queryKeys.generationContent('gen-g3', EPOCH_BEFORE))).toBeDefined();
+  });
+
+  it('eviction never deletes an in-flight, still-observed sibling (its observer must not strand pending)', async () => {
+    const slowB = deferred<never>();
+    mockedOpenrouter.fetchGenerationContent.mockImplementation(((id: string) =>
+      id === 'gen-b1' ? slowB.promise : Promise.resolve({ id } as never)) as never);
+    const client = makeClient();
+    const now = Date.now();
+    // Settled siblings: C newest, D older — the ordinary eviction fodder.
+    client.setQueryData(
+      queryKeys.generationContent('gen-c1', EPOCH_BEFORE),
+      { id: 'gen-c1' },
+      { updatedAt: now - 1_000 }
+    );
+    client.setQueryData(
+      queryKeys.generationContent('gen-d1', EPOCH_BEFORE),
+      { id: 'gen-d1' },
+      { updatedAt: now - 2_000 }
+    );
+
+    // B mounts with its first fetch still in flight (dataUpdatedAt 0,
+    // one live observer) — the shape that used to sort last and be
+    // removed mid-flight by the next landing fetch.
+    const slow = await renderHook(() => useGenerationContent('gen-b1'), {
+      wrapper: wrapper(client),
+    });
+    await flush();
+    expect(slow.result.current.status).toBe('pending');
+
+    // A lands next; its eviction keeps the newest settled sibling (C),
+    // evicts D, and must leave the in-flight B alone.
+    await renderHook(() => useGenerationContent('gen-a1'), { wrapper: wrapper(client) });
+    await flush();
+    await flush();
+
+    expect(client.getQueryState(queryKeys.generationContent('gen-b1', EPOCH_BEFORE))).toBeDefined();
+    expect(
+      client.getQueryState(queryKeys.generationContent('gen-d1', EPOCH_BEFORE))
+    ).toBeUndefined();
+    expect(client.getQueryState(queryKeys.generationContent('gen-c1', EPOCH_BEFORE))).toBeDefined();
+
+    // B resolves into its still-registered query and notifies its
+    // observer — success, not a skeleton stranded pending forever.
+    await act(async () => {
+      slowB.resolve({ id: 'gen-b1' } as never);
+    });
+    await flush();
+    await flush();
+    expect(slow.result.current.status).toBe('success');
+    expect(slow.result.current.data).toMatchObject({ id: 'gen-b1' });
   });
 
   it('generation and generation-content gcTime is not below their staleTime', async () => {
@@ -871,6 +990,114 @@ describe('guardrail-id hardening', () => {
       expect(invalidateCallsWith(client, countsKey).length).toBeGreaterThan(0);
     }
   );
+});
+
+/* ------------------------------------ assignment delta guard -- */
+
+describe('assignment retry-after-commit delta guard', () => {
+  const countsKey = () => queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE);
+  const listKey = () => queryKeys.guardrailAssignments('management', 'gr_1', EPOCH_BEFORE);
+  const seededCounts = () => ({
+    byGuardrailId: Object.assign(Object.create(null), {
+      gr_1: { keyCount: 1, memberCount: 0 },
+    }),
+    keyCount: 1,
+    memberCount: 0,
+  });
+
+  it('a zero delta where the optimistic apply added a row invalidates counts instead of folding the zero', async () => {
+    // Client retry after commit: attempt 1 assigned h2 and its response
+    // was lost; attempt 2 changed nothing and reports 0 — while the
+    // pre-tap list proves one row was actually added here.
+    mockedOpenrouter.assignKeysToGuardrail.mockResolvedValue(0 as never);
+    const client = makeClient();
+    jest.spyOn(client, 'invalidateQueries');
+    client.setQueryData(countsKey(), seededCounts());
+    client.setQueryData(listKey(), {
+      data: [{ key_hash: 'h1' }],
+      totalCount: 1,
+    });
+
+    const { result } = await renderHook(() => useAssignKeys('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['h1', 'h2'] });
+    });
+    await flush();
+
+    // No zero fold leaves the chip understating the guardrail; the
+    // counts refetch is the correction.
+    expect(client.getQueryData(countsKey())).toEqual(seededCounts());
+    expect(invalidateCallsWith(client, countsKey()).length).toBeGreaterThan(0);
+  });
+
+  it('a delta matching the rows actually added still folds, with no counts invalidation', async () => {
+    mockedOpenrouter.assignKeysToGuardrail.mockResolvedValue(2 as never);
+    const client = makeClient();
+    jest.spyOn(client, 'invalidateQueries');
+    client.setQueryData(countsKey(), seededCounts());
+    client.setQueryData(listKey(), { data: [], totalCount: 0 });
+
+    const { result } = await renderHook(() => useAssignKeys('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['h1', 'h2'] });
+    });
+    await flush();
+
+    expect(client.getQueryData<{ keyCount: number }>(countsKey())?.keyCount).toBe(3);
+    expect(invalidateCallsWith(client, countsKey())).toHaveLength(0);
+  });
+
+  it('a genuine already-assigned zero (expected zero) still folds as zero', async () => {
+    mockedOpenrouter.assignKeysToGuardrail.mockResolvedValue(0 as never);
+    const client = makeClient();
+    jest.spyOn(client, 'invalidateQueries');
+    client.setQueryData(countsKey(), seededCounts());
+    client.setQueryData(listKey(), {
+      data: [{ key_hash: 'h1' }],
+      totalCount: 1,
+    });
+
+    const { result } = await renderHook(() => useAssignKeys('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['h1'] });
+    });
+    await flush();
+
+    expect(client.getQueryData(countsKey())).toEqual(seededCounts());
+    expect(invalidateCallsWith(client, countsKey())).toHaveLength(0);
+  });
+
+  it('a zero over non-empty ids with no cached list to measure against invalidates counts', async () => {
+    mockedOpenrouter.assignKeysToGuardrail.mockResolvedValue(0 as never);
+    const client = makeClient();
+    jest.spyOn(client, 'invalidateQueries');
+    client.setQueryData(countsKey(), seededCounts());
+
+    const { result } = await renderHook(() => useAssignKeys('management'), {
+      wrapper: wrapper(client),
+    });
+    await act(async () => {
+      await result.current.mutateAsync({ guardrailId: 'gr_1', ids: ['h1'] });
+    });
+    await flush();
+
+    expect(client.getQueryData(countsKey())).toEqual(seededCounts());
+    expect(invalidateCallsWith(client, countsKey()).length).toBeGreaterThan(0);
+  });
+});
+
+/* -------------------------------- overview tokens_total wire pin -- */
+
+describe('OVERVIEW_STAT_METRICS wire projection', () => {
+  it('requests tokens_total so a tokens_total-only account can populate the fallback', () => {
+    expect(OVERVIEW_STAT_METRICS).toContain('tokens_total');
+  });
 });
 
 /* ------------------------------------- refetchType-none settles -- */

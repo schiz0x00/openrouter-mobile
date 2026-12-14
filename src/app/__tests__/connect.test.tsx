@@ -1104,7 +1104,7 @@ describe('rejection path — a typo costs only a retry', () => {
     await fireEvent.press(result.getByLabelText('Connect'));
 
     await waitFor(() => expect(result.getByText('OpenRouter rejected that key.')).toBeTruthy());
-    expect(result.getByText(/create a new one/)).toBeTruthy();
+    expect(result.getByText(/create a new regular key/)).toBeTruthy();
     // The secret survives for correction: a typo is fixed, not retyped.
     expect(field.props.value).toBe(VALID_KEY);
     // Busy reset: Connect is enabled again for the retry/correction.
@@ -1158,7 +1158,7 @@ describe('rejection path — a typo costs only a retry', () => {
     expect(field.props.value).toBe('');
   });
 
-  it('retryable rejection offers Try again, which resubmits the same trimmed key', async () => {
+  it('retryable rejection leaves Connect as the single retry control, which resubmits the same trimmed key (#1)', async () => {
     const mockConnect = givenRejectingConnect(
       new ApiError({ kind: 'offline', message: 'You appear to be offline.' })
     );
@@ -1171,8 +1171,12 @@ describe('rejection path — a typo costs only a retry', () => {
     await waitFor(() => expect(result.getByText('You appear to be offline.')).toBeTruthy());
     expect(mockConnect).toHaveBeenCalledWith(VALID_KEY);
     expect(result.queryByLabelText('Clear the key and try another')).toBeNull();
+    // No second accent-filled primary under the error copy: ErrorState's
+    // `Try again` is gone — the Connect button above IS the retry control
+    // (the Settings account-card rule).
+    expect(result.queryByLabelText('Try again')).toBeNull();
 
-    await fireEvent.press(result.getByLabelText('Try again'));
+    await fireEvent.press(result.getByLabelText('Connect'));
     await waitFor(() => expect(mockConnect).toHaveBeenCalledTimes(2));
     expect(mockConnect).toHaveBeenLastCalledWith(VALID_KEY);
     // The field keeps what the user typed, and busy reset after the retry too.
@@ -1349,20 +1353,36 @@ describe('stable layout: reserved notice slots, card header, inline error (#0/#1
     // Empty state: the one-line hint already sits in the reserved slot, so
     // the off-pattern paste cannot push Connect down.
     const hint = result.getByText('The key is checked against OpenRouter before it is saved.');
-    // 18 × 3 lines scaled by the test window's fontScale (2).
-    expect(flatStyle(hint.parent as never).minHeight).toBe(108);
+    // The longest footer notice (133 chars) needs 3 lines at 360dp/1x; at
+    // the test window's fontScale (2) that is 6 scaled lines: 18 × 2 × 6.
+    // A fixed three-line reserve under-reserved it at raised scales (#6).
+    expect(flatStyle(hint.parent as never).minHeight).toBe(216);
 
     await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), 'sk-or-v1-short');
     const warning = result.getByText(/does not look like an OpenRouter key/);
-    expect(flatStyle(warning.parent as never).minHeight).toBe(108);
+    expect(flatStyle(warning.parent as never).minHeight).toBe(216);
   });
 
-  it('reserves two caption lines for the already-stored warning', async () => {
+  it('grows the footer slot to the measured line count when a wrap beats the estimate (#6)', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const hint = result.getByText('The key is checked against OpenRouter before it is saved.');
+    expect(flatStyle(hint.parent as never).minHeight).toBe(216);
+    // The real device reporting a 7-line wrap (360dp at a raised scale):
+    // the measured floor wins over the estimate, so the slot grows to the
+    // text instead of overflowing and shoving Connect down.
+    await fireEvent(hint, 'onTextLayout', {
+      nativeEvent: { lines: [{}, {}, {}, {}, {}, {}, {}] },
+    });
+    expect(flatStyle(hint.parent as never).minHeight).toBe(252); // 7 lines × 18 × fontScale 2
+  });
+
+  it('reserves the already-stored warning at its font-scale-aware wrapped height', async () => {
     const result = await renderScreen(<ConnectScreen />, { tier: 'regular' });
     const warning = result.getByText(
       'A key is already stored on this device — connecting another replaces it.'
     );
-    expect(flatStyle(warning.parent as never).minHeight).toBe(72); // 18 × 2 lines × fontScale 2
+    // 79 chars = 2 lines at 360dp/1x → 4 lines at fontScale 2: 18 × 2 × 4.
+    expect(flatStyle(warning.parent as never).minHeight).toBe(144);
   });
 
   it('gives the key-type header a gap, a two-line floor and a first-line-aligned pill', async () => {
@@ -1370,7 +1390,7 @@ describe('stable layout: reserved notice slots, card header, inline error (#0/#1
     const header = flatStyle(result.getByText('Regular inference key').parent as never);
     expect(header.gap).toBe(8);
     expect(header.alignItems).toBe('flex-start');
-    expect(header.minHeight).toBe(44); // bodyStrong 22 × 2 lines, both tiers
+    expect(header.minHeight).toBe(88); // bodyStrong 22 × 2 lines × fontScale 2, both tiers (#6)
 
     const pill = flatStyle(result.getByText('RECOMMENDED').parent as never);
     expect(pill.marginTop).toBe(2);
@@ -1455,7 +1475,11 @@ describe('Retry-After gate on Connect (#5)', () => {
         disabled: true,
       })
     );
-    expect(result.getByLabelText(/Try again in/)).toBeTruthy();
+    // The wait is carried on the single Connect control's hint (there is
+    // no second `Try again` button any more, #1).
+    await waitFor(() =>
+      expect(result.getByLabelText('Connect').props.accessibilityHint).toMatch(/Try again in/)
+    );
 
     // Editing the key does not clear the wait (or the error) away.
     await fireEvent.changeText(field, VALID_KEY + 'x');
@@ -1578,7 +1602,7 @@ describe('production-pass residuals: consequence, cards, clipboard, announcement
   const flatStyleOf = (node: { props: { style?: unknown } }) =>
     StyleSheet.flatten(node.props.style as never) as Record<string, number | string>;
 
-  it('renders the Management consequence as its own warning row in a reserved three-line slot', async () => {
+  it('renders the Management consequence as its own warning row in a font-scale-aware reserved slot', async () => {
     setSearchParams({ intent: 'management' });
     const result = await renderScreen(<ConnectScreen />, { tier: null });
     // The verdict stands alone now — the consequence is no longer a second
@@ -1590,8 +1614,25 @@ describe('production-pass residuals: consequence, cards, clipboard, announcement
       'A Management key can create, edit and delete every key. Add a spend limit and expiry before pasting it.'
     );
     expect(WARNING_COLORS).toContain(flattenedColor(consequence));
-    // 18 × 3 lines scaled by the test window's fontScale (2).
-    expect(flatStyleOf(consequence.parent as never).minHeight).toBe(108);
+    // 115 chars = 3 lines at 360dp/1x → 6 lines at the test fontScale (2):
+    // 18 × 2 × 6 (#6 — a fixed three-line reserve overflowed at 1.3x+).
+    expect(flatStyleOf(consequence.parent as never).minHeight).toBe(216);
+    expect(result.getByTestId('connect-management-consequence-slot')).toBeTruthy();
+  });
+
+  it('reserves no blank band for the consequence on the default regular path (#0)', async () => {
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    // Regular guidance: the slot is not rendered at all — no 54dp void
+    // between the verdict and PASTE A KEY on a first run.
+    expect(result.queryByTestId('connect-management-consequence-slot')).toBeNull();
+    expect(
+      result.queryByText(
+        'A Management key can create, edit and delete every key. Add a spend limit and expiry before pasting it.'
+      )
+    ).toBeNull();
+    // Tapping the Management row (below the field) is what brings it in.
+    await fireEvent.press(result.getByTestId('key-tier-management'));
+    expect(result.getByTestId('connect-management-consequence-slot')).toBeTruthy();
   });
 
   it('gives inactive key-type cards the elevated border and card elevation', async () => {
@@ -1757,6 +1798,153 @@ describe('production-pass residuals: consequence, cards, clipboard, announcement
     expect(result.getByLabelText('Connect').props.accessibilityState).toMatchObject({
       disabled: true,
     });
+  });
+
+  it('never promises saved/stored in the footer on ephemeral (web) storage (#2)', async () => {
+    const spy = jest.spyOn(vault, 'isEphemeralStorage').mockReturnValue(true);
+    try {
+      const result = await renderScreen(<ConnectScreen />, { tier: 'regular' });
+      // Empty-state footer hint, ephemeral form.
+      expect(
+        result.getByText(
+          'The key is checked against OpenRouter before it is held for this browsing session.'
+        )
+      ).toBeTruthy();
+      expect(result.queryByText(/before it is saved/)).toBeNull();
+
+      await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+      // Looks-valid footer line (and the same words the announcement uses).
+      expect(
+        result.getByText(
+          'Looks like an OpenRouter key. It will be verified before it is held for this browsing session.'
+        )
+      ).toBeTruthy();
+      expect(result.queryByText(/before it is stored/)).toBeNull();
+      expect(result.queryByText(/before it is saved/)).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces a probe rejection on native, where ErrorState never announces a first mount (#5)', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => undefined);
+    try {
+      givenRejectingConnect(
+        new ApiError({ kind: 'unauthorized', message: 'OpenRouter rejected that key.' })
+      );
+      const result = await renderScreen(<ConnectScreen />, { tier: null });
+      await fireEvent.changeText(result.getByLabelText('OpenRouter API key'), VALID_KEY);
+      announceSpy.mockClear();
+      await fireEvent.press(result.getByLabelText('Connect'));
+      await waitFor(() => expect(result.getByText('OpenRouter rejected that key.')).toBeTruthy());
+      expect(announceSpy).toHaveBeenCalledWith('OpenRouter rejected that key.');
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('submits the fully typed key after incremental typing bursts (#3)', async () => {
+    // `onConnect` now reads the candidate from the synchronous mirror, not
+    // the rendered state: a burst of changeText calls ending in a submit
+    // must hand the probe the final value, stripped, exactly once.
+    const mockConnect = givenConnect('regular');
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+    for (const prefix of ['s', 'sk-or-v1-alpha', 'sk-or-v1-alpha-key-1', VALID_KEY]) {
+      await fireEvent.changeText(field, prefix);
+    }
+    await fireEvent.press(result.getByLabelText('Connect'));
+    await waitFor(() => expect(mockConnect).toHaveBeenCalledTimes(1));
+    expect(mockConnect).toHaveBeenCalledWith(VALID_KEY);
+  });
+
+  it('retains a seeded Retry-After error in the store on mount, so other screens stay gated (#4)', async () => {
+    // Manual mount, as the clipboard-clear retention test above:
+    // renderScreen would reseed the store first.
+    const seededError = new ApiError({
+      kind: 'rate_limited',
+      message: 'Too many attempts. Wait before trying again.',
+      retryAfterMs: 60_000,
+    });
+    useCredentialStore.setState({
+      status: 'connected',
+      profile: { label: 'sk-or-v1-test…test', tier: 'regular', userId: 'user_1' },
+      hydrated: true,
+      epoch: 1,
+      error: seededError,
+      connect: REAL_CONNECT,
+    });
+    const result = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>
+            <ConnectScreen />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>
+    );
+
+    // Shown once here from the seeded local copy…
+    expect(result.getByText('Too many attempts. Wait before trying again.')).toBeTruthy();
+    // …but NOT cleared from the store: Settings' Re-verify gate reads the
+    // store error, and clearing it on mount let those surfaces probe
+    // inside the server-named window.
+    await act(async () => {});
+    expect(useCredentialStore.getState().error?.message).toBe(
+      'Too many attempts. Wait before trying again.'
+    );
+  });
+
+  it('caps Paste-button registration at SECRET_MAX_LENGTH for an oversized clipboard (#7)', async () => {
+    (rememberCopiedSecretSecondary as jest.Mock).mockClear();
+    const oversized = `sk-or-v1-${'a'.repeat(600)}`;
+    clipboard.getStringAsync.mockResolvedValue(oversized);
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+
+    await fireEvent.press(result.getByLabelText('Paste'));
+    await waitFor(() => expect(field.props.value).toBe(oversized.slice(0, 512)));
+    // Every registration from the paste path stayed within the cap — the
+    // whole 610-char clipboard document is never retained or hashed.
+    const registered = (rememberCopiedSecretSecondary as jest.Mock).mock.calls.map(
+      ([value]) => value as string
+    );
+    expect(registered.length).toBeGreaterThan(0);
+    expect(registered.every((value) => value.length <= 512)).toBe(true);
+    expect(registered).toContain(oversized.slice(0, 512));
+  });
+
+  it('compare-clears the first-pasted key on discard after a paste-then-edit (#8)', async () => {
+    const pasted = 'sk-or-v1-aaaaaaaaaaaaaaaa';
+    clipboard.getStringAsync.mockResolvedValue(pasted);
+    clipboard.setStringAsync.mockClear();
+    const result = await renderScreen(<ConnectScreen />, { tier: null });
+    const field = result.getByLabelText('OpenRouter API key');
+
+    await fireEvent.press(result.getByLabelText('Paste'));
+    await waitFor(() => expect(field.props.value).toBe(pasted));
+    // The canonical fix-a-typo edit: the field now holds B, but the system
+    // clipboard still holds the first-pasted A.
+    await fireEvent.changeText(field, `${pasted}x`);
+
+    await act(async () => {
+      mockBeforeRemoveHandler?.({
+        preventDefault: jest.fn(),
+        data: { action: undefined },
+      });
+    });
+    await waitFor(() => expect(result.getByText('Discard the pasted key?')).toBeTruthy());
+    await fireEvent.press(result.getByText('Discard'));
+    // Matching only the current field value (B) would miss and leave A
+    // pasteable; the first-pasted match blanks it.
+    await waitFor(() => expect(clipboard.setStringAsync).toHaveBeenCalledWith(''));
   });
 
   it('makes the Connected heading programmatically focusable on web (#12)', async () => {

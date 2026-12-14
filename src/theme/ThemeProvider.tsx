@@ -9,7 +9,7 @@ import React, {
   useState,
   useSyncExternalStore,
 } from 'react';
-import { AccessibilityInfo, Appearance, Platform } from 'react-native';
+import { AccessibilityInfo, Appearance, AppState, Platform } from 'react-native';
 
 import { withPreferenceTimeout } from '../lib/storage/preferences';
 import {
@@ -201,6 +201,20 @@ let storedPreference: ThemePreference | null = null;
 let preferenceSettled = Platform.OS === 'web';
 
 /**
+ * True while the stored preference is *unknown*: the last bounded read
+ * failed or timed out, so no answer — not even "nothing stored" — has
+ * landed yet. Distinct from `preferenceSettled`, which is also true after
+ * a failed read (the boot gate must release either way): this flag is
+ * what arms the foreground retry in the provider, exactly the
+ * `loadAppVisibility` contract (`null` = unknown, keep the fail-safe,
+ * retry on the next foreground instead of locking the fallback in for
+ * the session). Cleared by any successful read (a stored `null` counts:
+ * absent is a successful answer, `system`), by an explicit
+ * `setPreference`, and by the test reset.
+ */
+let preferenceReadFailed = false;
+
+/**
  * Stamped by every explicit `setPreference`. A preference read that started
  * before the stamp must not overwrite the user's choice when it lands: the
  * native boot deadline can release the children while the read is still
@@ -223,6 +237,10 @@ let userPreferenceGeneration = 0;
  * the wipe reported the theme reset. Chaining makes the last-requested
  * write land last; the Delete-all reset goes through this same
  * `setPreference`, so it is ordered behind any earlier in-flight write.
+ * The tail waits on each write's raw native op, not its 5s caller-facing
+ * race (the `preferences.ts` vault split in `setPreference` below), so a
+ * slow-but-landing write cannot be overtaken — and a never-settling one
+ * wedges only this chain while `persistFailed` still reports at 5s.
  */
 let themeWriteChain: Promise<void> = Promise.resolve();
 
@@ -243,20 +261,53 @@ export let pendingThemePreference: ThemePreference | null = null;
  * key — on slow cold storage a duplicate read delayed the first frame past
  * the root boot gate that had already awaited this read.
  */
+/**
+ * One deadline-bounded read of the stored preference — the `5s`
+ * `withPreferenceTimeout` race `preferences.ts` puts on the visibility
+ * read and this file already puts on theme writes. The native call is
+ * issued synchronously (guarded, so a synchronous throw becomes the
+ * seeded rejection rather than escaping) to preserve the import-time
+ * read's call timing; the race is what bounds it. A timeout rejects
+ * exactly like a native failure, and the abandoned call's late settle
+ * is caught-and-dropped inside `withPreferenceTimeout`.
+ */
+function boundedThemePreferenceRead(): Promise<string | null> {
+  let operation: Promise<string | null>;
+  try {
+    operation = AsyncStorage.getItem(THEME_STORAGE_KEY);
+  } catch (err) {
+    operation = Promise.reject(err);
+  }
+  return withPreferenceTimeout(operation);
+}
+
 function startThemePreferenceRead(): Promise<void> {
   if (Platform.OS === 'web') return Promise.resolve();
   const generationAtReadStart = userPreferenceGeneration;
-  return AsyncStorage.getItem(THEME_STORAGE_KEY)
+  return boundedThemePreferenceRead()
     .then((stored) => {
       // The user chose a preference while this read was in flight (see
       // `userPreferenceGeneration`): the cached value they set wins and this
       // stale answer is dropped, not folded into the cache.
-      if (generationAtReadStart === userPreferenceGeneration && isThemePreference(stored)) {
-        storedPreference = stored;
+      if (generationAtReadStart === userPreferenceGeneration) {
+        // Any landed answer — a value, or `null` for "nothing stored" —
+        // settles the unknown state; only a failed/timed-out read arms
+        // the foreground retry.
+        preferenceReadFailed = false;
+        if (isThemePreference(stored)) {
+          storedPreference = stored;
+        }
       }
     })
     .catch(() => {
-      // A missing or unreadable preference simply falls back to `system`.
+      // A missing or unreadable preference simply falls back to `system`
+      // for now — but as *unknown*, not as a settled absence: the
+      // provider retries the read on the next foreground (below) rather
+      // than leaving a deadline-released session in the `system`
+      // palette for the whole session.
+      if (generationAtReadStart === userPreferenceGeneration) {
+        preferenceReadFailed = true;
+      }
     })
     .finally(() => {
       preferenceSettled = true;
@@ -301,6 +352,7 @@ function lazyThemePreferenceRead(): Promise<void> {
 export function resetStoredThemePreferenceForTests(): void {
   storedPreference = null;
   preferenceSettled = false;
+  preferenceReadFailed = false;
   // Invalidate any read still in flight from before the reset (its answer
   // must not land in the freshly cleared cache), and drop any write chain a
   // prior test left pending behind a deferred mock — production never
@@ -355,13 +407,14 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
       if (!cancelled) setHydrated(true);
     }, BOOT_DEADLINE_MS);
     // Consume the import-time read on native instead of issuing a second
-    // concurrent getItem; web does its post-hydration fresh read.
-    const read: Promise<ThemePreference | null> =
-      Platform.OS === 'web'
-        ? AsyncStorage.getItem(THEME_STORAGE_KEY).then((stored) =>
-            isThemePreference(stored) ? stored : null
-          )
-        : themePreferenceReady.then(() => storedPreference);
+    // concurrent getItem; web does its post-hydration fresh read. Both
+    // reads are deadline-bounded (`boundedThemePreferenceRead`): web has
+    // no boot deadline and its async apply is normal hydration, but a
+    // wedged web `getItem` was just as unbounded as the native one.
+    const isWebRead = Platform.OS === 'web';
+    const read: Promise<ThemePreference | null> = isWebRead
+      ? boundedThemePreferenceRead().then((stored) => (isThemePreference(stored) ? stored : null))
+      : themePreferenceReady.then(() => storedPreference);
     read
       .then((stored) => {
         // A choice made while this read was in flight supersedes its answer
@@ -374,13 +427,25 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         // the flag even for a mount that unmounted mid-read, and the cache
         // it settles must already hold this read's answer (mirroring the
         // import-time promise, which has no cancellation to consider).
+        // A landed web read also clears the unknown flag (native's landed
+        // import read already cleared it in `startThemePreferenceRead` —
+        // clearing it again here would wrongly disarm that read's
+        // timed-out retry, whose `storedPreference` is likewise `null`).
+        if (isWebRead && !superseded) preferenceReadFailed = false;
         if (stored && !superseded) storedPreference = stored;
         if (cancelled) return;
         if (stored && !superseded) setPreferenceState(stored);
         setHydrated(true);
       })
       .catch(() => {
-        // A missing or unreadable preference simply falls back to `system`.
+        // A missing, unreadable or timed-out preference simply falls
+        // back to `system` for now — as *unknown* on web too (native's
+        // import read records that itself; its ready promise never
+        // rejects, so this arm is web-only in practice). The
+        // foreground retry below re-reads it.
+        if (isWebRead && generationAtMount === userPreferenceGeneration) {
+          preferenceReadFailed = true;
+        }
         if (!cancelled) setHydrated(true);
       })
       .finally(() => {
@@ -390,6 +455,76 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
       clearTimeout(deadlineTimer);
+    };
+  }, []);
+
+  // Foreground retry for a failed/timed-out preference read (the
+  // `loadAppVisibility` contract: `null` read = unknown, retry on the
+  // next foreground). The boot deadline cures the splash, but a read
+  // that timed out at its 5s bound has no answer left to land — without
+  // this, a deadline-released session stays in the `system` palette
+  // all session. A retry that lands applies the stored choice: that
+  // one late correction is deliberate (the user's stored preference
+  // beats a session-long wrong palette), and a read that merely lands
+  // slowly *inside* its bound still late-applies through the mount
+  // effect above, foreground or not. The retry is generation-guarded
+  // like every other read — an explicit choice made while it is in
+  // flight (which also clears `preferenceReadFailed`, so later
+  // foregrounds no-op) wins — and deduped while in flight. Native
+  // listens to `AppState`; web to `visibilitychange`, the same pair
+  // `useTabWarm`'s app-active store uses, without importing that hook
+  // (and its router-stack dependencies) into the theme layer.
+  useEffect(() => {
+    let cancelled = false;
+    let retryInFlight = false;
+    const retry = () => {
+      if (cancelled || retryInFlight || !preferenceReadFailed) return;
+      retryInFlight = true;
+      const generationAtRetryStart = userPreferenceGeneration;
+      boundedThemePreferenceRead()
+        .then((stored) => {
+          if (generationAtRetryStart !== userPreferenceGeneration) return;
+          preferenceReadFailed = false;
+          if (isThemePreference(stored)) {
+            storedPreference = stored;
+            if (!cancelled) setPreferenceState(stored);
+          }
+        })
+        .catch(() => {
+          if (generationAtRetryStart === userPreferenceGeneration) {
+            preferenceReadFailed = true;
+          }
+        })
+        .finally(() => {
+          retryInFlight = false;
+        });
+    };
+    let subscription: { remove: () => void } | null = null;
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined' || !document.hidden) retry();
+    };
+    try {
+      if (Platform.OS === 'web') {
+        if (typeof document !== 'undefined') {
+          document.addEventListener('visibilitychange', onVisibilityChange);
+        }
+      } else {
+        subscription = AppState.addEventListener('change', (state) => {
+          if (state === 'active') retry();
+        });
+      }
+    } catch {
+      // Partial fakes without AppState/document listeners keep the
+      // read-only value instead of crashing the provider mount (the
+      // bold-text subscription precedent below).
+      subscription = null;
+    }
+    return () => {
+      cancelled = true;
+      subscription?.remove();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   }, []);
 
@@ -452,11 +587,24 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     // Stamp first: any preference read still in flight is stale from here
     // on and must not be applied over this choice when it lands.
     userPreferenceGeneration += 1;
+    // The explicit choice also settles the unknown state: whatever a
+    // failed read could not tell us, the write chain below is now the
+    // only persistence question (reported via `persistFailed`), so the
+    // foreground retry must not fire — or overwrite this choice — later.
+    preferenceReadFailed = false;
     setPreferenceState(next);
     storedPreference = next === 'system' ? null : next;
     // Serialise behind every earlier theme write (see `themeWriteChain`):
     // rapid toggles apply in request order, and the Delete-all reset to
     // `system` can never be overtaken by a slow pre-wipe `setItem`.
+    // This write's raw native op, pre-swallowed, captured when its callback
+    // runs (the `preferences.ts` `saveAppVisibility` vault split): the chain
+    // tail below waits on it — never on the 5s caller-facing race inside
+    // `run` — so a slow-but-landing `setItem` cannot land after the queued
+    // reset `removeItem` behind it. `rawLanded` records whether that raw op
+    // actually landed, read by the catch after the race has fired.
+    let rawSettled: Promise<void> = Promise.resolve();
+    let rawLanded = false;
     const run = themeWriteChain.then(async () => {
       // Post-wipe suppression (see `lib/storage/storageWriteSuppression`):
       // a write queued or in flight when a wipe begins must not land after
@@ -475,17 +623,37 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         setPersistFailed(true);
         return;
       }
+      // The raw native op (`invokeNative`-equivalent: a synchronous throw
+      // becomes a rejection rather than escaping the callback), captured
+      // before the race so both `rawSettled` and the deadline below can
+      // tail the same promise.
+      let raw: Promise<void>;
       try {
-        // Deadline-bounded with the same 5s race `preferences.ts` puts on
-        // the visibility preference: without it one wedged `setItem`
-        // would pin `themeWriteChain` — and every later toggle behind
-        // it — for the whole session. A timeout lands in the catch
-        // below, exactly like a rejection.
-        if (next === 'system') {
-          await withPreferenceTimeout(AsyncStorage.removeItem(THEME_STORAGE_KEY));
-        } else {
-          await withPreferenceTimeout(AsyncStorage.setItem(THEME_STORAGE_KEY, next));
+        raw =
+          next === 'system'
+            ? AsyncStorage.removeItem(THEME_STORAGE_KEY)
+            : AsyncStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch (err) {
+        raw = Promise.reject(err);
+      }
+      rawSettled = raw.then(
+        () => {
+          rawLanded = true;
+        },
+        () => {
+          rawLanded = false;
         }
+      );
+      try {
+        // Caller-facing deadline only, with the same 5s race
+        // `preferences.ts` puts on the visibility preference: it bounds
+        // when `persistFailed` below reports (at 5s, timeout exactly like
+        // a rejection), never when the chain may advance — the tail waits
+        // on `rawSettled`, so a wedged `setItem` holds `themeWriteChain`
+        // (and every later toggle behind it) until it settles, by design:
+        // advancing on the race is how a slow pre-wipe `setItem` landed
+        // after the queued reset `removeItem` and resurrected the key.
+        await withPreferenceTimeout(raw);
         // Serialised chain: a landing write supersedes every earlier
         // unpersisted choice, so pending clears unconditionally — a
         // later callback has not run yet, so nothing newer can be lost.
@@ -502,14 +670,40 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         // serialising — and the next success clears the flag.
         pendingThemePreference = next;
         setPersistFailed(true);
+        // The race may have fired while the raw op is still in flight
+        // (or never settles): reporting above is already bounded at 5s,
+        // but the conclusion is not final until the native op itself
+        // settles. If it lands late, the choice *did* persist — clear the
+        // pending record (only if it is still this write's) and the flag
+        // it set. A never-settling op holds this callback — and with it
+        // the chain tail — exactly as the vault split intends.
+        await rawSettled;
+        if (rawLanded) {
+          if (pendingThemePreference === next) pendingThemePreference = null;
+          setPersistFailed(false);
+        }
       }
     });
     // The chain must never reject: one failed write would otherwise poison
-    // every later toggle.
-    themeWriteChain = run.then(
-      () => undefined,
-      () => undefined
-    );
+    // every later toggle. And its tail waits on this write's raw native op
+    // (`rawSettled`, read when the continuation runs — by which point the
+    // callback above has captured it; a suppressed write leaves it
+    // resolved), never on the caller-facing race inside `run`: the race
+    // only bounds `persistFailed` reporting, so a slow-but-landing write
+    // holds the chain until it has actually landed and cannot be
+    // overtaken by the next queued write.
+    themeWriteChain = run
+      .then(
+        () => undefined,
+        () => undefined
+      )
+      .then(async () => {
+        try {
+          await rawSettled;
+        } catch {
+          /* `rawSettled` arrives pre-swallowed; this guards a racing write */
+        }
+      });
   }, []);
 
   // Flush-on-lift (see `storageWriteSuppression`): a choice made while

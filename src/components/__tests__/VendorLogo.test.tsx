@@ -20,7 +20,7 @@ import { act, fireEvent } from '@testing-library/react-native';
 import React, { useState } from 'react';
 import { Platform, Pressable, Text as RNText } from 'react-native';
 
-import { useProviderIcons, useProviderIconsUpdatedAt } from '../../hooks/queries';
+import { useProviderIconsWithMeta } from '../../hooks/queries';
 import { clearVendorLogoCaches, vendorLogoCandidates } from '../../lib/catalog/vendorLogos';
 import { useTheme, useThemePreference } from '../../theme/ThemeProvider';
 import { themes } from '../../theme/tokens';
@@ -31,10 +31,9 @@ import { VendorLogo } from '../VendorLogo';
 // logo handed an `icons` map must never call them. The fallback tests
 // re-arm them explicitly.
 jest.mock('../../hooks/queries', () => ({
-  useProviderIcons: jest.fn(() => {
+  useProviderIconsWithMeta: jest.fn(() => {
     throw new Error('VendorLogo subscribed despite a provided icons map');
   }),
-  useProviderIconsUpdatedAt: jest.fn(() => 0),
 }));
 
 // Count candidate lookups so the memoised core's bail-out is observable:
@@ -48,9 +47,8 @@ jest.mock('../../lib/catalog/vendorLogos', () => {
   };
 });
 
-const mockedUseProviderIcons = useProviderIcons as jest.MockedFunction<typeof useProviderIcons>;
-const mockedUseProviderIconsUpdatedAt = useProviderIconsUpdatedAt as jest.MockedFunction<
-  typeof useProviderIconsUpdatedAt
+const mockedUseProviderIconsWithMeta = useProviderIconsWithMeta as jest.MockedFunction<
+  typeof useProviderIconsWithMeta
 >;
 const mockedVendorLogoCandidates = vendorLogoCandidates as jest.MockedFunction<
   typeof vendorLogoCandidates
@@ -156,10 +154,9 @@ function LogoHarness({
 }
 
 beforeEach(() => {
-  mockedUseProviderIcons.mockImplementation(() => {
+  mockedUseProviderIconsWithMeta.mockImplementation(() => {
     throw new Error('VendorLogo subscribed despite a provided icons map');
   });
-  mockedUseProviderIconsUpdatedAt.mockImplementation(() => 0);
 });
 
 afterEach(() => {
@@ -172,8 +169,7 @@ describe('VendorLogo with a hoisted icons map', () => {
     // initials shown is itself the proof; assert the call count too.
     const result = await renderScreen(<VendorLogo vendor="zzz-unknown" icons={{}} />);
 
-    expect(mockedUseProviderIcons).not.toHaveBeenCalled();
-    expect(mockedUseProviderIconsUpdatedAt).not.toHaveBeenCalled();
+    expect(mockedUseProviderIconsWithMeta).not.toHaveBeenCalled();
     expect(result.getByText('ZU', { includeHiddenElements: true })).toBeTruthy();
   });
 
@@ -360,14 +356,17 @@ describe('VendorLogo with a hoisted icons map', () => {
 
 describe('VendorLogo without a hoisted map', () => {
   it('falls back to subscribing internally for non-list uses', async () => {
-    mockedUseProviderIcons.mockImplementation(() => ({}));
+    mockedUseProviderIconsWithMeta.mockImplementation(() => ({
+      icons: {},
+      dataUpdatedAt: 0,
+      error: null,
+    }));
     const result = await renderScreen(<VendorLogo vendor="zzz-unknown" />);
 
-    expect(mockedUseProviderIcons).toHaveBeenCalledTimes(1);
-    // The fallback also subscribes to the read's success stamp, so its
-    // `retryKey` recovers on a successful refetch (pinned below) — and a
-    // hoisted-map logo never reaches either subscription (pinned above).
-    expect(mockedUseProviderIconsUpdatedAt).toHaveBeenCalled();
+    // One subscription carries both the map and its success stamp, so the
+    // fallback's `retryKey` recovers on a successful refetch (pinned
+    // below) — and a hoisted-map logo never reaches it (pinned above).
+    expect(mockedUseProviderIconsWithMeta).toHaveBeenCalledTimes(1);
     expect(result.getByText('ZU', { includeHiddenElements: true })).toBeTruthy();
   });
 
@@ -375,10 +374,11 @@ describe('VendorLogo without a hoisted map', () => {
     const TABLE_URI = 'https://openrouter.ai/images/icons/OpenAI.svg';
     const LIST_URI = 'https://openrouter.ai/images/icons/ChainOpenAI.svg';
     const stamp = { value: 0 };
-    mockedUseProviderIcons.mockImplementation(() => ({
-      openai: '/images/icons/ChainOpenAI.svg',
+    mockedUseProviderIconsWithMeta.mockImplementation(() => ({
+      icons: { openai: '/images/icons/ChainOpenAI.svg' },
+      dataUpdatedAt: stamp.value,
+      error: null,
     }));
-    mockedUseProviderIconsUpdatedAt.mockImplementation(() => stamp.value);
 
     // The subscribing path: no `icons`, no `retryKey` from the caller —
     // `VendorLogoSubscribed` must supply the stamp itself. Bumping it
@@ -410,7 +410,7 @@ describe('VendorLogo without a hoisted map', () => {
     await act(async () => {
       await fireEvent(result.getByLabelText('bump-stamp'), 'press');
     });
-    expect(mockedUseProviderIconsUpdatedAt).toHaveBeenCalled();
+    expect(mockedUseProviderIconsWithMeta).toHaveBeenCalled();
     expect(imageWithKey(result, TABLE_URI)).toBeTruthy();
     expect(imageWithKey(result, LIST_URI)).toBeUndefined();
   });

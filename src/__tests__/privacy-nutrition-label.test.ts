@@ -89,9 +89,9 @@ describe('privacy nutrition label — storage table', () => {
     // And `false` really means removal, not a stored 'visible' literal:
     // saveAppVisibility(false) removes the persisted key.
     const preferences = read('../lib/storage/preferences.ts');
-    expect(preferences).toContain(
-      'invokeNative(() => AsyncStorage.removeItem(APP_VISIBILITY_KEY))'
-    );
+    // The false branch of saveAppVisibility's invokeNative write removes
+    // the key (the true branch stores the literal 'hidden', pinned above).
+    expect(preferences).toContain('AsyncStorage.removeItem(APP_VISIBILITY_KEY)');
   });
 });
 
@@ -114,7 +114,9 @@ describe('privacy nutrition label — image-proxy disclosures', () => {
         .length - 1;
     expect(widened).toBe(3);
     const rejected =
-      normalized.split('literal-IP, localhost and metadata-host targets are rejected').length - 1;
+      normalized.split(
+        'literal-IP (including non-canonical spellings a WHATWG fetcher would normalise to one), localhost and metadata-host targets are rejected'
+      ).length - 1;
     expect(rejected).toBe(3);
   });
 

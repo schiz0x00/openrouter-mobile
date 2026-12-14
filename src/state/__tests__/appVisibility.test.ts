@@ -69,7 +69,6 @@ beforeEach(() => {
     hydrated: false,
     saveFailed: false,
     saveFailedOrigin: null,
-    hasToggled: false,
     readFailed: false,
   });
   setAppVisibility(false);
@@ -173,6 +172,11 @@ describe('appVisibility store hydration', () => {
     );
 
     const hydrating = useAppVisibilityStore.getState().hydrate();
+    // Let the read reach `getItem` before flipping: `loadAppVisibility`
+    // first drains the preference write queue (an awaited, settled tail),
+    // so the native read is reached a microtask/macrotask later, not
+    // synchronously inside `hydrate()`.
+    await new Promise((r) => setTimeout(r, 0));
     useAppVisibilityStore.getState().setHidden(true);
     releaseRead(null);
     await hydrating;
@@ -246,6 +250,118 @@ describe('appVisibility save failures are surfaced, not swallowed', () => {
     useAppVisibilityStore.getState().setHidden(false);
     await flushSave();
     expect(useAppVisibilityStore.getState()).toMatchObject({ hidden: false, saveFailed: false });
+  });
+
+  // The read-back that confirms a toggle runs outside `saveAppVisibility`'s
+  // write queue, so a superseded verification can observe intermediate disk
+  // state. Capture every read-back instead of serving the live store: the
+  // test then decides, per read, the snapshot that generation observed.
+  function captureReadBacks(): ((value: string | null) => void)[] {
+    const resolvers: ((value: string | null) => void)[] = [];
+    storageMock.getItem.mockImplementation(
+      () =>
+        new Promise<string | null>((resolve) => {
+          resolvers.push(resolve);
+        })
+    );
+    return resolvers;
+  }
+
+  /** Holds the first `setItem` in flight so all three toggles land first. */
+  function holdFirstWrite(): () => void {
+    let release!: () => void;
+    storageMock.setItem.mockImplementationOnce(async (k: string, v: string) => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      storageMock.__store.set(k, v);
+    });
+    return () => release();
+  }
+
+  // Resolves read-backs newest-first, flushing between each: the newest is
+  // the current generation and observes the final disk state passed for
+  // it; every older (superseded) read observes `supersededValue`. Under the
+  // old value guard (`get().hidden === hidden`) an ABA first toggle passes
+  // the guard when its read settles (the store is back at its value), so
+  // its snapshot is applied last — these two tests fail there and pass
+  // under the generation guard, which discards superseded verifications
+  // outright (in the happy path the superseded reads never even happen).
+  async function resolveReadBacksNewestFirst(
+    resolvers: ((value: string | null) => void)[],
+    currentValue: string | null,
+    supersededValue: string | null
+  ): Promise<void> {
+    for (let i = resolvers.length - 1; i >= 0; i -= 1) {
+      const resolveReadBack = resolvers[i];
+      resolveReadBack?.(i === resolvers.length - 1 ? currentValue : supersededValue);
+      await flushSave();
+    }
+  }
+
+  it('ABA triple-toggle: a superseded read-back observing the intermediate disk state cannot stamp a false save failure', async () => {
+    const readResolvers = captureReadBacks();
+    const releaseFirstWrite = holdFirstWrite();
+
+    const { setHidden } = useAppVisibilityStore.getState();
+    setHidden(true);
+    setHidden(false);
+    setHidden(true);
+    expect(useAppVisibilityStore.getState().hidden).toBe(true);
+
+    // All three writes land in request order (the preference chain):
+    // 'hidden' → removed → 'hidden'. The current generation's read-back
+    // observes the final 'hidden'; a superseded read that ran while the
+    // middle removeItem had landed but the last setItem had not observes
+    // the intermediate empty store (`null` from `getItem`).
+    // Let the serialised chain reach the held first write (its callback
+    // runs on a microtask after `saveAppVisibility` returns) so the
+    // release below is armed.
+    await flushSave();
+    releaseFirstWrite();
+    await flushSave();
+    await flushSave();
+    await resolveReadBacksNewestFirst(readResolvers, 'hidden', null);
+
+    expect(useAppVisibilityStore.getState()).toMatchObject({
+      hidden: true,
+      hydrated: true,
+      saveFailed: false,
+    });
+    expect(storageMock.__store.get(APP_VISIBILITY_KEY)).toBe('hidden');
+  });
+
+  it('ABA triple-toggle: a superseded success read-back cannot mask the failed save of the current generation', async () => {
+    const readResolvers = captureReadBacks();
+    const releaseFirstWrite = holdFirstWrite();
+    // The third toggle's write is the one that fails (swallowed by
+    // `saveAppVisibility`); its read-back observes the empty store the
+    // middle removeItem left behind.
+    storageMock.setItem.mockRejectedValueOnce(new Error('disk full'));
+
+    const { setHidden } = useAppVisibilityStore.getState();
+    setHidden(true);
+    setHidden(false);
+    setHidden(true);
+
+    // Let the serialised chain reach the held first write before releasing
+    // it (see the happy-path ABA test above).
+    await flushSave();
+    releaseFirstWrite();
+    await flushSave();
+    await flushSave();
+    // Current generation observes `null` (disk empty, its write failed) →
+    // a real failure for the choice now on screen. A superseded read
+    // observes the 'hidden' its own write landed before the removeItem →
+    // a success that must not clear the current failure.
+    await resolveReadBacksNewestFirst(readResolvers, null, 'hidden');
+
+    expect(useAppVisibilityStore.getState()).toMatchObject({
+      hidden: true,
+      hydrated: true,
+      saveFailed: true,
+      saveFailedOrigin: 'user',
+    });
   });
 });
 
@@ -377,27 +493,32 @@ describe('useAppVisibilitySection failure truth and announcement', () => {
     }
   });
 
-  it('arms hasToggled synchronously on a user toggle, never on a reset', async () => {
+  it('a reset applies synchronously like a toggle, with no slot-arming flag to set', async () => {
     const { result } = await renderHook(() => useAppVisibilitySection());
-    expect(result.current.hasToggled).toBe(false);
 
-    // A programmatic reset applies the value but is not a Settings toggle:
-    // it must not arm the caption-slot reservation (or the announcement).
+    // A programmatic reset applies the value (and the client header with
+    // it) in the same synchronous step as a user toggle. There is no
+    // `hasToggled`-style arming flag any more: Settings reserves the
+    // save-failure caption slot from first paint, so neither origin has
+    // anything to arm — the reservation is simply always there.
     await act(async () => {
       result.current.setHidden(true, { origin: 'reset' });
     });
-    expect(result.current.hasToggled).toBe(false);
+    expect(result.current.hidden).toBe(true);
+    expect(useAppVisibilityStore.getState()).not.toHaveProperty('hasToggled');
     await act(async () => {
       await flushSave();
     });
-    expect(result.current).toMatchObject({ saveFailed: false, hasToggled: false });
+    expect(result.current).toMatchObject({ saveFailed: false });
+    expect(storageMock.__store.get(APP_VISIBILITY_KEY)).toBe('hidden');
 
-    // The user's own toggle (the one-argument call the switch makes) arms
-    // it in the same synchronous step, before any save settles.
+    // The user's own toggle (the one-argument call the switch makes)
+    // behaves the same way, before any save settles.
     await act(async () => {
       result.current.setHidden(false);
     });
-    expect(result.current.hasToggled).toBe(true);
+    expect(result.current.hidden).toBe(false);
+    expect(useAppVisibilityStore.getState()).not.toHaveProperty('hasToggled');
   });
 
   it('keeps a reset-origin save failure truthful but never announces it', async () => {
@@ -420,7 +541,6 @@ describe('useAppVisibilitySection failure truth and announcement', () => {
       expect(result.current).toMatchObject({
         saveFailed: true,
         saveFailedOrigin: 'reset',
-        hasToggled: false,
       });
       expect(saveFailedAnnouncements(spy)).toBe(0);
     } finally {

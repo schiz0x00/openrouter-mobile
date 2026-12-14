@@ -45,8 +45,8 @@ import TabsLayout from '../_layout';
 import WebTabsLayout from '../_layout.web';
 /* eslint-enable import/no-duplicates */
 import { ThemeProvider, useTheme } from '@/theme/ThemeProvider';
-import { Spacing, type Theme } from '@/theme/tokens';
-import { renderScreen } from '@/testing/screen';
+import { Spacing, darkTheme, lightTheme, type Theme } from '@/theme/tokens';
+import { contrastRatio, renderScreen } from '@/testing/screen';
 
 interface CapturedNativeTabsProps {
   labelVisibilityMode?: string;
@@ -54,6 +54,10 @@ interface CapturedNativeTabsProps {
   indicatorColor?: string;
   tintColor?: string;
   iconColor?: { default?: string; selected?: string } | string;
+  labelStyle?: {
+    default?: { color?: string };
+    selected?: { color?: string };
+  };
 }
 
 interface CapturedTabListProps {
@@ -324,6 +328,51 @@ describe('native tab layout', () => {
       default: theme.colors.tabIconInactive,
       selected: theme.colors.accent,
     });
+    // The selected label sits on the indicator pill on Android, so in
+    // light it is `accentPressed`, not `accent` (4.24:1 on the fill, under
+    // AA for the 11pt micro label). Dark keeps `accent` (11.97:1 there).
+    expect(props.labelStyle?.selected?.color).toBe(
+      theme.name === 'light' ? theme.colors.accentPressed : theme.colors.accent
+    );
+    expect(props.labelStyle?.default?.color).toBe(theme.colors.tabIconInactive);
+  });
+
+  it('sets the selected label at text contrast on the indicator in both themes', async () => {
+    // Token-level pin for the pairing the Android indicator creates: the
+    // label colour the layout chooses must clear AA (4.5:1) on
+    // `tabIndicatorActive` — not merely the 3:1 graphical floor the
+    // selected *icon* is held to. `accent` fails that in light (4.24:1,
+    // the `accentMuted` trap the same fill duplicates), which is exactly
+    // why the Android-light label uses `accentPressed` (6.08:1).
+    expect(
+      contrastRatio(lightTheme.colors.accentPressed, lightTheme.colors.tabIndicatorActive)
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(darkTheme.colors.accentPressed, darkTheme.colors.tabIndicatorActive)
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrastRatio(lightTheme.colors.accent, lightTheme.colors.tabIndicatorActive)
+    ).toBeLessThan(4.5);
+
+    // iOS has no indicator pill — its selected label sits on the bar
+    // surface, where `accent` already clears AA — so iOS keeps `accent`
+    // in either theme; only Android-light switches.
+    setPlatformOS('ios');
+    const spy = mockFontScale(1);
+    try {
+      await renderScreen(
+        <>
+          <ThemeProbe />
+          <TabsLayout />
+        </>
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    const theme = capturedTheme;
+    const props = capture().nativeTabsProps;
+    if (!theme || !props) throw new Error('tab layout did not render under a theme');
+    expect(props.labelStyle?.selected?.color).toBe(theme.colors.accent);
   });
 
   it('falls back to selected-only labels on Android above a 1.3x font scale', async () => {
@@ -563,6 +612,20 @@ describe('web tab layout', () => {
     expect(barStyle.backgroundColor).toBe(theme.colors.surface);
     expect(barStyle.borderColor).toBe(theme.colors.borderElevated);
     expect(barStyle.borderWidth).toBe(theme.hairline);
+  });
+
+  it('suppresses the classic scrollbar on the overflowing pill bar', async () => {
+    // The bar is the app's only horizontally scrolling chrome, fixed at
+    // 52px: a desktop browser's classic scrollbar inside it clips the pills
+    // at high zoom. The RNW style carries `scrollbarWidth: 'none'` as
+    // belt-and-braces; the production rule (incl. `::-webkit-scrollbar`,
+    // which a style object cannot express) is the injected stylesheet
+    // pinned in `webTabBarScrollbar.test.ts`.
+    await renderScreen(<WebTabsLayout />);
+
+    const barStyle = flatStyleOf(screen.getByLabelText('Main').props.style);
+    expect(barStyle.scrollbarWidth).toBe('none');
+    expect(barStyle.overflowX).toBe('auto');
   });
 
   it('marks the Settings pill current on a /settings deep link', async () => {

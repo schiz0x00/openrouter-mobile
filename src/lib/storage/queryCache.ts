@@ -43,6 +43,7 @@ import {
 import { AppState, InteractionManager } from 'react-native';
 
 import { frontendProviderListSchema, modelListSchema, providerListSchema } from '../api/schemas';
+import { markPublicRestoreSettled, markPublicRestoreStarted } from './restoreSettled';
 
 /** Bumped when the stored shape or the set of persisted keys changes. */
 const VERSION = 1;
@@ -96,12 +97,19 @@ function bucketUri(bucket: PersistBucket): string | null {
 /**
  * Deadline for one native file op (read/write/delete), mirroring the
  * storage deadline in `lib/storage/clearAll`. A wedged `expo-file-system`
- * call that never settles must not hold the write chain — and with it every
- * later flush, the legacy migration, or the Delete-all wipe awaiting that
- * chain — open forever: the race abandons the op, reports it as a failure,
- * and lets the chain move on. The abandoned native op may still settle
- * long after the race is lost (its late rejection is swallowed here; for a
- * write, `clearPublicQueryCache` chains a follow-up delete behind it).
+ * call that never settles must not hold its *caller* — a read, a delete, or
+ * the Delete-all wipe awaiting the write chain — open forever: the race
+ * reports the op as a failure at the deadline. For a bucket write the
+ * deadline governs reporting only (whether the fingerprint may be
+ * recorded): the write chain's tail still waits for the abandoned native
+ * write to actually settle before the next link may write, so an older
+ * payload can never land after — and overwrite — a newer one (see
+ * `settleRawWriteWithinDeadline`). A write that *never* settles then wedges
+ * only that chain; the wipe's chain drain has its own deadline, and the
+ * migration bounds its wait the same way. The abandoned native op may
+ * still settle long after the race is lost (its late rejection is
+ * swallowed here; for a write, `clearPublicQueryCache` chains a follow-up
+ * delete behind it).
  */
 export const FILE_OP_TIMEOUT_MS = 5_000;
 
@@ -151,6 +159,34 @@ function trackRawWrite<T>(write: Promise<T>): Promise<T> {
 }
 
 /**
+ * Serialise-with-deadline for one tracked raw write (the bucket-write
+ * counterpart of the preference chain's deadline): resolves `true` only
+ * when the write lands within {@link FILE_OP_TIMEOUT_MS}, and — crucially —
+ * does not return until the raw native write has actually settled either
+ * way. The caller keeps the deadline's refusal semantics (a timed-out
+ * write records no fingerprint, so the next flush retries), but the chain
+ * tail waiting on this helper cannot advance past an abandoned write that
+ * is still in flight, so the next link's payload can never be overwritten
+ * by the older one landing late. The accepted cost: a native write that
+ * never settles wedges this chain alone — every waiter that must not hang
+ * (the wipe drain, the legacy migration) bounds its own wait separately.
+ */
+async function settleRawWriteWithinDeadline(
+  rawWrite: Promise<unknown>,
+  label: string
+): Promise<boolean> {
+  let landedWithinDeadline = false;
+  try {
+    await withFileTimeout(rawWrite, label);
+    landedWithinDeadline = true;
+  } catch {
+    landedWithinDeadline = false;
+  }
+  await rawWrite.catch(() => {});
+  return landedWithinDeadline;
+}
+
+/**
  * Which persisted bucket a query belongs to, or `null` when it is not
  * persisted at all. Exact keys only — `['models', 'public']` alone in the
  * catalog bucket, `['providers', 'icons']` and `['providers', 'public']`
@@ -191,18 +227,68 @@ export function isPublicQueryKey(key: readonly unknown[]): boolean {
  * or rendered `-$1,000,000`, and (offline, with no refetch able to overwrite
  * it) every launch repeated the crash until the 7-day expiry.
  */
-function validatedRestoredData(
+/**
+ * Rows of restored list data validated between macrotask yields during a
+ * chunked restore (see `validatedRestoredData`). A full catalog is
+ * hundreds of rows, each re-run through the live per-row zod schema with
+ * its transforms; validating them in one synchronous block on a low-end
+ * phone blocks the JS thread under the user's first scroll/tap. Fifty
+ * rows per slice keeps each slice to a few milliseconds while bounding
+ * the number of yields (a ~600-row catalog yields ~12 times).
+ */
+export const RESTORE_VALIDATION_CHUNK_ROWS = 50;
+
+/** Yields to the next macrotask so a pending frame/interaction can run. */
+function yieldToMacrotask(): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+
+async function validatedRestoredData(
   queryKey: readonly unknown[],
   data: unknown
-): { ok: true; data: unknown } | { ok: false } {
+): Promise<{ ok: true; data: unknown } | { ok: false }> {
   const schema =
     queryKey[0] === 'models'
       ? modelListSchema
       : queryKey[1] === 'icons'
         ? frontendProviderListSchema
         : providerListSchema;
-  const parsed = schema.safeParse({ data });
-  return parsed.success ? { ok: true, data: parsed.data.data } : { ok: false };
+  // Small (and non-array) payloads keep the exact whole-payload parse: the
+  // chunked path below must reproduce `isolateRows` semantics precisely,
+  // and only a large list is worth — or needs — slicing.
+  if (!Array.isArray(data) || data.length <= RESTORE_VALIDATION_CHUNK_ROWS) {
+    const parsed = schema.safeParse({ data });
+    return parsed.success ? { ok: true, data: parsed.data.data } : { ok: false };
+  }
+  // Chunked revalidation: parse one slice of rows at a time through the
+  // same envelope schema and yield to a macrotask between slices, so the
+  // restore spreads its validation across frames instead of landing as
+  // one block (the `JSON.parse` before it stays synchronous — it starts
+  // only after interactions finish, or at the bounded deferral). A slice
+  // parse can fail in exactly one way — every row in the slice failed,
+  // which is `isolateRows`' total-drift issue scoped to that slice — so
+  // a failed slice simply contributes no rows; the whole-payload rule is
+  // re-applied across slices below (a non-empty stored array with zero
+  // survivors overall still fails the query, never hydrates as `[]`).
+  const kept: unknown[] = [];
+  for (let start = 0; start < data.length; start += RESTORE_VALIDATION_CHUNK_ROWS) {
+    if (start > 0) {
+      // A wipe landing mid-validation must win: stop before validating
+      // more rows. (The caller also re-checks suppression immediately
+      // before `hydrate()`, which covers a wipe landing during the yield.)
+      if (persistSuppressed) return { ok: false };
+      await yieldToMacrotask();
+      if (persistSuppressed) return { ok: false };
+    }
+    const parsed = schema.safeParse({
+      data: data.slice(start, start + RESTORE_VALIDATION_CHUNK_ROWS),
+    });
+    if (parsed.success) kept.push(...(parsed.data.data as unknown[]));
+  }
+  if (kept.length === 0) return { ok: false };
+  return { ok: true, data: kept };
 }
 
 /**
@@ -213,11 +299,16 @@ function validatedRestoredData(
  * any stored mutations — `hydrate()` would happily restore those too, and
  * nothing this app persists ever has one — and revalidate every payload
  * (see `validatedRestoredData`), hydrating the schema-normalised copy.
+ * Large payloads revalidate in slices with a macrotask yield between
+ * them (see `RESTORE_VALIDATION_CHUNK_ROWS`), so this filter is async.
  * `null` means the stored shape is not a dehydrated cache at all; a bucket
  * whose queries all fail validation hydrates nothing (`parseAndHydrate`
  * treats the empty result as a miss).
  */
-function filterRestorableState(state: unknown, bucket: PersistBucket | 'legacy'): unknown {
+async function filterRestorableState(
+  state: unknown,
+  bucket: PersistBucket | 'legacy'
+): Promise<unknown> {
   if (typeof state !== 'object' || state === null) return null;
   const s = state as { queries?: unknown };
   if (!Array.isArray(s.queries)) return null;
@@ -242,7 +333,10 @@ function filterRestorableState(state: unknown, bucket: PersistBucket | 'legacy')
     const queryState = query.state;
     if (typeof queryState !== 'object' || queryState === null) continue;
     if (queryState.status !== 'success') continue;
-    const validated = validatedRestoredData(query.queryKey as readonly unknown[], queryState.data);
+    const validated = await validatedRestoredData(
+      query.queryKey as readonly unknown[],
+      queryState.data
+    );
     if (!validated.ok) continue;
     queries.push({ ...query, state: { ...queryState, data: validated.data } });
   }
@@ -270,19 +364,28 @@ interface StoredCache {
  * finish, bounded by `PERSIST_MAX_DEFERRAL_MS` exactly like a deferred
  * persist — the megabyte-scale `JSON.parse` must not land synchronously
  * underneath the first frames just because the disk read won the launch
- * race. Never rejects; resolves `false` when the task cannot run.
+ * race. The bound stays as a backstop on when the work *starts* (dropping
+ * it would risk indefinite deferral under perpetual interaction); what
+ * keeps the forced start off the user's scroll is the chunking inside
+ * the task: the parse and the first validation slice run, then every
+ * further slice waits for a macrotask. The task may be async; `settled`
+ * latches synchronously before it is invoked, so the interaction callback
+ * and the timer can never start it twice. Never rejects; resolves `false`
+ * when the task cannot run.
  */
-function deferRestoreHydrate(task: () => boolean): Promise<boolean> {
+function deferRestoreHydrate(task: () => boolean | Promise<boolean>): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     let handle: ReturnType<typeof InteractionManager.runAfterInteractions> | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let settled = false;
-    const run = (): boolean => {
+    const run = (): boolean | Promise<boolean> => {
       if (settled) return false;
       settled = true;
       if (timer) clearTimeout(timer);
       try {
-        return task();
+        // The task may be async (chunked validation): its rejection must
+        // resolve `false`, never reject the restore.
+        return Promise.resolve(task()).catch(() => false);
       } catch {
         return false;
       }
@@ -302,16 +405,20 @@ function deferRestoreHydrate(task: () => boolean): Promise<boolean> {
 }
 
 /**
- * Parses and hydrates one already-read stored file, synchronously. The
- * suppression re-check sits immediately before `hydrate()`: a wipe that
- * landed while the read (or the interaction deferral) was in flight must
- * win, even though the bytes are already in memory.
+ * Parses and hydrates one already-read stored file. The `JSON.parse` runs
+ * synchronously when the deferred task starts; the revalidation after it is
+ * chunked across macrotask yields for large payloads (see
+ * `validatedRestoredData`), which is what keeps the 3s-bounded forced start
+ * off the user's scroll. The suppression re-check sits immediately before
+ * `hydrate()`: a wipe that landed while the read, the interaction deferral,
+ * or the chunked validation was in flight must win, even though the bytes
+ * are already in memory.
  */
-function parseAndHydrate(
+async function parseAndHydrate(
   client: QueryClient,
   raw: string,
   bucket: PersistBucket | 'legacy'
-): boolean {
+): Promise<boolean> {
   try {
     const stored = JSON.parse(raw) as Partial<StoredCache>;
     if (stored.version !== VERSION || typeof stored.savedAt !== 'number' || !stored.state) {
@@ -320,8 +427,9 @@ function parseAndHydrate(
     const now = Date.now();
     if (now - stored.savedAt > MAX_AGE_MS || stored.savedAt > now + CLOCK_SKEW_MS) return false;
     if (persistSuppressed) return false;
-    const filtered = filterRestorableState(stored.state, bucket);
+    const filtered = await filterRestorableState(stored.state, bucket);
     if (!filtered) return false;
+    if (persistSuppressed) return false;
     if ((filtered as { queries: unknown[] }).queries.length === 0) return false;
     hydrate(client, filtered as typeof stored.state);
     return true;
@@ -383,7 +491,11 @@ async function flushMigratedBuckets(client: QueryClient): Promise<boolean> {
     );
     if (buckets.length === 0) return true;
     for (const bucket of buckets) flushBucket(client, bucket);
-    await persistWriting;
+    // Bounded like the wipe's drain: a native write that never settles
+    // wedges the chain tail (see `settleRawWriteWithinDeadline`), and the
+    // migration must not hang on it — on timeout the legacy file is kept
+    // and the next launch retries.
+    await withFileTimeout(persistWriting, 'write chain drain');
     if (persistSuppressed) return false;
     return buckets.every((bucket) =>
       fingerprintMatches(bucket, collectBucketQueries(client, bucket))
@@ -407,21 +519,30 @@ async function flushMigratedBuckets(client: QueryClient): Promise<boolean> {
  * the migrated bucket writes have landed (see `flushMigratedBuckets`).
  */
 export async function restorePublicQueryCache(client: QueryClient): Promise<boolean> {
-  const results = await Promise.all(
-    PERSIST_BUCKETS.map((bucket) => restoreFile(client, bucketUri(bucket), bucket))
-  );
-  if (results.some(Boolean)) {
-    await deleteLegacyFileBestEffort();
-    return true;
-  }
+  // The restore-settled signal (see `restoreSettled.ts`): models.tsx gates its
+  // cold-launch offline error on it, so the started mark must land before the
+  // first await and the settled mark in `finally` — every return path below
+  // (both-buckets, legacy-migration and false) settles it exactly once.
+  markPublicRestoreStarted();
+  try {
+    const results = await Promise.all(
+      PERSIST_BUCKETS.map((bucket) => restoreFile(client, bucketUri(bucket), bucket))
+    );
+    if (results.some(Boolean)) {
+      await deleteLegacyFileBestEffort();
+      return true;
+    }
 
-  const legacyUri = fileUri(PUBLIC_QUERY_CACHE_FILE);
-  const legacyRestored = await restoreFile(client, legacyUri);
-  if (!legacyRestored) return false;
-  if (await flushMigratedBuckets(client)) {
-    await deleteLegacyFileBestEffort();
+    const legacyUri = fileUri(PUBLIC_QUERY_CACHE_FILE);
+    const legacyRestored = await restoreFile(client, legacyUri);
+    if (!legacyRestored) return false;
+    if (await flushMigratedBuckets(client)) {
+      await deleteLegacyFileBestEffort();
+    }
+    return true;
+  } finally {
+    markPublicRestoreSettled();
   }
-  return true;
 }
 
 /**
@@ -451,6 +572,17 @@ let interactionHandle: { cancel: () => void } | null = null;
 let interactionArmed = false;
 let persistWriting: Promise<void> = Promise.resolve();
 let persistSuppressed = false;
+/**
+ * Bumped by `clearPersistSuppressed` (the reconnect path) every time
+ * suppression is lifted. A wipe's background follow-up delete captures the
+ * generation at wipe time and re-checks it before each delete: if a
+ * reconnect landed a fresh catalog write behind the stranded write the
+ * follow-up is waiting on, the generation has moved and the follow-up must
+ * abort rather than erase the reconnected session's file. (Chaining behind
+ * the live `persistWriting` at delete time would not save it — the new
+ * write can already have landed by then.)
+ */
+let wipeGeneration = 0;
 
 /**
  * Buckets with a write pending, mapped to their deferred flag. The flag is
@@ -575,20 +707,29 @@ function flushBucket(client: QueryClient, bucket: PersistBucket): void {
       // one; it is awaiting this very chain, so skipping here is safe — the
       // delete that follows still removes the previous file.
       if (persistSuppressed) return;
-      // Deadline the native write: without the race one wedged write would
-      // wedge `persistWriting` itself, and every later flush (and a wipe
-      // awaiting the chain) would queue behind it forever. On timeout the
-      // fingerprint is *not* recorded (the catch below returns first), so
-      // the next flush retries; the abandoned write stays tracked in
-      // `pendingRawWrites` for the wipe's follow-up delete.
+      // Serialise-with-deadline the native write: the deadline governs
+      // fingerprint recording only (a timed-out write records none, so the
+      // next flush retries), while the chain tail still waits for the
+      // abandoned write to actually settle before the next link may run —
+      // otherwise the older payload, landing late, would overwrite the
+      // newer link's file and leave the older serialisation on disk as a
+      // valid-looking stale cache. The abandoned write stays tracked in
+      // `pendingRawWrites` for the wipe's follow-up delete; the accepted
+      // cost of serialising on the raw settle is that a write which never
+      // settles wedges this chain alone (the wipe drain and the legacy
+      // migration bound their own waits separately).
       const rawWrite = trackRawWrite(invokeFileOp(() => writeAsStringAsync(uri, payload)));
-      await withFileTimeout(rawWrite, `write to ${uri}`);
+      const landedWithinDeadline = await settleRawWriteWithinDeadline(rawWrite, `write to ${uri}`);
       // A `removed` event (cache clear, gc) or the wipe landed while this
       // write was in flight: the fingerprint it captured is orphaned, and
       // recording it would resurrect the strong reference the eviction just
       // dropped. The generation check is what stops the late resolve from
       // undoing the eviction.
-      if (!persistSuppressed && fingerprintGenerations[bucket] === generation) {
+      if (
+        landedWithinDeadline &&
+        !persistSuppressed &&
+        fingerprintGenerations[bucket] === generation
+      ) {
         persistedFingerprints[bucket] = fingerprint;
       }
     })
@@ -726,6 +867,10 @@ export function persistPublicQueryCache(client: QueryClient): () => void {
  */
 export function clearPersistSuppressed(): void {
   persistSuppressed = false;
+  // Invalidates any wipe follow-up delete still pending (see
+  // `wipeGeneration`): the reconnected session's writes are live again and
+  // must not be erased by a delete scheduled against the wiped session.
+  wipeGeneration += 1;
 }
 
 /**
@@ -791,9 +936,18 @@ export async function clearPublicQueryCache(): Promise<void> {
   const stranded = chainTimedOut || strandedWrites.length > 0;
   if (stranded) {
     const chain = persistWriting;
+    const followUpGeneration = wipeGeneration;
     void (async () => {
       await Promise.allSettled([chain, ...strandedWrites]);
       for (const uri of uris) {
+        // A reconnect in this process (`clearPersistSuppressed`) since the
+        // wipe re-enabled persistence, and its fresh write may already have
+        // been chained behind the stranded write this follow-up awaited —
+        // deleting now would erase the reconnected session's catalog (whose
+        // fingerprint is already recorded, so no later flush rewrites it).
+        // Abort the whole follow-up instead; the generation is re-checked
+        // before every delete in case the reconnect lands mid-loop.
+        if (followUpGeneration !== wipeGeneration) return;
         try {
           await withFileTimeout(
             invokeFileOp(() => deleteAsync(uri, { idempotent: true })),

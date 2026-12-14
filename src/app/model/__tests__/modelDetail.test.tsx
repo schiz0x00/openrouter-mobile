@@ -29,6 +29,7 @@ import {
   givenApiFailure,
   mockedOpenrouter,
   renderScreen,
+  setIsFocused,
   setSearchParams,
   waitFor,
 } from '../../../testing/screen';
@@ -2311,5 +2312,266 @@ describe('spillover: non-retryable first-load failures still offer a remedy (#14
     // Retryable: the remedy stands down and ErrorState's own filled retry
     // is the single button — a second one would read as two remedies.
     expect(result.getAllByLabelText('Try again')).toHaveLength(1);
+  });
+});
+
+describe('gauntlet round 9 (#0): Retry-After expiry re-enables detail retries with no interaction', () => {
+  // Blurred on purpose: it removes every other re-render source at the
+  // deadline (the query layer's auto-refetch timer and the PartialNotice
+  // countdown are both focus-gated, in production too), so only the
+  // root's own wake can re-enable Try again — a focused advance would be
+  // masked by the auto-refetch settling and clearing the error through an
+  // ordinary re-render. The PartialNotice `disabledUntil` self-enable is
+  // pinned at the primitive in the States suite; here the detail-level
+  // contract is that neither control stays frozen past the deadline.
+  async function givenEmptySurface429() {
+    const result = await renderModel(MODEL, []);
+    await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
+    const fetchEndpoints = mockedOpenrouter.fetchModelEndpoints as unknown as jest.Mock;
+    (mockedOpenrouter.fetchModelEndpoints as unknown as jest.Mock).mockRejectedValueOnce(
+      new ApiError({ kind: 'rate_limited', message: 'slow down', retryAfterMs: 90_000 })
+    );
+    jest.useFakeTimers();
+    await fireEvent.press(result.getByLabelText('Try again'));
+    for (let i = 0; i < 6; i += 1) {
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+    }
+    expect(result.getByText("Couldn't refresh")).toBeTruthy();
+    expect(result.getByLabelText('Try again').props.accessibilityState).toMatchObject({
+      disabled: true,
+    });
+    return { result, fetchEndpoints };
+  }
+
+  it('re-enables Try again at the deadline on the root wake alone, with no new fetch', async () => {
+    setIsFocused(false);
+    try {
+      const { result, fetchEndpoints } = await givenEmptySurface429();
+      const callsDuringWait = fetchEndpoints.mock.calls.length;
+      await act(async () => {
+        jest.advanceTimersByTime(90_000);
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(result.getByLabelText('Try again').props.accessibilityState?.disabled).not.toBe(true);
+      expect(fetchEndpoints.mock.calls.length).toBe(callsDuringWait);
+    } finally {
+      jest.useRealTimers();
+      setIsFocused(true);
+    }
+  });
+});
+
+describe('gauntlet round 9 (#1): first-load errors announce on native', () => {
+  it('announces a model first-load error that replaces the skeleton', async () => {
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
+      givenApiFailure(
+        'fetchModel',
+        new ApiError({ kind: 'server', message: 'boom from upstream' })
+      );
+      setSearchParams({ id: MODEL.id });
+      const result = await renderScreen(<ModelDetailScreen />);
+      await waitFor(() => expect(result.getByText('boom from upstream')).toBeTruthy());
+      expect(spy).toHaveBeenCalledWith('boom from upstream');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('announces a failed refresh behind retained providers (PartialNotice transition)', async () => {
+    const result = await renderModel();
+    await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
+    const spy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      (mockedOpenrouter.fetchModelEndpoints as unknown as jest.Mock).mockRejectedValueOnce(
+        new ApiError({ kind: 'server', message: 'boom' })
+      );
+      pullToRefresh(result);
+      await waitFor(() => expect(result.getByText("Couldn't refresh")).toBeTruthy());
+      expect(spy).toHaveBeenCalledWith("Couldn't refresh");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('gauntlet round 9 (#2): cross-entry conditional pricing is not condition-blind', () => {
+  it('defeats the strong base-rate caption when a separate clock entry reprices every size', async () => {
+    const result = await renderModel({
+      ...MODEL,
+      pricing: {
+        prompt: 0.00000006,
+        completion: 0.00000024,
+        overrides: [
+          { prompt: 0.00000012, completion: 0.00000048, min_prompt_tokens: 128000 },
+          { prompt: 0.00000003, completion: 0.00000012, utc_start: 0, utc_end: 1600 },
+        ],
+      },
+    });
+    await waitFor(() => expect(result.getByText(/when no other condition applies/)).toBeTruthy());
+    expect(result.queryByText(/a higher rate applies above it/)).toBeNull();
+    expect(
+      result.queryByText(/Base rate, for requests at or below 128K prompt tokens; /)
+    ).toBeNull();
+  });
+
+  it('chips a mixed threshold+clock provider neutrally instead of naming one condition', async () => {
+    const result = await renderModel(MODEL, [
+      endpoint('Mixed Override', 'mixed', 0.00000006, 0.00000024, {
+        pricing: {
+          prompt: 0.00000006,
+          completion: 0.00000024,
+          overrides: [
+            { prompt: 0.00000012, completion: 0.00000048, min_prompt_tokens: 128000 },
+            { prompt: 0.00000003, completion: 0.00000012, utc_start: 0, utc_end: 1600 },
+          ],
+        },
+      }),
+    ]);
+    await waitFor(() =>
+      expect(result.getByText('Different rate (conditional pricing)', VIS)).toBeTruthy()
+    );
+    expect(result.queryByText('Different rate above 128K tokens', VIS)).toBeNull();
+    expect(result.queryByText('Higher rate above 128K tokens', VIS)).toBeNull();
+  });
+});
+
+describe('gauntlet round 9 (#3): large type uncaps provider and benchmark labels', () => {
+  // Separate its: the shared font-scale store seeds on first subscribe, so
+  // a second scale inside the same still-mounted tree would not re-seed
+  // (the mid-session-change case is pinned by the spillover suite above).
+  it('keeps the 2-line caps at 1x', async () => {
+    const scaleSpy = givenFontScale(1);
+    try {
+      const result = await renderModel();
+      await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
+      expect(result.getByText('Amazon Bedrock').props.numberOfLines).toBe(2);
+      expect(result.getByText('Intelligence index').props.numberOfLines).toBe(2);
+    } finally {
+      scaleSpy.mockRestore();
+    }
+  });
+
+  it('lifts the provider name/meta and benchmark label caps at 2x', async () => {
+    const scaleSpy = givenFontScale(2);
+    try {
+      const result = await renderModel(MODEL, [
+        endpoint('A Very Long Provider Name Indeed', 'longprov', 0.00000006, 0.00000024, {
+          latency_last_30m: 850,
+          throughput_last_30m: 42.5,
+          quantization: 'FP8',
+        }),
+      ]);
+      await waitFor(() =>
+        expect(result.getByText('A Very Long Provider Name Indeed')).toBeTruthy()
+      );
+      expect(
+        result.getByText('A Very Long Provider Name Indeed').props.numberOfLines
+      ).toBeUndefined();
+      expect(
+        result.getByText('850 ms · 43 tok/s · last 30 min · FP8').props.numberOfLines
+      ).toBeUndefined();
+      expect(result.getByText('Intelligence index').props.numberOfLines).toBeUndefined();
+    } finally {
+      scaleSpy.mockRestore();
+    }
+  });
+});
+
+describe('gauntlet round 9 (#4): early branches wire pull-to-refresh', () => {
+  it('wires onRefresh on the offline first-load branch', async () => {
+    givenApi({ fetchModel: MODEL, fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
+    setSearchParams({ id: MODEL.id });
+    onlineManager.setOnline(false);
+    try {
+      const result = await renderScreen(<ModelDetailScreen />);
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      const scrollView = result.getByTestId('model-detail-screen');
+      const refreshControl = (
+        scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
+      ).refreshControl;
+      expect(typeof refreshControl?.props.onRefresh).toBe('function');
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it('wires onRefresh on the skeleton branch', async () => {
+    givenApi({ fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
+    (mockedOpenrouter.fetchModel as unknown as jest.Mock).mockImplementation(
+      () => new Promise(() => {})
+    );
+    setSearchParams({ id: MODEL.id });
+    const result = await renderScreen(<ModelDetailScreen />);
+    await waitFor(() => expect(result.getByTestId('model-detail-screen')).toBeTruthy());
+    const scrollView = result.getByTestId('model-detail-screen');
+    const refreshControl = (
+      scrollView.props as {
+        refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+      }
+    ).refreshControl;
+    expect(typeof refreshControl?.props.onRefresh).toBe('function');
+    // `refreshing` is wired too (a boolean latch prop forwarded into the
+    // RefreshControl); the bare branch rendered no control at all. A
+    // fetch-count assert would be wrong here: the first read is still in
+    // flight, so a pull correctly dedupes onto it instead of re-calling.
+    expect(typeof refreshControl?.props.refreshing).toBe('boolean');
+    refreshControl?.props.onRefresh?.();
+    await act(async () => {});
+  });
+});
+
+describe('gauntlet round 9 (#5): web reveal focus lands on a named group', () => {
+  it('gives the web head target role=group + tabIndex -1 so its label is honoured', async () => {
+    const originalOS = Platform.OS;
+    (Platform as { OS: string }).OS = 'web';
+    try {
+      const many = Array.from({ length: 13 }, (_, i) =>
+        endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
+      );
+      const result = await renderModel(MODEL, many);
+      await waitFor(() => expect(result.getByText('Provider 12')).toBeTruthy());
+      await fireEvent.press(result.getByText('Show 1 more provider'));
+      await waitFor(() => expect(result.getByText('Provider 13')).toBeTruthy());
+      const head = result.getByLabelText(/Provider 13, route provider-13/);
+      expect(head.props.role).toBe('group');
+      expect(head.props.tabIndex).toBe(-1);
+      expect(String(head.props.accessibilityLabel)).toContain('Provider 13');
+    } finally {
+      (Platform as { OS: string }).OS = originalOS;
+    }
+  });
+});
+
+describe('gauntlet round 9 (#6): identical external links carry distinct names', () => {
+  it('names the params, benchmarks and providers links distinctly, visible label unchanged', async () => {
+    const result = await renderModel(
+      {
+        ...MODEL,
+        supported_parameters: Array.from({ length: 30 }, (_, i) => `param_${i}`),
+        benchmarks: {
+          artificial_analysis: Object.fromEntries(
+            Array.from({ length: 13 }, (_, i) => [`metric_${i}`, 90 - i])
+          ),
+        },
+      },
+      []
+    );
+    await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
+    expect(
+      result.getByLabelText('View this model on openrouter.ai - full supported parameters')
+    ).toBeTruthy();
+    expect(result.getByLabelText('View this model on openrouter.ai - all benchmarks')).toBeTruthy();
+    expect(
+      result.getByLabelText('View this model on openrouter.ai - provider list and pricing')
+    ).toBeTruthy();
+    expect(result.getAllByText('View this model on openrouter.ai')).toHaveLength(3);
   });
 });

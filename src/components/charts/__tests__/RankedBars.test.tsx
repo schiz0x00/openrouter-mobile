@@ -10,10 +10,12 @@
  *     `__other__#name` group keeps full strength;
  *   - every bar takes the one accent fill (no per-rank colouring);
  *   - the value column is the fixed 84pt right-aligned column on every row;
- *   - negative values encode their magnitude in the series colour at
- *     reduced opacity (never an empty track pixel-identical to zero,
- *     never a collapsed all-negative window, and never the flat tertiary
- *     ink reserved for the folded/unknown rows), the label is capped at 1.3x like the value
+ *   - negative values encode their magnitude in the series colour at a
+ *     contrast-floored reduced opacity (never an empty track
+ *     pixel-identical to zero, never below the palette's 3:1 fill floor
+ *     in either theme, never a collapsed all-negative window, and never
+ *     the flat tertiary ink reserved for the folded/unknown rows), the
+ *     label is capped at 1.3x like the value
  *     with its two-line height reserved on every row, a settled fill is
  *     a plain `View` (no permanent `Animated.View`), the font scale
  *     comes from one shared parent subscription (width-only dimension
@@ -24,7 +26,7 @@
 import type { RenderResult } from '@testing-library/react-native';
 import { act, fireEvent } from '@testing-library/react-native';
 import React, { useState, type ReactNode } from 'react';
-import { Dimensions, Pressable, Text as RNText } from 'react-native';
+import { Appearance, Dimensions, Pressable, Text as RNText } from 'react-native';
 
 import * as Haptics from 'expo-haptics';
 
@@ -32,6 +34,7 @@ import type { RankedItem } from '../../../lib/analytics/series';
 import { formatMoney, formatPercent, formatTokens } from '../../../lib/format/numbers';
 import { themes } from '../../../theme/tokens';
 import { renderScreen } from '../../../testing/screen';
+import { negativeFillOpacityForTrack } from '../rankedNegativeFill';
 import { effectiveRankedMaxRows, RankedBars } from '../RankedBars';
 
 function item(
@@ -370,27 +373,82 @@ describe('RankedBars row rhythm, hints and press lock', () => {
   });
 
   it('reserves leading and chevron space so optional chrome cannot shift columns', async () => {
-    const result = await renderScreen(
-      <RankedBars
-        items={[item('a/model', 'a/model', 10), item('__other__', '3 more', 1)]}
-        formatValue={(v) => formatMoney(v)}
-        onPressItem={jest.fn()}
-        leading={(entry) =>
-          entry.key === '__other__' ? null : <RNText>{`logo:${entry.key}`}</RNText>
-        }
-      />
-    );
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    try {
+      // Deterministic 1x: the chevron slot is the first caption line at the
+      // (capped) font scale, which is exactly 18pt at 1x.
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      const result = await renderScreen(
+        <RankedBars
+          items={[item('a/model', 'a/model', 10), item('__other__', '3 more', 1)]}
+          formatValue={(v) => formatMoney(v)}
+          onPressItem={jest.fn()}
+          leading={(entry) =>
+            entry.key === '__other__' ? null : <RNText>{`logo:${entry.key}`}</RNText>
+          }
+        />
+      );
 
-    const leadingSpacers = allHosts(result).filter((node) => {
-      const style = flattenStyle(node.props.style);
-      return style.width === 20 && style.marginEnd === 8;
-    });
-    expect(leadingSpacers).toHaveLength(1);
-    const chevronSlots = allHosts(result).filter((node) => {
-      const style = flattenStyle(node.props.style);
-      return style.marginStart === 4 && style.height === 18;
-    });
-    expect(chevronSlots).toHaveLength(2);
+      const leadingSpacers = allHosts(result).filter((node) => {
+        const style = flattenStyle(node.props.style);
+        return style.width === 20 && style.marginEnd === 8;
+      });
+      expect(leadingSpacers).toHaveLength(1);
+      const chevronSlots = allHosts(result).filter((node) => {
+        const style = flattenStyle(node.props.style);
+        return style.marginStart === 4 && style.height === 18;
+      });
+      expect(chevronSlots).toHaveLength(2);
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
+  });
+
+  it('centres the chevron slot on the first label line at larger Dynamic Type, not a fixed 18pt', async () => {
+    // Regression: the slot was a hard-coded 18pt while the label's first
+    // line grew to ~23pt at the 1.3x glyph cap, so every pressable row's
+    // chevron sat ~2pt high (the donut legend already sized its slot to
+    // the first line; the bars missed the same fix). Both the pressable
+    // row's chevron slot and the inert row's reserved slot must follow
+    // the scale live: 18pt at 1x, the capped first line (23pt) at 2x.
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    try {
+      await act(async () => {
+        setWindowFontScale(1);
+      });
+      const result = await renderScreen(
+        <RankedBars
+          items={[item('a/model', 'a/model', 10), item('__other__', '3 more', 1)]}
+          formatValue={(v) => formatMoney(v)}
+          onPressItem={jest.fn()}
+        />
+      );
+
+      const slotHeights = () =>
+        allHosts(result)
+          .map((node) => flattenStyle(node.props.style))
+          .filter((style) => style.marginStart === 4)
+          .map((style) => style.height);
+
+      expect(slotHeights()).toEqual([18, 18]);
+
+      await act(async () => {
+        setWindowFontScale(2);
+      });
+      const expected = Math.round(themes.dark.type.caption.lineHeight * Math.min(1.3, 2));
+      expect(expected).toBe(23);
+      expect(slotHeights()).toEqual([expected, expected]);
+    } finally {
+      await act(async () => {
+        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+      });
+    }
   });
 
   it('swallows a double tap instead of pushing the model screen twice', async () => {
@@ -660,6 +718,50 @@ describe('RankedBars memo bail-out on an unchanged poll', () => {
       await fireEvent(result.getByLabelText('poll changed'), 'press');
     });
     expect(leading.mock.calls.length).toBeGreaterThan(callsAfterMount);
+  });
+
+  it('treats a totalTokens-only change (null → measured 0) as a change', async () => {
+    // Regression: `totalTokens` was added to `RankedItem` (null = no total
+    // to show, 0 = a measured zero) but left out of the memo equality, so
+    // a poll flipping only that field — tokens still 0, hasTokens still
+    // false — bailed stale and any `formatDetail` gating on
+    // `totalTokens != null` (the documented pattern) never re-rendered.
+    const formatValue = (v: number) => formatMoney(v);
+    const formatDetail = (entry: RankedItem) =>
+      entry.totalTokens != null ? '0 tok total' : undefined;
+    const leading = jest.fn((entry: RankedItem) => <RNText>{`logo:${entry.key}`}</RNText>);
+    const base = { tokens: 0, hasTokens: false };
+    const initial = [item('a/model', 'a/model', 10, { share: 1, ...base, totalTokens: null })];
+    const polled = [item('a/model', 'a/model', 10, { share: 1, ...base, totalTokens: null })];
+    const changed = [item('a/model', 'a/model', 10, { share: 1, ...base, totalTokens: 0 })];
+    const result = await renderScreen(
+      <PollHarness
+        initial={initial}
+        polled={polled}
+        changed={changed}
+        formatValue={formatValue}
+        formatDetail={formatDetail}
+        leading={leading}
+      />
+    );
+
+    expect(result.queryByText('0 tok total')).toBeNull();
+    const callsAfterMount = leading.mock.calls.length;
+    expect(callsAfterMount).toBeGreaterThan(0);
+
+    // An equal fresh-object poll (still null) still bails out entirely.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('poll unchanged'), 'press');
+    });
+    expect(leading).toHaveBeenCalledTimes(callsAfterMount);
+    expect(result.queryByText('0 tok total')).toBeNull();
+
+    // null → 0: the row must re-render and the gated detail must appear.
+    await act(async () => {
+      await fireEvent(result.getByLabelText('poll changed'), 'press');
+    });
+    expect(leading.mock.calls.length).toBeGreaterThan(callsAfterMount);
+    expect(result.getByText('0 tok total')).toBeTruthy();
   });
 });
 
@@ -1026,6 +1128,22 @@ describe('RankedBars negative values', () => {
   const fillStyles = (result: RenderResult) =>
     barStyles(result).filter((s) => s.backgroundColor !== undefined && s.transform !== undefined);
 
+  /**
+   * The opacity the row must use for a given rendered fill colour: the
+   * computed floor for that colour against its own theme's track (the
+   * fill colour identifies the theme — dark and light slot 1 differ).
+   */
+  const expectedNegativeOpacity = (fillColor: unknown): number =>
+    negativeFillOpacityForTrack(
+      String(fillColor),
+      fillColor === themes.dark.series[0] ? themes.dark.colors.track : themes.light.colors.track
+    );
+
+  /** Pins the OS scheme `ThemeProvider` resolves (the Icon.test pattern). */
+  function mockSystemScheme(scheme: 'light' | 'dark'): jest.SpyInstance {
+    return jest.spyOn(Appearance, 'getColorScheme').mockReturnValue(scheme);
+  }
+
   it('fills a negative row by magnitude in the series colour at reduced opacity — never the empty track a true zero draws', async () => {
     const result = await renderScreen(
       <RankedBars
@@ -1050,7 +1168,7 @@ describe('RankedBars negative values', () => {
     expect(fills[0]?.opacity).toBeUndefined();
     expect(seriesFills).toContain(fills[1]?.backgroundColor);
     expect(tertiaryFills).not.toContain(fills[1]?.backgroundColor);
-    expect(fills[1]?.opacity).toBe(0.45);
+    expect(fills[1]?.opacity).toBe(expectedNegativeOpacity(fills[1]?.backgroundColor));
     expect(result.getByText('-$50.00')).toBeTruthy();
   });
 
@@ -1072,7 +1190,7 @@ describe('RankedBars negative values', () => {
     expect(fills).toHaveLength(2);
     for (const fill of fills) {
       expect(seriesFills).toContain(fill.backgroundColor);
-      expect(fill.opacity).toBe(0.45);
+      expect(fill.opacity).toBe(expectedNegativeOpacity(fill.backgroundColor));
     }
     const summary = result.getByRole('image').props.accessibilityLabel as string;
     expect(summary).toContain('2 entries');
@@ -1094,9 +1212,68 @@ describe('RankedBars negative values', () => {
     // Named refund: series hue, dimmed. Folded tail: flat tertiary, full
     // strength — the two meanings stay visually distinct in one chart.
     expect(seriesFills).toContain(fills[0]?.backgroundColor);
-    expect(fills[0]?.opacity).toBe(0.45);
+    expect(fills[0]?.opacity).toBe(expectedNegativeOpacity(fills[0]?.backgroundColor));
     expect(tertiaryFills).toContain(fills[1]?.backgroundColor);
     expect(fills[1]?.opacity).toBeUndefined();
+  });
+
+  it('raises the light-theme refund fill above 0.45 so it clears 3:1 against the track', async () => {
+    // Regression: at a flat 0.45 the light chartreuse blend measured
+    // 1.71:1 against the light track — a -$50 row read as the empty track
+    // a true zero draws, on exactly the screen (cheap Android, daylight)
+    // the palette's 3:1 fill floor exists for. The computed opacity must
+    // step up past even 0.85 (which only reached 2.99:1).
+    const spy = mockSystemScheme('light');
+    try {
+      const result = await renderScreen(
+        <RankedBars
+          items={[
+            item('a/model', 'a/model', 100, { share: 1 }),
+            item('refund/model', 'refund/model', -50, { hasShare: false }),
+          ]}
+          formatValue={(v) => formatMoney(v)}
+        />
+      );
+
+      const fills = fillStyles(result);
+      expect(fills).toHaveLength(2);
+      expect(fills[1]?.backgroundColor).toBe(themes.light.series[0]);
+      const opacity = fills[1]?.opacity as number;
+      expect(opacity).toBeGreaterThan(0.85);
+      expect(opacity).toBe(
+        negativeFillOpacityForTrack(themes.light.series[0] ?? '', themes.light.colors.track)
+      );
+      // The positive row beside it stays full strength.
+      expect(fills[0]?.backgroundColor).toBe(themes.light.series[0]);
+      expect(fills[0]?.opacity).toBeUndefined();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('keeps the dark-theme refund fill at the 0.45 design floor', async () => {
+    // Dark slot 1 at 0.45 already blends to 3.82:1 against the dark
+    // track, so the computed floor must not raise it — a refund still
+    // reads fainter than a positive row in dark.
+    const spy = mockSystemScheme('dark');
+    try {
+      const result = await renderScreen(
+        <RankedBars
+          items={[
+            item('a/model', 'a/model', 100, { share: 1 }),
+            item('refund/model', 'refund/model', -50, { hasShare: false }),
+          ]}
+          formatValue={(v) => formatMoney(v)}
+        />
+      );
+
+      const fills = fillStyles(result);
+      expect(fills).toHaveLength(2);
+      expect(fills[1]?.backgroundColor).toBe(themes.dark.series[0]);
+      expect(fills[1]?.opacity).toBe(0.45);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

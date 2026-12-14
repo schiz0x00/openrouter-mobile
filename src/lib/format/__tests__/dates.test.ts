@@ -40,7 +40,9 @@ import {
   formatRangeLabel,
   formatRelative,
   formatTimestamp,
+  formatCountdownSpelled,
   formatWaitDuration,
+  formatWaitDurationSpelled,
   granularityToMs,
   nextLimitReset,
   startOfUtcDay,
@@ -590,6 +592,14 @@ describe('formatWaitDuration', () => {
     expect(formatWaitDuration(45_001)).toBe('46 seconds');
   });
 
+  it('promotes a fractional 59.x seconds to "1m" (ceil-seconds-first)', () => {
+    // 59_001ms floors to 59s under the old body yet is a full minute's
+    // wait; ceiled seconds reach 60 and promote instead of printing
+    // "60 seconds".
+    expect(formatWaitDuration(59_001)).toBe('1m');
+    expect(formatWaitDuration(59_999)).toBe('1m');
+  });
+
   it('ceils to whole minutes at/above a minute instead of flooring like formatCountdown', () => {
     expect(formatWaitDuration(60_000)).toBe('1m');
     // 90s floored would read "1m" and invite a retry 30s early; the wait
@@ -602,6 +612,24 @@ describe('formatWaitDuration', () => {
     expect(formatWaitDuration(3_600_000)).toBe('1h');
     expect(formatWaitDuration(5_400_000)).toBe('1h 30m');
     expect(formatWaitDuration(DAY_MS)).toBe('1d');
+  });
+});
+
+describe('spelled wait/countdown forms (screen-reader dialects)', () => {
+  it('formatWaitDurationSpelled never understates, with units spelled out', () => {
+    expect(formatWaitDurationSpelled(1_000)).toBe('1 second');
+    expect(formatWaitDurationSpelled(45_001)).toBe('46 seconds');
+    expect(formatWaitDurationSpelled(90_000)).toBe('2 minutes');
+    expect(formatWaitDurationSpelled(3_600_000)).toBe('1 hour');
+    expect(formatWaitDurationSpelled(5_400_000)).toBe('1 hour 30 minutes');
+    expect(formatWaitDurationSpelled(DAY_MS)).toBe('1 day');
+  });
+
+  it('formatCountdownSpelled floors like the compact countdown, unpadded', () => {
+    expect(formatCountdownSpelled(59_999)).toBe('in under a minute');
+    expect(formatCountdownSpelled(3_900_000)).toBe('in 1 hour 5 minutes');
+    expect(formatCountdownSpelled(DAY_MS)).toBe('in 1 day');
+    expect(formatCountdownSpelled(0)).toBe('now');
   });
 });
 
@@ -643,6 +671,14 @@ describe('formatRelative boundaries', () => {
 describe('fillTimeBuckets: stray rows before the window', () => {
   const start = new Date('2026-09-28T00:00:00.000Z');
   const end = new Date(start.getTime() + 3 * DAY_MS);
+
+  it('saturates a bucket at Number.MAX_VALUE instead of overflowing to Infinity', () => {
+    const filled = fillTimeBuckets(start, end, 'day', [
+      { bucketStart: start, value: 1e308 },
+      { bucketStart: start, value: 1e308 },
+    ]);
+    expect(filled[0]?.value).toBe(Number.MAX_VALUE);
+  });
 
   it('drops a row more than one step before the start instead of clamping it into the first bucket', () => {
     // `bucketKey` clamps any pre-start row to the first bin; without the

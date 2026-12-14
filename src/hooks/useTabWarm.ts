@@ -21,7 +21,7 @@
 import { onlineManager } from '@tanstack/react-query';
 import { useIsFocused, useNavigation } from 'expo-router';
 import { AppState, InteractionManager, Platform } from 'react-native';
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 
 /** Long enough for the focused tab's first burst of requests to be answered. */
 export const WARM_AFTER_MS = 4_000;
@@ -255,60 +255,204 @@ export function useIsOnline(): boolean {
   return useSyncExternalStore(subscribeOnline, getOnlineSnapshot, getServerOnlineSnapshot);
 }
 
+/**
+ * One tab's warm latch, held per `useTabWarm` instance. `warm` only ever
+ * flips false → true; `started` guards the one-time attach of the focus and
+ * settled paths, and the teardown fields let the latch (and the final
+ * unsubscribe) release both exactly once.
+ */
+interface TabWarmStore {
+  warm: boolean;
+  listeners: Set<() => void>;
+  started: boolean;
+  focusEntry: TabFocusEntry | undefined;
+  focusCheck: (() => void) | undefined;
+  cleanupSettled: (() => void) | undefined;
+}
+
+function detachTabWarmFocus(store: TabWarmStore): void {
+  const entry = store.focusEntry;
+  const focusCheck = store.focusCheck;
+  store.focusEntry = undefined;
+  store.focusCheck = undefined;
+  if (!entry || !focusCheck) return;
+  entry.listeners.delete(focusCheck);
+  if (entry.listeners.size > 0) return;
+  entry.unsubscribeFocus?.();
+  entry.unsubscribeBlur?.();
+  entry.unsubscribeFocus = undefined;
+  entry.unsubscribeBlur = undefined;
+}
+
+/**
+ * Flip the latch and notify — only on the false → true transition. After
+ * that the snapshot never changes again, so React bails consumers out via
+ * `Object.is` and later focus flips cost no render. Warmth is terminal, so
+ * the settled timer and the focus registration are released here (the old
+ * effect cleanup on `everFocused`, now immediate); both teardowns are
+ * idempotent, so the final unsubscribe remains a no-op for them.
+ */
+function latchTabWarm(store: TabWarmStore): void {
+  if (store.warm) return;
+  store.warm = true;
+  store.cleanupSettled?.();
+  detachTabWarmFocus(store);
+  // Iterate a copy: a listener may unsubscribe (unmount) inside its callback.
+  for (const listener of [...store.listeners]) listener();
+}
+
+/**
+ * Start the two warm paths once: the first focus under this navigation, and
+ * the settled deadline with its AppState/InteractionManager deferral. The
+ * focus path joins the shared per-navigation entry above rather than
+ * registering its own listener pair — one pair per navigation however many
+ * warm (and focused) consumers it carries.
+ */
+function startTabWarm(
+  store: TabWarmStore,
+  navigation: TabFocusNavigationLike | null | undefined,
+  delayMs: number
+): void {
+  if (navigation?.addListener) {
+    const entry = getTabFocusEntry(navigation);
+    const focusCheck = () => {
+      if (entry.focused) latchTabWarm(store);
+    };
+    store.focusEntry = entry;
+    store.focusCheck = focusCheck;
+    entry.listeners.add(focusCheck);
+    if (!entry.unsubscribeFocus && !entry.unsubscribeBlur) {
+      const setFocused = (focused: boolean) => () => {
+        if (entry.focused === focused) return;
+        entry.focused = focused;
+        notifyTabFocusEntry(entry);
+      };
+      entry.unsubscribeFocus = navigation.addListener('focus', setFocused(true));
+      entry.unsubscribeBlur = navigation.addListener('blur', setFocused(false));
+      // Re-sync on attach: a transition between the first render and this
+      // subscription would otherwise be missed until the next one.
+      const nowFocused = navigation.isFocused?.();
+      if (nowFocused !== undefined && nowFocused !== entry.focused) {
+        entry.focused = nowFocused;
+        notifyTabFocusEntry(entry);
+      }
+    }
+    // Already focused (at attach, or flipped by the re-sync just above):
+    // latch now and never arm the settled path. The latch releases the
+    // focus registration again, so this costs no lingering listener.
+    if (entry.focused) {
+      latchTabWarm(store);
+      return;
+    }
+  }
+
+  let delivered = false;
+  let pending = false;
+  let cleanedUp = false;
+  let maxTimer: ReturnType<typeof setTimeout> | undefined;
+  let handle: { cancel: () => void } | undefined;
+  const timer = setTimeout(() => {
+    // Defer-not-drop: if backgrounded at the deadline, hold pending and
+    // flush on the next 'active' transition (a plain return would
+    // permanently un-warm this tab).
+    const appState = AppState.currentState as string | null | undefined;
+    if (appState !== 'background' && appState !== 'inactive') scheduleDeliver();
+    else pending = true;
+  }, delayMs);
+  const sub = AppState.addEventListener('change', (state) => {
+    if (state === 'active' && pending && !delivered) scheduleDeliver();
+  });
+  // One idempotent teardown shared by `deliver`, the latch, and the final
+  // unsubscribe. Settling a never-focused tab used to leave its AppState
+  // subscription registered for the whole session (the effect deps never
+  // changed, so cleanup never ran), checking dead flags on every
+  // transition; delivery now tears down immediately, and the later
+  // unsubscribe is a no-op. Function declarations so the timer/subscription
+  // above can reference `scheduleDeliver`/`deliver` before their definitions.
+  function cleanup() {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    clearTimeout(timer);
+    if (maxTimer) clearTimeout(maxTimer);
+    handle?.cancel();
+    sub.remove();
+  }
+  function deliver() {
+    if (delivered) return;
+    delivered = true;
+    cleanup();
+    latchTabWarm(store);
+  }
+  function scheduleDeliver() {
+    handle = InteractionManager.runAfterInteractions(deliver);
+    maxTimer = setTimeout(deliver, WARM_MAX_DEFERRAL_MS);
+  }
+  store.cleanupSettled = cleanup;
+}
+
+function teardownTabWarmStore(store: TabWarmStore): void {
+  store.cleanupSettled?.();
+  store.cleanupSettled = undefined;
+  detachTabWarmFocus(store);
+  store.started = false;
+}
+
 export function useTabWarm(delayMs: number = WARM_AFTER_MS): boolean {
-  const focused = useIsFocused();
-  // Latched during render: once focused, always warm. A render-phase state
-  // update is what React prescribes for state derived from a prop change, and
-  // it is applied before the commit, so no frame renders the tab cold.
-  const [everFocused, setEverFocused] = useState(focused);
-  if (focused && !everFocused) setEverFocused(true);
+  const navigation = useNavigation?.() as unknown as TabFocusNavigationLike | null | undefined;
+  // The per-instance latched store. Born warm when the tab is already
+  // focused — the `focused || everFocused` semantics at mount, with no
+  // render-phase latch: the snapshot below simply never goes back.
+  const storeRef = useRef<TabWarmStore | null>(null);
+  if (storeRef.current === null) {
+    storeRef.current = {
+      warm: navigation ? getTabFocusEntry(navigation).focused : false,
+      listeners: new Set(),
+      started: false,
+      focusEntry: undefined,
+      focusCheck: undefined,
+      cleanupSettled: undefined,
+    };
+  }
+  // eslint-disable-next-line react-hooks/refs -- the lazy-init pattern above: the store is created once and never reassigned, so reading it back here always yields that same identity (it only ever reads the latch's own fields, never drives render output beyond the boolean snapshot)
+  const store = storeRef.current;
 
-  const [settled, setSettled] = useState(false);
+  const subscribe = useCallback(
+    (onChange: () => void) => {
+      store.listeners.add(onChange);
+      // Attach once (and never once warm): subscribe starts the focus and
+      // settled paths; either flips the latch and notifies only then.
+      if (!store.started && !store.warm) {
+        store.started = true;
+        startTabWarm(store, navigation, delayMs);
+      }
+      return () => {
+        store.listeners.delete(onChange);
+        if (store.listeners.size > 0) return;
+        teardownTabWarmStore(store);
+      };
+    },
+    [navigation, delayMs, store]
+  );
+  const getSnapshot = useCallback(() => store.warm, [store]);
+  const warm = useSyncExternalStore(subscribe, getSnapshot, getServerTabFocusSnapshot);
+
+  let fallbackFocused: boolean | null | undefined;
+  if (!navigation) {
+    // No navigation to share (a router stub, or a consumer outside any
+    // navigator): read the per-instance hook directly, as `useTabFocused`
+    // above does. The branch is decided by the module shape, which never
+    // changes within a session, so hook order is constant per session even
+    // though it differs between the app and the stubs. Production always
+    // has a navigation, so this path never calls `useIsFocused`.
+    // eslint-disable-next-line react-hooks/rules-of-hooks -- environment-stable branch (see above)
+    fallbackFocused = useIsFocused();
+  }
+  // Persist the fallback latch after commit: a focused first frame reads
+  // warm via the return below, and this flips the store so a later blur
+  // cannot un-warm it.
   useEffect(() => {
-    if (everFocused) return;
-    let delivered = false;
-    let pending = false;
-    let cleanedUp = false;
-    let maxTimer: ReturnType<typeof setTimeout> | undefined;
-    let handle: { cancel: () => void } | undefined;
-    const timer = setTimeout(() => {
-      // Defer-not-drop: if backgrounded at the deadline, hold pending and
-      // flush on the next 'active' transition (a plain return would
-      // permanently un-warm this tab).
-      const appState = AppState.currentState as string | null | undefined;
-      if (appState !== 'background' && appState !== 'inactive') scheduleDeliver();
-      else pending = true;
-    }, delayMs);
-    const sub = AppState.addEventListener('change', (state) => {
-      if (state === 'active' && pending && !delivered) scheduleDeliver();
-    });
-    // One idempotent teardown shared by `deliver` and the effect cleanup.
-    // Settling a never-focused tab used to leave its AppState subscription
-    // registered for the whole session (the effect deps never changed, so
-    // cleanup never ran), checking dead flags on every transition; delivery
-    // now tears down immediately, and the later effect cleanup is a no-op.
-    // Function declarations so the timer/subscription above can reference
-    // `scheduleDeliver`/`deliver` before their textual definitions.
-    function cleanup() {
-      if (cleanedUp) return;
-      cleanedUp = true;
-      clearTimeout(timer);
-      if (maxTimer) clearTimeout(maxTimer);
-      handle?.cancel();
-      sub.remove();
-    }
-    function deliver() {
-      if (delivered) return;
-      delivered = true;
-      cleanup();
-      setSettled(true);
-    }
-    function scheduleDeliver() {
-      handle = InteractionManager.runAfterInteractions(deliver);
-      maxTimer = setTimeout(deliver, WARM_MAX_DEFERRAL_MS);
-    }
-    return cleanup;
-  }, [everFocused, delayMs]);
+    if (!navigation && fallbackFocused !== false) latchTabWarm(store);
+  }, [navigation, fallbackFocused, store]);
 
-  return focused || everFocused || settled;
+  return navigation ? warm : warm || (fallbackFocused ?? true);
 }

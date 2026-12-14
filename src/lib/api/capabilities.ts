@@ -238,11 +238,11 @@ export const MANAGEMENT_REQUIRED_COPY: Record<GatedCapability, { title: string; 
     // `generation.detail`, so the lookup above this gate works for them —
     // "Activity needs a Management key" contradicted it.
     title: '30-day history needs a Management key',
-    body: 'Your last 30 days of requests by day, model and provider are only available to a Management key. A regular key cannot read them.',
+    body: 'Your previous 30 completed days of requests by day, model and provider are only available to a Management key. A regular key cannot read them.',
   },
   'analytics.query': {
     title: 'Usage analytics needs a Management key',
-    body: 'Spend over time and the per-model and per-key breakdowns behind it are read with a Management key. A regular key can only see its own usage and limits.',
+    body: 'Spend over time and the per-model and per-key breakdowns behind it need a Management key. A regular key can see its own usage and limits and look up individual generations, but cannot read this account-wide analytics.',
   },
   'keys.manage': {
     title: 'Key management needs a Management key',

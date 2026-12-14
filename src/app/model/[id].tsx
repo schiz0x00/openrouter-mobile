@@ -30,7 +30,14 @@
 import * as Clipboard from 'expo-clipboard';
 import { Stack, useLocalSearchParams } from 'expo-router';
 import { useQueryClient } from '@tanstack/react-query';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   AccessibilityInfo,
   findNodeHandle,
@@ -40,7 +47,13 @@ import {
   View,
 } from 'react-native';
 
-import { isFreeVariant, pricePerMillion, vendorOf } from '../(tabs)/models';
+import {
+  isFreeVariant,
+  pricePerMillion,
+  resolveIconsRetryEpoch,
+  vendorOf,
+  type IconsRetryState,
+} from '../(tabs)/models';
 import {
   announce,
   Button,
@@ -76,6 +89,10 @@ import { ApiError, retryAfterRemainingMs, toApiError } from '../../lib/api/error
 import { modelPageUrl } from '../../lib/api/capabilities';
 import { isSafeIdentifier } from '../../lib/api/openrouter';
 import { openExternalOrSay } from '../../lib/external';
+import {
+  getPublicRestoreSettled,
+  subscribePublicRestoreSettled,
+} from '../../lib/storage/restoreSettled';
 import { useIsOnline } from '../../hooks/useTabWarm';
 import type { ModelEndpoint, Model, ModelPricingOverride } from '../../lib/api/schemas';
 import { PROSE_DISPLAY_CONTROL_RE } from '../../lib/api/schemas';
@@ -742,6 +759,13 @@ function overrideChipLabel(
   const base = baseIn + baseOut;
   const directions = new Set<'higher' | 'lower' | 'same'>();
   let conditionLabel: string | null = null;
+  // The chip's condition word must describe EVERY contributed entry, not
+  // just the first: [threshold-higher, clock-lower] rendered "Different
+  // rate above 128K tokens", hiding the time-window rate entirely. An
+  // entry with no expressible condition (reprices every request) or a
+  // second, different condition description conflicts — either way the
+  // neutral "(conditional pricing)" wording below is the honest label.
+  let conditionConflict = false;
   for (const o of overrides) {
     const inPrice = safePricePerMillion(o.prompt);
     const outPrice = safePricePerMillion(o.completion);
@@ -776,29 +800,35 @@ function overrideChipLabel(
       }
     }
     if (!contributed) continue;
-    if (conditionLabel === null) {
-      const described = describeOverride(o);
-      if (described) {
-        conditionLabel =
-          o.min_prompt_tokens !== null &&
-          o.min_prompt_tokens > 0 &&
-          (o.utc_start === null || o.utc_start === undefined) &&
-          (o.utc_end === null || o.utc_end === undefined) &&
-          !(Array.isArray(o.utc_days) && o.utc_days.length > 0)
-            ? `above ${formatTokens(o.min_prompt_tokens)} tokens`
-            : 'at certain times';
-      }
+    const described = describeOverride(o);
+    const thisCondition =
+      described === null
+        ? null
+        : o.min_prompt_tokens !== null &&
+            o.min_prompt_tokens > 0 &&
+            (o.utc_start === null || o.utc_start === undefined) &&
+            (o.utc_end === null || o.utc_end === undefined) &&
+            !(Array.isArray(o.utc_days) && o.utc_days.length > 0)
+          ? `above ${formatTokens(o.min_prompt_tokens)} tokens`
+          : 'at certain times';
+    if (thisCondition === null) {
+      conditionConflict = true;
+    } else if (conditionLabel === null) {
+      conditionLabel = thisCondition;
+    } else if (conditionLabel !== thisCondition) {
+      conditionConflict = true;
     }
   }
   if (directions.size === 0) return null;
+  const sharedConditionLabel = conditionConflict ? null : conditionLabel;
   if (directions.size > 1)
-    return conditionLabel
-      ? `Different rate ${conditionLabel}`
+    return sharedConditionLabel
+      ? `Different rate ${sharedConditionLabel}`
       : 'Different rate (conditional pricing)';
   const only = [...directions][0];
   const dirWord = only === 'higher' ? 'Higher' : only === 'lower' ? 'Lower' : 'Same';
-  return conditionLabel
-    ? `${dirWord} rate ${conditionLabel}`
+  return sharedConditionLabel
+    ? `${dirWord} rate ${sharedConditionLabel}`
     : `${dirWord} rate (conditional pricing)`;
 }
 
@@ -1031,8 +1061,22 @@ function deriveModelDetail(model: Model) {
   // when the minimum-threshold entry carries no other condition: an entry
   // applies only when ALL its conditions match, so a threshold+clock entry
   // does not raise the rate above the threshold outside its window.
+  // A separate priced clock/day entry reprices requests at EVERY size
+  // inside its window — including at/below the threshold — so the strong
+  // "Base rate …; a higher rate applies above it" clause is false beside
+  // one even when the threshold entry itself is condition-free. Any such
+  // entry defeats the strong clause (and with it the direction assertion
+  // below, which is gated on this flag), falling back to the neutral
+  // "when no other condition applies" wording.
+  const hasClockOrDayPricedOverride = overrides.some(
+    (o) =>
+      (o.utc_start !== null && o.utc_start !== undefined) ||
+      (o.utc_end !== null && o.utc_end !== undefined) ||
+      (Array.isArray(o.utc_days) && o.utc_days.length > 0)
+  );
   const lowestThresholdIsUnconditional =
     lowestThreshold !== null &&
+    !hasClockOrDayPricedOverride &&
     thresholdOverrides.some(
       (o) =>
         o.min_prompt_tokens === lowestThreshold &&
@@ -1060,6 +1104,11 @@ function deriveModelDetail(model: Model) {
   // reprices *every* request, so there is no "base rate below a threshold"
   // for the caption to name — the prefix below is gated off entirely then.
   const hasUnconditionalPricedOverride = overrides.some((o) => describeOverride(o) === null);
+  // "Free at base rate" is only true when a priced override exists but none
+  // is unconditional (#9, the catalog twin): an unconditional priced override
+  // reprices *every* request, so no request pays the $0 base rate and the
+  // Free claim is dropped outright below (chip and Price stat alike).
+  const freeAtBaseRate = hasPricedOverride && !hasUnconditionalPricedOverride;
   // Direction is only asserted after comparing the effective override price
   // (missing side inherits base) with the base blended price — a cheaper
   // threshold override must not be captioned "a higher rate applies".
@@ -1237,6 +1286,8 @@ function deriveModelDetail(model: Model) {
     requestPrice,
     extraPrices,
     hasPricedOverride,
+    hasUnconditionalPricedOverride,
+    freeAtBaseRate,
     prompt,
     completion,
     blended,
@@ -1261,6 +1312,17 @@ export default function ModelDetailScreen() {
   const modelQuery = useModel(modelId || null);
   const endpointsQuery = useModelEndpoints(modelId || null);
   const online = useIsOnline();
+  // Persisted-catalog restore still in flight (#4, the Models twin): while
+  // unsettled, "pending + offline + no data" on a deep-linked detail may
+  // just mean the stored catalog has not hydrated yet, so the offline
+  // branches below wait for it (the existing loading/skeleton surfaces)
+  // instead of flashing a confident "You are offline." over a model that
+  // appears seconds later with no action from the reader.
+  const restoreSettled = useSyncExternalStore(
+    subscribePublicRestoreSettled,
+    getPublicRestoreSettled,
+    getPublicRestoreSettled
+  );
   // One shared font-scale subscription at the root (#1): the stat-cell
   // flexBasis and the provider price-column width below derive from it as
   // props, so a mid-session Dynamic Type change resizes both exactly once
@@ -1297,6 +1359,29 @@ export default function ModelDetailScreen() {
     dataUpdatedAt: providerIconsUpdatedAt,
     error: iconsError,
   } = useProviderIconsWithMeta(endpointsQuery.data !== undefined);
+  // The stamp every logo actually sees (#1, the Models twin): gated through
+  // `resolveIconsRetryEpoch`, so a successful refetch returning the same
+  // map (the steady-state pull) does not bust every `ProviderCard` memo on
+  // its way to the logos' `retryKey` and reset every logo's failed-URI
+  // state. The epoch advances on a map change or an error → success
+  // recovery — the two cases a logo retry can help.
+  const [iconsRetryEpoch, setIconsRetryEpoch] = useState(providerIconsUpdatedAt);
+  const prevIconsRetryRef = useRef<IconsRetryState>({
+    icons: providerIcons,
+    hasError: iconsError != null,
+    epoch: providerIconsUpdatedAt,
+  });
+  useEffect(() => {
+    const prev = prevIconsRetryRef.current;
+    const next = {
+      icons: providerIcons,
+      hasError: iconsError != null,
+      epoch: providerIconsUpdatedAt,
+    };
+    prevIconsRetryRef.current = next;
+    const resolved = resolveIconsRetryEpoch(prev, next);
+    setIconsRetryEpoch((current) => (current === resolved ? current : resolved));
+  }, [providerIcons, iconsError, providerIconsUpdatedAt]);
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const refreshInFlightRef = useRef(false);
   const handleRefresh = useCallback(async () => {
@@ -1333,23 +1418,52 @@ export default function ModelDetailScreen() {
       endpointsQuery.error ? (toApiError(endpointsQuery.error).retryAfterUntil ?? 0) : 0,
       iconsError ? (toApiError(iconsError).retryAfterUntil ?? 0) : 0
     ) || undefined;
+  // Self-retiring wake at the deadline (the Models `nowTick` pattern,
+  // Screen's own wake shape): `refreshWaiting` below is computed from a
+  // clock, but nothing re-renders this root when the wait expires — the
+  // queries' own Retry-After timers only refetch when stale, so with
+  // fresh retained data they fire nothing at the deadline and every
+  // hand-rolled Try again stayed disabled indefinitely while pull (gated
+  // in-handler + by Screen's wake) worked again. One timeout straight to
+  // `refreshDisabledUntil` re-renders the root exactly once, at expiry.
+  const [refreshWaitNow, setRefreshWaitNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (refreshDisabledUntil === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const remaining = refreshDisabledUntil - Date.now();
+      if (remaining <= 0) {
+        setRefreshWaitNow(Date.now());
+        return;
+      }
+      // Cap the sleep (`setTimeout` overflows past ~24.8 days) and let the
+      // next wake recompute, exactly as Screen's wake does.
+      timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [refreshDisabledUntil]);
   const refreshWaiting =
     (modelQuery.error !== null &&
       modelQuery.error !== undefined &&
-      retryAfterRemainingMs(toApiError(modelQuery.error)) > 0) ||
+      retryAfterRemainingMs(toApiError(modelQuery.error), refreshWaitNow) > 0) ||
     (endpointsQuery.error !== null &&
       endpointsQuery.error !== undefined &&
-      retryAfterRemainingMs(toApiError(endpointsQuery.error)) > 0) ||
+      retryAfterRemainingMs(toApiError(endpointsQuery.error), refreshWaitNow) > 0) ||
     (iconsError !== null &&
       iconsError !== undefined &&
-      retryAfterRemainingMs(toApiError(iconsError)) > 0);
+      retryAfterRemainingMs(toApiError(iconsError), refreshWaitNow) > 0);
   const model = modelQuery.data;
-  // `providerIcons` / `providerIconsUpdatedAt` come from the single
-  // `useProviderIconsWithMeta` observer above: its success stamp is folded
-  // into every logo's failed-URI key (`retryKey`), so a pull-to-refresh
-  // that re-reads the same URLs after a transient failure re-enables them
-  // in place, not leaves mounted tiles on their initials until a
-  // reconnect or relaunch.
+  // `providerIcons` comes from the single `useProviderIconsWithMeta`
+  // observer above, and every logo's failed-URI key (`retryKey`) sees the
+  // gated `iconsRetryEpoch` derived from its success stamp there: a
+  // pull-to-refresh that re-reads the same URLs after a transient failure
+  // re-enables them in place (error → success advances the epoch), while a
+  // steady-state refetch with an identical map leaves every mounted tile
+  // — and every `ProviderCard` memo — alone, not leaves them on their
+  // initials until a reconnect or relaunch.
   // Incremental reveal: each press mounts at most one more page of cards, so
   // a 60-endpoint model never commits 800+ views in a single tap. The next
   // frame is scheduled from the effect body with a pure updater — never as
@@ -1503,11 +1617,26 @@ export default function ModelDetailScreen() {
     );
   }
 
-  if (!model && isOfflinePending(modelQuery.isPending, modelQuery.fetchStatus, online)) {
+  if (
+    !model &&
+    restoreSettled &&
+    isOfflinePending(modelQuery.isPending, modelQuery.fetchStatus, online)
+  ) {
     return (
-      <Screen testID="model-detail-screen">
+      <Screen
+        testID="model-detail-screen"
+        onRefresh={handleRefresh}
+        refreshing={manualRefreshing || modelQuery.isRefetching}
+        refreshDisabledUntil={refreshDisabledUntil}
+        refreshTitle={
+          Math.max(modelQuery.dataUpdatedAt, endpointsQuery.dataUpdatedAt) > 0
+            ? formatLastUpdated(Math.max(modelQuery.dataUpdatedAt, endpointsQuery.dataUpdatedAt))
+            : undefined
+        }
+      >
         <Stack.Screen options={{ title: vendorOf(modelId) || modelId }} />
         <ErrorState
+          announceOnMount
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
           onRetry={() => void modelQuery.refetch()}
           busy={modelQuery.isFetching}
@@ -1525,7 +1654,17 @@ export default function ModelDetailScreen() {
   const detailHeader = <Stack.Screen options={{ title: detailTitle }} />;
   if (!model && modelQuery.isPending) {
     return (
-      <Screen testID="model-detail-screen">
+      <Screen
+        testID="model-detail-screen"
+        onRefresh={handleRefresh}
+        refreshing={manualRefreshing || modelQuery.isRefetching}
+        refreshDisabledUntil={refreshDisabledUntil}
+        refreshTitle={
+          Math.max(modelQuery.dataUpdatedAt, endpointsQuery.dataUpdatedAt) > 0
+            ? formatLastUpdated(Math.max(modelQuery.dataUpdatedAt, endpointsQuery.dataUpdatedAt))
+            : undefined
+        }
+      >
         {detailHeader}
         <SkeletonPulse style={{ gap: theme.spacing.md }}>
           <SkeletonStats count={3} />
@@ -1573,6 +1712,7 @@ export default function ModelDetailScreen() {
           />
         ) : modelQuery.error ? (
           <ErrorState
+            announceOnMount
             error={apiError as ApiError}
             onRetry={() => void modelQuery.refetch()}
             // `ErrorState` renders its own retry only when retryable
@@ -1655,7 +1795,8 @@ export default function ModelDetailScreen() {
     supportedChips,
     requestPrice,
     extraPrices,
-    hasPricedOverride,
+    hasUnconditionalPricedOverride,
+    freeAtBaseRate,
     prompt,
     completion,
     blended,
@@ -1679,6 +1820,13 @@ export default function ModelDetailScreen() {
     fontScale >= 1.3 ? { flexBasis: Math.ceil(88 * fontScale) } : null,
   ];
   const scaledPriceColumnWidth = providerPriceColumnWidth(fontScale);
+  // Large-type uncapping (#172 residual): at 1.3x+ the capped price column
+  // leaves the provider name/meta ~89dp on a 360dp phone, where a 2-line
+  // cap still ellipsises the meta string and long names mid-word (and
+  // benchmark labels at AX sizes). The cards lift the cap entirely at
+  // large type and grow in the ScrollView instead of truncating decision
+  // data — the catalog row's `largeType` precedent.
+  const largeType = fontScale >= 1.3;
   // AA rows shed their prefix only when every row is AA (the header then
   // carries the name); in a mixed set `benchmarkRows` prefixes them, since
   // the header is generic there.
@@ -1724,16 +1872,19 @@ export default function ModelDetailScreen() {
   // pull-to-refresh / the web Refresh, which re-reads endpoints.
   const renderProvidersEmptySurface = (notFound: boolean) => (
     <>
-      {!notFound && endpointsQuery.isError ? (
-        <PartialNotice
-          failedCount={1}
-          noun="refresh"
-          onRetry={() => void handleRefresh()}
-          busy={endpointsQuery.isFetching}
-          paused={endpointsQuery.fetchStatus === 'paused'}
-          disabled={refreshWaiting}
-        />
-      ) : null}
+      {/* Always mounted (renders null while healthy): mounting only on
+          `isError` seeded the notice's transition ref with the failure
+          already present, so a native screen reader heard nothing when a
+          refresh behind the retained empty list failed. The deadline is
+          passed through so the notice retires its own disabled state. */}
+      <PartialNotice
+        failedCount={!notFound && endpointsQuery.isError ? 1 : 0}
+        noun="refresh"
+        onRetry={() => void handleRefresh()}
+        busy={endpointsQuery.isFetching}
+        paused={endpointsQuery.fetchStatus === 'paused'}
+        disabledUntil={refreshDisabledUntil}
+      />
       <Surface level="base" padding={theme.spacing.lg}>
         <Text variant="bodyStrong">No providers published</Text>
         <Text variant="callout" tone="secondary" style={styles.paragraphTop}>
@@ -1759,6 +1910,7 @@ export default function ModelDetailScreen() {
             <InlineLink
               role="link"
               label="View this model on openrouter.ai"
+              accessibilityLabel="View this model on openrouter.ai - provider list and pricing"
               accessibilityHint="Opens openrouter.ai in browser"
               onPress={openModelPage}
             />
@@ -1795,12 +1947,7 @@ export default function ModelDetailScreen() {
           {/* Both signals omitted (#0): the signalling wrapper subscribes
               at this leaf, so a focus/online flip re-renders only the logo,
               not the whole header. */}
-          <VendorLogo
-            vendor={vendor}
-            size={36}
-            icons={providerIcons}
-            retryKey={providerIconsUpdatedAt}
-          />
+          <VendorLogo vendor={vendor} size={36} icons={providerIcons} retryKey={iconsRetryEpoch} />
           <View style={styles.headerText}>
             {/* Keyed by the returned id, and copying only a safe identifier:
                 the validated requested id when the server's string fails
@@ -1836,19 +1983,28 @@ export default function ModelDetailScreen() {
         </View>
         <View style={styles.chipRow}>
           {blended === 0 ? (
-            <Chip
-              label={
-                // A priced conditional override reprices matching requests
-                // above a $0 base, so the unqualified claim is false for
-                // exactly the expensive ones ("at base rate" qualifies it).
-                `${
-                  extraPrices.length > 0 || (requestPrice !== null && requestPrice > 0)
-                    ? 'Free per token'
-                    : 'Free'
-                }${hasPricedOverride ? ' at base rate' : ''}`
-              }
-              tone="success"
-            />
+            hasUnconditionalPricedOverride ? (
+              // No request pays the $0 base rate — an unconditional priced
+              // override reprices all of them — so the Free claim is dropped
+              // outright (#9, mirroring the catalog), visual and spoken alike.
+              <Chip label="Base rate $0" tone="neutral" />
+            ) : (
+              <Chip
+                label={
+                  // A priced conditional override reprices matching requests
+                  // above a $0 base, so the unqualified claim is false for
+                  // exactly the expensive ones ("at base rate" qualifies it).
+                  // Condition-aware (#9): the qualifier is only claimed when
+                  // no unconditional override reprices every request.
+                  `${
+                    extraPrices.length > 0 || (requestPrice !== null && requestPrice > 0)
+                      ? 'Free per token'
+                      : 'Free'
+                  }${freeAtBaseRate ? ' at base rate' : ''}`
+                }
+                tone="success"
+              />
+            )
           ) : null}
           {/*
            * 28 of 464 live models carry an `expiration_date`. A model that is
@@ -1911,16 +2067,22 @@ export default function ModelDetailScreen() {
             // instead of three identical $0 figures that say nothing.
             <Stat
               label="Price"
-              value="Free"
-              tone="success"
+              // An unconditional priced override reprices every request, so
+              // no request is free at the $0 base (#9): the Free claim drops
+              // to the base-rate fact, mirroring the catalog row. A merely
+              // conditional override keeps "Free … at base rate" below.
+              value={hasUnconditionalPricedOverride ? 'Base rate $0' : 'Free'}
+              tone={hasUnconditionalPricedOverride ? 'primary' : 'success'}
               detail={
-                hasPricedOverride
-                  ? isFreeVariant(model.id)
-                    ? 'No charge per token at base rate on this variant'
-                    : 'No charge per token at base rate'
-                  : isFreeVariant(model.id)
-                    ? 'No charge per token on this variant'
-                    : 'No charge per token'
+                hasUnconditionalPricedOverride
+                  ? 'Priced override applies to all requests'
+                  : freeAtBaseRate
+                    ? isFreeVariant(model.id)
+                      ? 'No charge per token at base rate on this variant'
+                      : 'No charge per token at base rate'
+                    : isFreeVariant(model.id)
+                      ? 'No charge per token on this variant'
+                      : 'No charge per token'
               }
               tabular
             />
@@ -2022,6 +2184,7 @@ export default function ModelDetailScreen() {
                   <InlineLink
                     role="link"
                     label="View this model on openrouter.ai"
+                    accessibilityLabel="View this model on openrouter.ai - full supported parameters"
                     accessibilityHint="Opens openrouter.ai in browser"
                     onPress={openModelPage}
                   />
@@ -2039,7 +2202,7 @@ export default function ModelDetailScreen() {
       {benchmarks.length > 0 ? (
         <Section gap={theme.spacing.sm}>
           <SectionHeader title={benchmarksTitle} />
-          <BenchmarkCard rows={benchmarks} />
+          <BenchmarkCard rows={benchmarks} largeType={largeType} />
           {benchmarkOverflow > 0 ? (
             <View style={{ gap: theme.spacing.xs }}>
               <Text variant="caption" tone="tertiary">
@@ -2050,6 +2213,7 @@ export default function ModelDetailScreen() {
                 <InlineLink
                   role="link"
                   label="View this model on openrouter.ai"
+                  accessibilityLabel="View this model on openrouter.ai - all benchmarks"
                   accessibilityHint="Opens openrouter.ai in browser"
                   onPress={openModelPage}
                 />
@@ -2062,8 +2226,10 @@ export default function ModelDetailScreen() {
       {/* ---------------------------------------------------- providers -- */}
       <Section gap={theme.spacing.sm}>
         <SectionHeader title="Providers" />
-        {isOfflinePending(endpointsQuery.isPending, endpointsQuery.fetchStatus, online) ? (
+        {restoreSettled &&
+        isOfflinePending(endpointsQuery.isPending, endpointsQuery.fetchStatus, online) ? (
           <ErrorState
+            announceOnMount
             compact
             error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
             onRetry={() => void endpointsQuery.refetch()}
@@ -2082,6 +2248,7 @@ export default function ModelDetailScreen() {
           // branch was dead code while the empty check ran first, because
           // no data implies an empty providers list.
           <ErrorState
+            announceOnMount
             compact
             error={endpointsApiError as ApiError}
             onRetry={() => void endpointsQuery.refetch()}
@@ -2116,16 +2283,17 @@ export default function ModelDetailScreen() {
               good standing and subject to routing settings — the provider and price reached can
               differ from this public list.
             </Text>
-            {endpointsQuery.isError ? (
-              <PartialNotice
-                failedCount={1}
-                noun="refresh"
-                onRetry={() => void handleRefresh()}
-                busy={endpointsQuery.isFetching}
-                paused={endpointsQuery.fetchStatus === 'paused'}
-                disabled={refreshWaiting}
-              />
-            ) : null}
+            {/* Always mounted (renders null while healthy) so the
+                absent→present transition announces natively; the
+                deadline retires its own disabled state. */}
+            <PartialNotice
+              failedCount={endpointsQuery.isError ? 1 : 0}
+              noun="refresh"
+              onRetry={() => void handleRefresh()}
+              busy={endpointsQuery.isFetching}
+              paused={endpointsQuery.fetchStatus === 'paused'}
+              disabledUntil={refreshDisabledUntil}
+            />
             {endpointsQuery.data !== undefined ? (
               // No `error` here while the PartialNotice above is showing:
               // both would say “Couldn't refresh” and announce it twice.
@@ -2146,8 +2314,9 @@ export default function ModelDetailScreen() {
                   modelContext={model.context_length}
                   modelMaxCompletionTokens={positive(model.top_provider?.max_completion_tokens)}
                   priceColumnWidth={scaledPriceColumnWidth}
+                  largeType={largeType}
                   icons={providerIcons}
-                  iconsUpdatedAt={providerIconsUpdatedAt}
+                  iconsUpdatedAt={iconsRetryEpoch}
                   headRef={headRefFor(index)}
                 />
               ))}
@@ -2337,8 +2506,11 @@ const CopyableText = React.memo(function CopyableText({
  */
 const BenchmarkCard = React.memo(function BenchmarkCard({
   rows,
+  largeType = false,
 }: {
   rows: readonly BenchmarkRowData[];
+  /** Lift the 2-line label cap at large type so the card grows instead. */
+  largeType?: boolean;
 }) {
   const theme = useTheme();
   return (
@@ -2384,7 +2556,7 @@ const BenchmarkCard = React.memo(function BenchmarkCard({
             <Text
               variant="callout"
               tone="secondary"
-              numberOfLines={2}
+              numberOfLines={largeType ? undefined : 2}
               style={styles.benchmarkLabel}
             >
               {row.label}
@@ -2460,6 +2632,7 @@ const ProviderCard = React.memo(function ProviderCard({
   modelContext,
   modelMaxCompletionTokens,
   priceColumnWidth,
+  largeType = false,
   icons,
   iconsUpdatedAt,
   headRef,
@@ -2481,6 +2654,12 @@ const ProviderCard = React.memo(function ProviderCard({
    * being swallowed by the memo bail.
    */
   priceColumnWidth: number;
+  /**
+   * Large-type uncapping: lift the name/meta 2-line caps so the card grows
+   * (the price column stays capped, its figures wrap) instead of
+   * ellipsising the routing-decision data at 1.3x+/AX sizes.
+   */
+  largeType?: boolean;
   icons: ProviderIconMap;
   /** Icons-read success stamp, forwarded as the logo's `retryKey`. */
   iconsUpdatedAt: number;
@@ -2544,7 +2723,16 @@ const ProviderCard = React.memo(function ProviderCard({
       <View style={[styles.provider, { padding: theme.spacing.lg, gap: theme.spacing.sm }]}>
         <View
           ref={headRef}
-          {...(Platform.OS === 'web' ? ({ tabIndex: -1 } as Record<string, unknown>) : null)}
+          // Web reveal-focus target: a bare `tabIndex: -1` div is a generic
+          // element whose `aria-label` browsers ignore, so DOM focus after
+          // the 36-cap swap landed on a nameless element. `role="group"`
+          // (forwarded by RNW's View to the div — verified in its
+          // `forwardedProps`) makes the composed summary label a name
+          // browsers honour; RN's own `accessibilityRole` has no `group`
+          // value, hence the web-only DOM spread rather than a native prop.
+          {...(Platform.OS === 'web'
+            ? ({ tabIndex: -1, role: 'group' } as Record<string, unknown>)
+            : null)}
           accessible
           accessibilityLabel={[
             // The routing slug is the actionable fact — it is what goes in the
@@ -2617,11 +2805,11 @@ const ProviderCard = React.memo(function ProviderCard({
               />
             </View>
             <View style={styles.providerTitle}>
-              <Text variant="bodyStrong" numberOfLines={2}>
+              <Text variant="bodyStrong" numberOfLines={largeType ? undefined : 2}>
                 {provider.name}
               </Text>
               {meta.length > 0 ? (
-                <Text variant="caption" tone="tertiary" numberOfLines={2}>
+                <Text variant="caption" tone="tertiary" numberOfLines={largeType ? undefined : 2}>
                   {meta.join(' · ')}
                 </Text>
               ) : null}
@@ -2722,9 +2910,9 @@ const ProviderCard = React.memo(function ProviderCard({
          *
          * Native: visual only — every fact is already in the spoken head
          * summary above, so AT stops at the head and Copy tag. On web the
-         * hiding is NOT applied: the head's composed `aria-label` sits on
-         * a generic div browsers ignore, so hiding the chips too would
-         * silence status/limits/caching entirely — web AT browses them.
+         * hiding is NOT applied: web AT browses the chips as their own
+         * stops (the head's `role="group"` label is honoured there, but
+         * collapsing the chips into it is the native summary's job).
          */}
         {/* Mounted only when a chip is actually earned: the card body is a
             flex column with a gap, so an always-mounted empty wrap left a

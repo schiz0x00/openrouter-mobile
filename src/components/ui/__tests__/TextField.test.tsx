@@ -10,19 +10,22 @@
  *     the visible label as its accessibilityLabel.
  *   - The error announces on string transition only (ref compare), never
  *     per keystroke while the same error stands.
- *   - The hint/error slot reserves the hint's first rendered height
- *     (lines × caption lineHeight) as its minHeight floor, so an error
- *     swapping in cannot jump the content below; the row is a sunken
- *     surface context, so its eye/clear buttons press to the sunken fill.
+ *   - The hint/error slot reserves the hint's rendered height as its
+ *     minHeight floor — line count × caption lineHeight × fontScale,
+ *     derived per render, with an error-supplied field pre-seeded at one
+ *     scaled line — so an error swapping in cannot jump the content
+ *     below at any Dynamic Type size; the row is a sunken surface
+ *     context, so its eye/clear buttons press to the sunken fill.
  *   - Search variant rests with a visible hairline like the other variants
  *     (focus only recolours it to accent), with a clear button gated on
  *     value && onClear; the secure toggle calls onSecureToggle.
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react-native';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
 import {
   AccessibilityInfo,
+  Dimensions,
   Platform,
   StyleSheet,
   Text as RNText,
@@ -83,10 +86,21 @@ const eitherSurfacePressedSunken = [
   themes.dark.colors.surfacePressedSunken,
 ];
 const eitherPressed = [themes.light.colors.surfacePressed, themes.dark.colors.surfacePressed];
-const eitherTwoLineCaption = [
-  2 * themes.light.type.caption.lineHeight,
-  2 * themes.dark.type.caption.lineHeight,
+/** The sanitized scale the shared `useDisplayFontScale` store reports. */
+function windowFontScale(): number {
+  const fontScale = Dimensions.get('window').fontScale;
+  return Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+}
+
+const eitherCaptionLineHeight = [
+  themes.light.type.caption.lineHeight,
+  themes.dark.type.caption.lineHeight,
 ];
+
+/** `lines` caption line boxes at `scale`, in either theme. */
+function eitherScaledCaption(lines: number, scale: number): number[] {
+  return eitherCaptionLineHeight.map((lineHeight) => lines * lineHeight * scale);
+}
 
 function field(error?: string | null) {
   return (
@@ -234,27 +248,183 @@ describe('TextField hint/error slot reserve and sunken row', () => {
       const hint = screen.getByText('Paste the key', { includeHiddenElements: true });
       const slotOf = (node: { parent?: unknown }) => flatten(node.parent as never);
 
-      // Before the first layout the slot shrink-wraps: no floor yet.
-      expect(slotOf(hint).minHeight).toBeUndefined();
+      const scale = windowFontScale();
+      const eitherTwoLines = eitherScaledCaption(2, scale);
+
+      // `field()` hands the slot an `error` prop (null while valid), so
+      // before the first layout the reserve is the pre-seeded one scaled
+      // line, not a shrink-wrap.
+      expect(eitherScaledCaption(1, scale)).toContain(slotOf(hint).minHeight);
 
       // The hint wraps to two lines: the slot floor becomes 2 × caption
-      // lineHeight.
+      // lineHeight × fontScale (the jest window's scale is 2, so the
+      // unscaled product would read half the real two-line hint).
       await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}, {}] } });
-      await waitFor(() => expect(eitherTwoLineCaption).toContain(slotOf(hint).minHeight));
+      await waitFor(() => expect(eitherTwoLines).toContain(slotOf(hint).minHeight));
 
-      // First capture wins: a later one-line rewrap must not move the floor.
+      // The captured count is a floor: a later one-line rewrap must not
+      // shrink the slot under a standing/future error.
       await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}] } });
-      expect(eitherTwoLineCaption).toContain(slotOf(hint).minHeight);
+      expect(eitherTwoLines).toContain(slotOf(hint).minHeight);
 
       // The error swaps in for the hint under the same floor.
       const reserved = slotOf(hint).minHeight;
       await rerender(<ThemeProvider>{field('A key is required')}</ThemeProvider>);
       const errorText = screen.getByText('A key is required', { includeHiddenElements: true });
       expect(slotOf(errorText).minHeight).toBe(reserved);
-      expect(eitherTwoLineCaption).toContain(slotOf(errorText).minHeight);
+      expect(eitherTwoLines).toContain(slotOf(errorText).minHeight);
     } finally {
       announce.mockRestore();
       announce.mockClear();
+    }
+  });
+
+  it('scales the reserve by fontScale, so the slot holds at 2x across a hint-to-error swap', async () => {
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    // Installed before mount: the shared scale store re-syncs from
+    // `Dimensions.get` when its first subscriber mounts (the States /
+    // Controls fontScale pattern), so the first commit already reads 2x.
+    const dimensionsSpy = jest
+      .spyOn(Dimensions, 'get')
+      .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 2 }) as never);
+    try {
+      const { rerender } = await renderInTheme(field());
+      const hint = screen.getByText('Paste the key', { includeHiddenElements: true });
+      const slotOf = (node: { parent?: unknown }) => flatten(node.parent as never);
+      await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}, {}] } });
+      // Two real caption lines at 2x are 2 × 18 × 2 = 72dp; the old
+      // unscaled capture reserved 36dp — half its own hint.
+      const expected = eitherScaledCaption(2, 2);
+      await waitFor(() => expect(expected).toContain(slotOf(hint).minHeight));
+      const reserved = slotOf(hint).minHeight;
+      await rerender(<ThemeProvider>{field('A key is required')}</ThemeProvider>);
+      const errorText = screen.getByText('A key is required', { includeHiddenElements: true });
+      expect(slotOf(errorText).minHeight).toBe(reserved);
+      expect(expected).toContain(slotOf(errorText).minHeight);
+    } finally {
+      dimensionsSpy.mockRestore();
+      announce.mockRestore();
+      announce.mockClear();
+    }
+  });
+
+  it('re-derives the reserve when the font scale moves mid-session, instead of freezing a dp height', async () => {
+    // The single shared Dimensions subscription is refcounted, so a mock
+    // installed before mount captures it; each change event carries a
+    // full window frame, exactly as RN delivers them (the Display
+    // MoneyDisplay pattern). The captured dp product froze at first
+    // layout; the count-derived reserve must follow the scale.
+    const changeHandlers: ((event: {
+      window: { width: number; height: number; scale: number; fontScale: number };
+      screen: { width: number; height: number; scale: number; fontScale: number };
+    }) => void)[] = [];
+    const dimensionsSpy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
+      type: string,
+      handler: never
+    ) => {
+      if (type === 'change') changeHandlers.push(handler);
+      return { remove: jest.fn() };
+    }) as never);
+    try {
+      await renderInTheme(field());
+      const hint = screen.getByText('Paste the key', { includeHiddenElements: true });
+      const slotOf = (node: { parent?: unknown }) => flatten(node.parent as never);
+      await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}, {}] } });
+      // Seeded from the environment's window fontScale (2 in jest).
+      await waitFor(() =>
+        expect(eitherScaledCaption(2, windowFontScale())).toContain(slotOf(hint).minHeight)
+      );
+      expect(changeHandlers.length).toBeGreaterThan(0);
+
+      const frameAt = (fontScale: number) => ({ width: 360, height: 740, scale: 2, fontScale });
+      await act(async () => {
+        for (const handler of changeHandlers) handler({ window: frameAt(1), screen: frameAt(1) });
+      });
+      await waitFor(() => expect(eitherScaledCaption(2, 1)).toContain(slotOf(hint).minHeight));
+
+      await act(async () => {
+        for (const handler of changeHandlers) handler({ window: frameAt(3), screen: frameAt(3) });
+      });
+      await waitFor(() => expect(eitherScaledCaption(2, 3)).toContain(slotOf(hint).minHeight));
+    } finally {
+      dimensionsSpy.mockRestore();
+    }
+  });
+
+  it('pre-seeds one scaled line for an error-only field, so its first error cannot jump the sheet', async () => {
+    const announce = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    const minHeightsOf = (root: unknown): (number | undefined)[] => {
+      const found: (number | undefined)[] = [];
+      const walk = (node: unknown): void => {
+        if (!node || typeof node !== 'object') return;
+        const current = node as { props?: { style?: unknown }; children?: unknown };
+        found.push(flatten(current as never).minHeight as number | undefined);
+        const children = current.children;
+        if (Array.isArray(children)) children.forEach(walk);
+        else if (children && typeof children === 'object') walk(children);
+      };
+      walk(root);
+      return found;
+    };
+    const errorOnly = (error: string | null) => (
+      <TextField
+        label="Guardrail name"
+        error={error}
+        value=""
+        onChangeText={jest.fn()}
+        placeholder="e.g. Production"
+        testID="name-field"
+      />
+    );
+    try {
+      const { rerender } = await renderInTheme(errorOnly(null));
+      const seeded = eitherScaledCaption(1, windowFontScale());
+      // No hint exists to capture from and no error stands yet, but the
+      // `error` prop is supplied (null), so the empty slot already
+      // reserves its one scaled line.
+      expect(screen.queryByText('A guardrail needs a name.')).toBeNull();
+      expect(minHeightsOf(screen.toJSON()).some((h) => seeded.includes(h as number))).toBe(true);
+
+      await rerender(<ThemeProvider>{errorOnly('A guardrail needs a name.')}</ThemeProvider>);
+      const errorText = screen.getByText('A guardrail needs a name.', {
+        includeHiddenElements: true,
+      });
+      expect(seeded).toContain(flatten(errorText.parent as never).minHeight);
+    } finally {
+      announce.mockRestore();
+      announce.mockClear();
+    }
+  });
+
+  it('keeps zero reserve for a field that never passes an error prop (search)', async () => {
+    await renderInTheme(
+      <TextField
+        variant="search"
+        accessibilityLabel="Search keys"
+        value=""
+        onChangeText={jest.fn()}
+        placeholder="Search"
+        testID="search-field"
+      />
+    );
+    const minHeights: (number | undefined)[] = [];
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== 'object') return;
+      const current = node as { props?: { style?: unknown }; children?: unknown };
+      minHeights.push(flatten(current as never).minHeight as number | undefined);
+      const children = current.children;
+      if (Array.isArray(children)) children.forEach(walk);
+      else if (children && typeof children === 'object') walk(children);
+    };
+    walk(screen.toJSON());
+    // No caption reserve anywhere: the field pre-seed is keyed on the
+    // `error` prop being supplied, which a search field never does.
+    for (const seeded of eitherScaledCaption(1, windowFontScale())) {
+      expect(minHeights).not.toContain(seeded);
     }
   });
 

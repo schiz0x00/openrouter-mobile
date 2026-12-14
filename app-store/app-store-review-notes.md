@@ -204,9 +204,13 @@ not inherited by the next. None of what survives is account data: the theme
 preference is not linked to the user and is changeable in Settings, and the
 catalog/logo caches hold only public, unauthenticated content. The full wipe
 removes all of them: it resets the theme **and** visibility preferences, removes
-every `or.*` key, and clears the catalog and logo caches. On iOS, the
-app states in both sections that the Keychain survives reinstall under the same bundle id,
-so "delete the app" is not a revoke.
+every `or.*` key, and clears the catalog and logo caches. On iOS the
+reinstall-survival point sits in neither removal control: it is stated in the
+Security section — the 'Uninstalling is not a revoke' fact says deleting the app
+doesn't reliably remove the key, and 'The full security picture' disclosure adds
+that the Keychain survives reinstalling under the same bundle id, so "delete the
+app" is not a revoke. Disconnect and Delete all local data each state only that
+they remove the copy on this device and do not revoke the key at OpenRouter.
 
 ---
 
@@ -222,7 +226,7 @@ so "delete the app" is not a revoke.
   provider hosts) with no key or account data.
 - Two fixed attribution headers are sent on client requests (`HTTP-Referer`,
   `X-OpenRouter-Title` — `ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` lines
-  62-65). They are build-time constants containing no user information; they exist
+  63-66). They are build-time constants containing no user information; they exist
   because OpenRouter attributes public app rankings. One further header is
   conditional: `X-OpenRouter-App-Visibility: hidden` is sent only when the user
   turns on the marketplace-visibility toggle in Settings. Sent on every client
@@ -524,10 +528,14 @@ a connected key that was already deleted from the device.
 > and does the same for the key and the cache, and resets the marketplace-visibility
 > preference (`or.appVisibility.v1`) to off, but leaves the theme preference and the
 > public catalog/logo caches in place; it is shown whenever a key is connected, while
-> Delete all local data is always available. Both state
-> that this removes the key from the device but does not revoke it at OpenRouter, link to
-> https://openrouter.ai/settings/keys to do that, and note that on iOS the Keychain
-> survives reinstall under the same bundle id. The app does not create accounts, so the
+> Delete all local data is always available. Both controls state that they remove
+> the key from this device but do not revoke it at OpenRouter; Delete all local
+> data also carries a "Revoke the key at openrouter.ai" link row above its
+> confirmation. Neither control mentions iOS reinstall survival — that point is
+> in Settings > Security, where the "Uninstalling is not a revoke" fact and "The
+> full security picture" disclosure note that on iOS the Keychain survives
+> reinstall under the same bundle id, so deleting the app is not a revoke. The
+> app does not create accounts, so the
 > account-creation deletion clause does not apply; the credential clause is what is
 > engaged, and the wipe above is the mechanism.
 >

@@ -47,12 +47,18 @@ import Animated, {
   type SharedValue,
 } from 'react-native-reanimated';
 
+import { useRetryDeadlineNow } from '../../hooks/useRetryWaiting';
 import { useIsAppActive, useTabFocused } from '../../hooks/useTabWarm';
 
-import { retryAfterRemainingMs, type ApiError } from '../../lib/api/errors';
+import { displayRemedy, type ApiError } from '../../lib/api/errors';
 import { CREDITS_URL, KEYS_URL, MANAGEMENT_KEYS_URL } from '../../lib/api/capabilities';
 import { openExternal } from '../../lib/external';
-import { formatLastUpdated, formatRelative, formatWaitDuration } from '../../lib/format/dates';
+import {
+  formatLastUpdated,
+  formatRelative,
+  formatWaitDuration,
+  formatWaitDurationSpelled,
+} from '../../lib/format/dates';
 import { easeInOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
 import { Button } from './Button';
@@ -158,21 +164,29 @@ const PULSE_REST = 0.85;
 
 /**
  * The ONE pulse shared by every outermost `SkeletonPulse` in the app,
- * refcounted by mount. A screen composing several sibling pulses (the
- * Overview skeleton's six, Usage's six) used to run one infinite
+ * refcounted by ACTIVE pulses. A screen composing several sibling pulses
+ * (the Overview skeleton's six, Usage's six) used to run one infinite
  * `withRepeat` per pulse — six concurrent UI-thread opacity animations,
  * each writing its own native node every frame, for what reads as a single
  * app-wide "loading" breath. Now there is exactly one shared value and at
- * most one running animation for the whole app: the first outermost pulse
- * to mount (0→1) starts it, every other pulse merely reads the same value
- * in its animated style, and the last pulse to unmount (1→0) cancels it.
- * Created lazily through `makeMutable` (the hook-free factory
- * `useSharedValue` wraps) so no component instance owns an allocation, and
- * kept for the app's lifetime once created — cancelling at zero is what
- * stops the work, not recreating the value.
+ * most one running animation for the whole app: the first ACTIVE pulse
+ * (tab focused, app active, Reduce Motion off) claims it (0→1) and starts
+ * it, every other active pulse merely reads the same value in its animated
+ * style, and the last active claim released (1→0 — by blur, backgrounding,
+ * Reduce Motion, or unmount) cancels it and rests the value. A mounted but
+ * blurred/backgrounded pulse holds no claim, so a `withRepeat(-1)` never
+ * keeps evaluating for a skeleton in a tab nobody is looking at — the
+ * round-8 mount refcount cancelled only when EVERY pulse unmounted, which
+ * NativeTabs (keeping every tab mounted) made effectively never, so the
+ * infinite loop ran invisibly for the session. Created lazily through
+ * `makeMutable` (the hook-free factory `useSharedValue` wraps) so no
+ * component instance owns an allocation, and kept for the app's lifetime
+ * once created — cancelling at zero is what stops the work, not recreating
+ * the value.
  */
 let pulseOpacityShared: SharedValue<number> | null = null;
-let pulseMountCount = 0;
+/** Pulses currently holding the shared pulse (focused, app active, motion on). */
+let pulseActiveCount = 0;
 /** Whether the shared pulse's `withRepeat` is currently running (any pulse). */
 let pulseAnimationRunning = false;
 
@@ -291,52 +305,62 @@ function AnimatingSkeletonPulse({
     themeRef.current = theme;
   }, [theme]);
 
-  // Refcount registration: the mount that takes the count 0→1 is the one
-  // whose focused/motion effect below may start the shared animation; the
-  // unmount that takes it 1→0 cancels it and rests the value at the trough,
-  // ready for the next first pulse. Mount-only on purpose — focus and
-  // Reduce-Motion transitions are the next effect's job.
-  React.useEffect(() => {
-    const shared = sharedPulseOpacity();
-    pulseMountCount += 1;
-    return () => {
-      pulseMountCount -= 1;
-      if (pulseMountCount === 0) {
-        cancelAnimation(shared);
-        pulseAnimationRunning = false;
-        shared.value = PULSE_TROUGH;
-      }
-    };
-  }, []);
-
+  // Claim lifecycle, one effect keyed on the claim's own inputs: becoming
+  // active (focused + app active + motion allowed) increments the claim
+  // count and the 0→1 claim starts the shared `withRepeat`; losing any of
+  // those — blur, backgrounding, Reduce Motion, or unmount — runs this
+  // effect's cleanup, which decrements and the 1→0 release cancels + rests
+  // the value at the trough. The cleanup is returned ONLY on the counted
+  // path, so an instance that never claimed (mounted blurred, or under
+  // Reduce Motion) releases nothing on unmount — no double-decrement, and
+  // a starter unmounting while a blurred sibling stays mounted cannot
+  // strand the loop, because the blurred sibling never held a claim to
+  // keep it alive. A second active sibling's increment touches nothing, so
+  // the running phase is preserved (`RefreshLine`'s cancel-on-inactive
+  // contract, shared app-wide instead of per instance).
   React.useEffect(() => {
     const shared = sharedPulseOpacity();
     if (reduceMotion) {
       // Reduce Motion is app-global, so every pulse sees it: resting the
       // shared value here cannot strand a sibling that wanted the pulse.
-      cancelAnimation(shared);
-      pulseAnimationRunning = false;
+      // The previous run's cleanup already cancelled on the transition
+      // in, so only cancel when a loop is actually running (first mount
+      // under Reduce Motion, or a sibling that started it).
+      if (pulseAnimationRunning) {
+        cancelAnimation(shared);
+        pulseAnimationRunning = false;
+      }
       shared.value = PULSE_REST;
       return;
     }
-    if (!active || pulseAnimationRunning) {
-      // Blurred/backgrounded in this tab, or a sibling pulse already started
-      // the shared animation: either way this instance must not touch the
-      // value — cancelling would freeze a focused sibling's region, and
-      // re-assigning would restart the phase. If no focused pulse is
-      // driving it, the one shared animation idles until a pulse mounts
-      // focused or this tab regains focus (this effect re-runs then).
+    if (!active) {
+      // Blurred/backgrounded: hold no claim and touch nothing. If this
+      // instance was the starter, the previous run's cleanup already
+      // released the last claim — cancelling and resting the loop — so
+      // nothing keeps animating for a tab nobody can see until this effect
+      // re-runs on refocus and re-claims cleanly.
       return;
     }
-    pulseAnimationRunning = true;
-    shared.value = withRepeat(
-      withSequence(
-        withTiming(PULSE_PEAK, { duration: 750, easing: easeInOut(themeRef.current) }),
-        withTiming(PULSE_TROUGH, { duration: 750, easing: easeInOut(themeRef.current) })
-      ),
-      -1,
-      false
-    );
+    pulseActiveCount += 1;
+    if (pulseActiveCount === 1) {
+      pulseAnimationRunning = true;
+      shared.value = withRepeat(
+        withSequence(
+          withTiming(PULSE_PEAK, { duration: 750, easing: easeInOut(themeRef.current) }),
+          withTiming(PULSE_TROUGH, { duration: 750, easing: easeInOut(themeRef.current) })
+        ),
+        -1,
+        false
+      );
+    }
+    return () => {
+      pulseActiveCount -= 1;
+      if (pulseActiveCount === 0) {
+        cancelAnimation(shared);
+        pulseAnimationRunning = false;
+        shared.value = PULSE_TROUGH;
+      }
+    };
   }, [reduceMotion, active]);
 
   const animatedStyle = useAnimatedStyle(() => ({ opacity: opacity.value }));
@@ -1212,6 +1236,7 @@ export function PartialNotice({
   disabled = false,
   disabledUntil,
   alert = true,
+  announceOnMount = false,
 }: {
   failedCount: number;
   /**
@@ -1253,7 +1278,10 @@ export function PartialNotice({
    * retry's disabled state, so the retry re-enables at expiry with no
    * parent re-render. (A render-time `disabled={Date.now() < until}`
    * boolean instead froze the retry disabled until something unrelated
-   * re-rendered the screen.)
+   * re-rendered the screen.) While the wait runs the notice also SHOWS it
+   * (a "Wait 30s to retry" suffix beside the sentence) and spells it into
+   * the retry's accessible name — the wait was previously invisible,
+   * driving only the disabled state.
    */
   disabledUntil?: number;
   /**
@@ -1266,6 +1294,25 @@ export function PartialNotice({
    * notices with no such flip behind them.
    */
   alert?: boolean;
+  /**
+   * Announce the mount label once, on native, as well as later transitions.
+   * For the production shape — every caller conditionally mounts this
+   * notice inside its failure ternary, so a failed refresh over retained
+   * data is a FRESH mount already present, never an absent→present flip on
+   * a live instance — the default mount-seeded ref can never speak, and a
+   * screen-reader user reading the retained data heard nothing when the
+   * refresh behind it failed. Seeding the ref empty makes the mount label
+   * itself the transition (the `ErrorState` `announceOnMount` precedent),
+   * still gated on tab focused + app active: a mount while blurred speaks
+   * once on return, not over the focused tab. Opt-in because a notice
+   * already present at a screen's first mount is not a transition — pass
+   * it only where the mount IS the failure arriving (retained-data
+   * refresh failures with no `FreshnessNote` flip behind them; never
+   * beside `alert={false}`, which opts out of both announcements). Web is
+   * unaffected either way, like `ErrorState`: the `alert` role there is
+   * the live region.
+   */
+  announceOnMount?: boolean;
 }) {
   const theme = useTheme();
   const tabFocused = useTabFocused();
@@ -1275,13 +1322,16 @@ export function PartialNotice({
   // Native announcement (`ErrorState` precedent): the `alert` role never
   // announces on native, so announce the absent→present / changed label
   // transition instead. Seeded with the mount label (an already-present
-  // notice is not a transition), gated on the tab focused + app active
-  // WITHOUT advancing the ref while inactive — so a change made blurred
+  // notice is not a transition) unless `announceOnMount` seeds it empty —
+  // the conditionally-mounted retained-refresh shape, where the mount
+  // label IS the transition and the seeded ref otherwise silences it
+  // forever. Gated on the tab focused + app active WITHOUT advancing the
+  // ref while inactive — so a change (or a blurred mount) made blurred
   // announces exactly once, on the focused tab, on return. Web keeps the
   // assertive role; `alert={false}` opts out on both (the FreshnessNote
   // flip carries those). Hooks sit above the early return so the ref
   // tracks presence across mounts of the notice itself.
-  const prevLabelRef = React.useRef<string | null>(presentLabel);
+  const prevLabelRef = React.useRef<string | null>(announceOnMount ? null : presentLabel);
   React.useEffect(() => {
     if (!alert || Platform.OS === 'web') return;
     if (!tabFocused || !appActive) return;
@@ -1346,8 +1396,33 @@ export function PartialNotice({
   }, [disabledUntil, countdownActive, waiting]);
   if (failedCount <= 0) return null;
 
-  const retryName = retryAccessibilityLabel ?? `${label} — Retry`;
+  const baseRetryName = retryAccessibilityLabel ?? `${label} — Retry`;
+  // The spelled wait joins the retry's accessible NAME while a
+  // `disabledUntil` wait runs (the `ErrorState` pattern: its compact
+  // "58s" is named "Try again in 58 seconds"), so a screen-reader user
+  // lands on a disabled Retry that says why and for how long instead of a
+  // bare disabled "Retry". Name changes do not announce, so the per-tick
+  // rename speaks nothing; the announced `label` above stays static for
+  // the same reason — a wait folded into it would re-trip the transition
+  // announcement on every tick.
+  const retryName = waiting
+    ? `${baseRetryName} — try again in ${formatWaitDurationSpelled(waitSeconds * 1000)}`
+    : baseRetryName;
   const retryDisabled = busy || paused || disabled || waitSeconds > 0;
+  // The visible wait, compact like `ErrorState`'s button countdown
+  // ("Wait 30s to retry" / "Wait 2m to retry"). It renders as a sibling
+  // OUTSIDE the alert-labelled view: inside the live region a
+  // second-by-second remainder would re-announce assertively on web (and
+  // the region's label must stay the static failure sentence), while
+  // outside it sighted users finally see the wait the disabled Retry is
+  // honouring — previously `waitSeconds` drove only the disabled state,
+  // invisible. `tabular`: the figure changes every second under a minute
+  // and must not jitter the row's width as its digits change.
+  const waitSuffix = waiting
+    ? waitSeconds < 60
+      ? `Wait ${waitSeconds}s to retry`
+      : `Wait ${formatWaitDuration(waitSeconds * 1000)} to retry`
+    : null;
 
   return (
     <View style={[styles.noticeRow, { gap: theme.spacing.sm }, style]}>
@@ -1356,6 +1431,11 @@ export function PartialNotice({
           {label}
         </Text>
       </View>
+      {waitSuffix ? (
+        <Text variant="caption" tone="secondary" tabular style={styles.noticeText}>
+          {waitSuffix}
+        </Text>
+      ) : null}
       {onRetry ? (
         <InlineLink
           label="Retry"
@@ -1391,6 +1471,7 @@ export function Notice({
   body,
   level = 'base',
   alert = false,
+  announceOnMount = false,
   compact = false,
   style,
 }: {
@@ -1405,6 +1486,17 @@ export function Notice({
   level?: SurfaceLevel;
   /** Announces as an alert and takes a tone-coloured border. */
   alert?: boolean;
+  /**
+   * Announce the mount text once, on native, as well as later changes —
+   * for an alert notice conditionally mounted mid-session (its appearance
+   * IS the transition, e.g. a retained-data failure surfacing), where the
+   * default mount-seeded ref would silence it forever (the
+   * `PartialNotice`/`ErrorState` precedent). Still gated on tab focused +
+   * app active, so a blurred mount speaks once on return. Only meaningful
+   * with `alert` (the announcement is the alert's native channel); web is
+   * unaffected, the `alert` role being the live region there.
+   */
+  announceOnMount?: boolean;
   /** Tight inline form: smaller padding for a notice inside flowed content. */
   compact?: boolean;
   style?: StyleProp<ViewStyle>;
@@ -1423,12 +1515,13 @@ export function Notice({
   // `alert` role is inert on native, so an alert notice whose text
   // *changes* while mounted announces the new text. Seeded with the mount
   // text — a notice present at mount is not a transition (its text is an
-  // ordinary accessible stop; callers that mount a fresh alert notice
-  // mid-session own that announcement) — and gated on focused + active
-  // without advancing the ref while inactive, so the change speaks once
-  // on the focused tab. Web keeps the assertive region.
+  // ordinary accessible stop) — unless `announceOnMount` seeds it empty
+  // for a notice conditionally mounted mid-session, whose mount text IS
+  // the transition — and gated on focused + active without advancing the
+  // ref while inactive, so the change (or blurred mount) speaks once on
+  // the focused tab. Web keeps the assertive region.
   const alertText = `${title} ${body}`;
-  const prevAlertTextRef = React.useRef(alertText);
+  const prevAlertTextRef = React.useRef<string | null>(announceOnMount ? null : alertText);
   React.useEffect(() => {
     if (!alert || Platform.OS === 'web') return;
     if (!tabFocused || !appActive) return;
@@ -1574,27 +1667,12 @@ export function EmptyState({
 /* --------------------------------------------------------------- error -- */
 
 // The compact wait label (`formatWaitDuration`: "45 seconds", "2m", "1h
-// 30m") is imported from `lib/format/dates` — the one hoisted copy Connect's
-// retry-after hint shares — rather than a local duplicate here.
-
-/**
- * The spoken form of the countdown the retry button shows compactly
- * ("58s", "1h 05m"): a screen reader reads "58s" as "fifty-eight ess" and
- * the zero-padded minutes verbatim, so the button's accessible name spells
- * the wait out ("58 seconds", "1 hour 5 minutes"). Mirrors
- * `formatWaitDuration`'s rounding (exact seconds under a minute, whole
- * minutes rounded up above it); the visual label keeps the compact form.
- */
-function formatWaitDurationSpelled(waitSeconds: number): string {
-  if (waitSeconds < 60) return `${waitSeconds} second${waitSeconds === 1 ? '' : 's'}`;
-  const totalMinutes = Math.ceil(waitSeconds / 60);
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  const parts: string[] = [];
-  if (hours > 0) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
-  if (minutes > 0 || parts.length === 0) parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
-  return parts.join(' ');
-}
+// 30m") and its spoken form (`formatWaitDurationSpelled`: "58 seconds",
+// "1 hour 5 minutes" — a screen reader reads "58s" as "fifty-eight ess"
+// and the zero-padded minutes verbatim) are imported from
+// `lib/format/dates` — the one hoisted copy Connect's retry-after hint
+// shares — rather than local duplicates here. The visual labels keep the
+// compact form; only accessible names/prose spell the wait out.
 
 /**
  * The tappable destination behind a URL-bearing remedy. The remedy text
@@ -1648,7 +1726,7 @@ function remedyLinkFor(error: ApiError): { url: string; label: string } | null {
  *     is disabled with a live countdown until it elapses — never an enabled
  *     immediate retry under a long-wait remedy. The countdown measures the
  *     wait *remaining* against the deadline carried on the error
- *     (`retryAfterUntil`, via `retryAfterRemainingMs`), so remounting this
+ *     (`retryAfterUntil`, via the shared `useRetryDeadlineNow` ticker), so remounting this
  *     state part-way through the wait counts down what is actually left
  *     instead of restarting the full wait. The tick is gated on the tab
  *     being focused and the app active (the `SkeletonPulse`/`RefreshLine`
@@ -1676,6 +1754,7 @@ export function ErrorState({
   remedyAction,
   align = 'center',
   announceOnMount = false,
+  retryAccessibilityLabel: retryAccessibilityLabelProp,
 }: {
   error: ApiError;
   onRetry?: () => void;
@@ -1698,6 +1777,13 @@ export function ErrorState({
    * there, and the native-only path below is what this seeds.
    */
   announceOnMount?: boolean;
+  /**
+   * Caller-supplied accessible name for the retry button when several
+   * ErrorStates coexist (e.g. per-workspace cap reads on the Workspaces
+   * screen), ignored while a Retry-After countdown is running because the
+   * countdown's spelled name (below) describes the actual wait.
+   */
+  retryAccessibilityLabel?: string;
   /**
    * The retry is in flight. Renders the button's loading state (spinner +
    * disabled + `busy` announced) so a tap on "Try again" is visibly
@@ -1735,9 +1821,16 @@ export function ErrorState({
   const retryMs = error.retryAfterMs;
   const retryUntil = error.retryAfterUntil;
   const startAligned = align === 'start';
-  const [waitSeconds, setWaitSeconds] = React.useState(() =>
-    Math.ceil(retryAfterRemainingMs(error) / 1000)
-  );
+  // The countdown reads the shared per-deadline ticker (`useRetryDeadlineNow`):
+  // one adaptive wake chain per `retryUntil` for every consumer on screen,
+  // gated on tab focused + app active and snapping onto the deadline on
+  // regaining view — no private per-instance timer here. Derived from the
+  // deadline every render, so a new error carrying a new deadline (or none)
+  // re-seeds the wait immediately, and a deadline already part-elapsed at
+  // mount counts down only what is left.
+  const deadlineNow = useRetryDeadlineNow(retryUntil);
+  const waitSeconds =
+    retryUntil === undefined ? 0 : Math.max(0, Math.ceil((retryUntil - deadlineNow) / 1000));
   // The remedy opener failed to hand its URL to a browser (no handler, a
   // restricted work profile, …). The opener *announces* that, but
   // a sighted user who tapped a dead row got no visible explanation — the
@@ -1762,20 +1855,6 @@ export function ErrorState({
   // second browser hand-off.
   const remedyEpochRef = React.useRef(0);
   const remedyInFlightRef = React.useRef(false);
-  // Snap to the deadline on *regaining* view (render-phase adjustment, the
-  // `useTabWarm` latch pattern): while blurred/backgrounded no timer runs,
-  // so the displayed wait is stale by however long the screen was hidden —
-  // regaining focus recomputes it from `retryAfterUntil` in the same render
-  // rather than waiting for the next scheduled wake (up to a minute away
-  // at minute-precision cadence). Seeded with the mount visibility, so a
-  // mount already focused never snaps (the initial state is exact).
-  const [prevCountdownActive, setPrevCountdownActive] = React.useState(countdownActive);
-  if (countdownActive !== prevCountdownActive) {
-    setPrevCountdownActive(countdownActive);
-    if (countdownActive) {
-      setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
-    }
-  }
   // Native announcement, mirroring TextField's error transition: the
   // `alert` role never enters the native accessibility tree (its block is
   // not `accessible`, so its retry stays independently focusable), so on
@@ -1792,12 +1871,11 @@ export function ErrorState({
   // (and, the refs already advanced, stayed silent on return). Returning
   // early here leaves the refs at their last-seen values, so regaining
   // focus re-runs this effect (it is in the deps) and announces exactly
-  // that one change, once, on the focused tab only. The wait recompute
-  // below is likewise deferred — the render-phase snap above already
-  // recomputes `waitSeconds` from the deadline on regaining view.
+  // that one change, once, on the focused tab only. The wait needs no
+  // such deferral here: it is derived above from the shared ticker, which
+  // snaps onto the deadline when its subscriber comes active again.
   const prevMessageRef = React.useRef<string | null>(announceOnMount ? null : error.message);
   const prevRemedyRef = React.useRef(error.remedy);
-  const prevRetryRef = React.useRef(retryUntil);
   const prevBusyRef = React.useRef(busy);
   // The headline/remedy as they stood *before* the in-flight retry started
   // (captured from the prev refs at the busy rising edge, below): the web
@@ -1811,10 +1889,6 @@ export function ErrorState({
   );
   React.useEffect(() => {
     if (!countdownActive) return;
-    if (prevRetryRef.current !== retryUntil) {
-      prevRetryRef.current = retryUntil;
-      setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
-    }
     const messageChanged = prevMessageRef.current !== error.message;
     const remedyChanged = prevRemedyRef.current !== error.remedy;
     // Busy rising (capture BEFORE the prev refs advance below): the texts
@@ -1827,11 +1901,11 @@ export function ErrorState({
     if (remedyChanged) prevRemedyRef.current = error.remedy;
     if (messageChanged) {
       prevMessageRef.current = error.message;
-      // A new message is a new failure (e.g. a retry that failed again):
-      // restart its wait from the deadline the new error carries, whatever
-      // it is now — still the remaining wait, never a fresh full restart
-      // of a wait part of which has already elapsed.
-      setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
+      // A new message is a new failure (e.g. a retry that failed again).
+      // Its wait needs no restart here: `waitSeconds` is derived above
+      // from the deadline the new error carries — still the remaining
+      // wait, never a fresh full restart of a wait part of which has
+      // already elapsed.
     }
     // A retry that fails again with the *same* message is still a new
     // failure, but the message compare above cannot see it — the busy
@@ -1855,51 +1929,18 @@ export function ErrorState({
     } else if (messageChanged || busyEnded) {
       announce(error.message);
     }
-  }, [error, error.message, retryUntil, busy, countdownActive]);
+  }, [error, error.message, busy, countdownActive]);
   const waiting = waitSeconds > 0;
-  // The wait's *presence* on the error (a server-named wait), keyed here —
-  // above the ticker — because both the ticker gate and the remedy
-  // suppression below read it. Suppression keys on presence, not on the
-  // derived `waitLabel`, so the suppressed server wait-remedy cannot
-  // resurrect the moment the countdown expires (see below).
-  const hasServerWait = retryMs !== undefined || retryUntil !== undefined;
-  // Tick whenever the wait is *displayed*, which is whenever `waitLabel`
-  // renders — and that prose renders even with no retry button (no
+  // The wait's *presence* on the error (a server-named wait), keyed on
+  // presence for the remedy suppression below — not on the derived
+  // `waitLabel`, so the suppressed server wait-remedy cannot resurrect the
+  // moment the countdown expires (see below). The tick itself lives in
+  // the shared ticker above and runs whenever this state subscribes —
+  // whenever the wait prose renders, including with no retry button (no
   // `onRetry`, e.g. sheet mutation errors, or a non-retryable error
-  // carrying a wait). Gating the tick on the button froze that prose on
-  // its mount value forever: "Wait about 2m…" still on screen long after
-  // the wait elapsed. `waiting` (the boolean, not `waitSeconds`) in the
-  // deps means a tick that changes the seconds does not recreate the
-  // timer — `schedule()` below reschedules itself per wake.
-  React.useEffect(() => {
-    if (!waiting || !hasServerWait) return;
-    if (!countdownActive) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const schedule = () => {
-      const remaining = retryAfterRemainingMs(error);
-      if (remaining <= 0) {
-        setWaitSeconds(0);
-        return;
-      }
-      // Adaptive cadence: the label is second-precise below a minute and
-      // minute-precise at/above it (`formatWaitDuration` ceils minutes), so
-      // above 60s the next *visible* change is the next minute boundary —
-      // sleep straight to it instead of waking every second for a label
-      // that changes once a minute (or, for hour-plus waits, ~3600 times).
-      const delay =
-        remaining > 60_000 ? remaining - (Math.ceil(remaining / 60_000) - 1) * 60_000 : 1000;
-      timer = setTimeout(() => {
-        setWaitSeconds(Math.ceil(retryAfterRemainingMs(error) / 1000));
-        schedule();
-      }, delay);
-    };
-    schedule();
-    return () => {
-      if (timer !== undefined) clearTimeout(timer);
-    };
-    // `waiting`/`hasServerWait`/`countdownActive` (not `waitSeconds`) so the
-    // timer is rescheduled per wake, not recreated on every render.
-  }, [error, countdownActive, waiting, hasServerWait]);
+  // carrying a wait), so the prose can never freeze on its mount value
+  // claiming a wait long after it elapsed.
+  const hasServerWait = retryMs !== undefined || retryUntil !== undefined;
   // Derived from the *remaining* wait (`waitSeconds`), never the error's
   // original `retryAfterMs`: mounted part-way through, the prose must agree
   // with the button's countdown ("Wait about 1m…" beside "Try again in 1m"), and at zero both statements retire together instead of the
@@ -1917,15 +1958,22 @@ export function ErrorState({
   // of a server wait, not on `waitLabel`: keying it on the (derived) label
   // would resurrect the "Wait 1m…" remedy the moment the countdown
   // expired and `waitLabel` suppressed itself, printing the wait above the
-  // now-enabled button. (`hasServerWait` itself is derived above, beside
-  // the ticker gate that also reads it.)
-  const showRemedy =
-    error.remedy !== undefined && !(hasServerWait && error.remedy.startsWith('Wait '));
+  // now-enabled button. (`hasServerWait` itself is derived above.)
   const remedyLink = remedyLinkFor(error);
+  // The prose remedy as shown beside the built-in link row: with a link
+  // row rendering, `displayRemedy` strips the destination the row already
+  // names (the link row — and, on failure, the "couldn't open" text —
+  // still name it). Only applied where that row actually renders (not a
+  // caller `remedyAction`), so no destination is ever dropped without its
+  // link row; announcement/busy refs above stay keyed on the stored
+  // `error.remedy` identity.
+  const shownRemedy = remedyLink && !remedyAction ? displayRemedy(error) : error.remedy;
+  const showRemedy =
+    shownRemedy !== undefined && !(hasServerWait && shownRemedy.startsWith('Wait '));
   // A new error (or a new remedy destination) retires a previous opener
   // failure: the visible "couldn't open" text names the *old* URL and
   // would linger over a different remedy. Render-phase adjustment (the
-  // `prevCountdownActive` latch pattern above), keyed on primitives — the
+  // latch pattern), keyed on primitives — the
   // remedy URL plus the message — not the `remedyLink` object:
   // `remedyLinkFor` returns a fresh object per render, so an object-keyed
   // reset would fire the render after the flag was set and the failure
@@ -1959,7 +2007,9 @@ export function ErrorState({
   // as "fifty-eight ess"; "1h 05m" zero-pads) — the visible label above is
   // unchanged deliberate alignment, only what assistive tech speaks differs.
   const retryAccessibilityLabel =
-    waitSeconds > 0 ? `Try again in ${formatWaitDurationSpelled(waitSeconds)}` : undefined;
+    waitSeconds > 0
+      ? `Try again in ${formatWaitDurationSpelled(waitSeconds * 1000)}`
+      : retryAccessibilityLabelProp;
   return (
     <View
       style={[
@@ -2019,7 +2069,7 @@ export function ErrorState({
             center={!startAligned}
             style={{ marginTop: theme.spacing.sm, maxWidth: 340 }}
           >
-            {error.remedy}
+            {shownRemedy}
           </Text>
         ) : null}
       </View>
@@ -2028,6 +2078,7 @@ export function ErrorState({
           variant="callout"
           tone="secondary"
           center={!startAligned}
+          accessibilityLabel={`Wait about ${formatWaitDurationSpelled(waitSeconds * 1000)} before trying again.`}
           style={{ marginTop: showRemedy ? theme.spacing.xs : theme.spacing.sm, maxWidth: 340 }}
         >
           {waitLabel}
@@ -2080,6 +2131,13 @@ export function ErrorState({
       {onRetry && error.retryable ? (
         <Button
           label={retryLabel}
+          // Tabular figures while the countdown ticks: the label is a
+          // shrink-wrapped button around a figure that changes every
+          // second ("Try again in 58s" → "57s"), and the label's
+          // proportional `bodyStrong` digits made the button breathe
+          // wider/narrower each tick — the jitter the tabular flag exists
+          // to prevent (Text.tsx's founding rule).
+          labelTabular={waitSeconds > 0}
           accessibilityLabel={retryAccessibilityLabel}
           onPress={onRetry}
           // Paused wins over busy for the spinner: a paused read is not
@@ -2199,12 +2257,15 @@ export function NoKeyState({
  * first child is a `View` row wrapping the paragraph (Connect's "Why this
  * matters") must land on the text inside it, not on the wrapper: a plain
  * `View` is not an accessibility element on iOS, so focusing it was a
- * silent no-op (`Sheet`'s header lesson). Returns the tree unchanged when
- * no direct `Text` descendant exists (text produced inside a child
- * component is opaque to this walk) — the caller then falls back to
- * relying on the toggle's expanded state + insertion order rather than
- * focusing a non-element. An existing ref on the found element is chained,
- * never replaced.
+ * silent no-op (`Sheet`'s header lesson). Handles a top-level children
+ * ARRAY (every multi-child JSX disclosure — Settings' legal/security/about
+ * sections) by mapping it with the same shared capture flag: an array is
+ * not a valid element, so the walk must enter it explicitly or the first
+ * text is never found and the iOS focus move silently no-ops. Returns the
+ * tree unchanged when no direct `Text` descendant exists (text produced
+ * inside a child component is opaque to this walk) — the caller then
+ * falls back to announcing the title rather than focusing a non-element.
+ * An existing ref on the found element is chained, never replaced.
  */
 function withFirstTextRef(
   children: React.ReactNode,
@@ -2212,6 +2273,15 @@ function withFirstTextRef(
 ): React.ReactNode {
   let captured = false;
   const walk = (node: React.ReactNode): React.ReactNode => {
+    if (Array.isArray(node)) {
+      let changed = false;
+      const mapped = React.Children.map(node, (child) => {
+        const next = walk(child);
+        if (next !== child) changed = true;
+        return next;
+      });
+      return changed ? mapped : node;
+    }
     if (!React.isValidElement(node)) return node;
     const type: unknown = node.type;
     if (type === Text || type === RNText) {
@@ -2316,10 +2386,13 @@ export function Disclosure({
   // plain `View` is not an accessibility element, so `setAccessibilityFocus`
   // on the wrapper was a silent no-op on iOS — focus the first *text*
   // descendant instead (a real accessibility element; `withFirstTextRef`
-  // above), and when the subtree has no direct `Text` to land on, fall back
-  // to the toggle's expanded state + insertion order and call nothing.
-  // Android's `setAccessibilityFocus` is an empty stub, so it announces the
-  // disclosure title instead (`Sheet`'s Android parity pattern).
+  // above), and when the subtree has no direct `Text` to land on (text
+  // rendered inside a child component — opaque to the walk), fall back to
+  // announcing the title like Android does rather than silently keeping
+  // focus on the toggle while the revealed text sits below the fold
+  // unlanded-on. Android's `setAccessibilityFocus` is an empty stub, so it
+  // always announces the disclosure title (`Sheet`'s Android parity
+  // pattern).
   const contentRef = React.useRef<View>(null);
   const firstTextRef = React.useRef<unknown>(null);
   const captureFirstText = React.useCallback((node: unknown) => {
@@ -2344,7 +2417,17 @@ export function Disclosure({
       return;
     }
     const textNode = firstTextRef.current;
-    if (textNode == null) return;
+    if (textNode == null) {
+      // No direct `Text` was captured — the revealed text is produced
+      // inside a child component the walk cannot see through (Connect's
+      // `Bullet` paragraphs), or there is no text at all. Announce the
+      // title (the Android branch's parity move) instead of returning
+      // silently: focus staying on the toggle with the new text below the
+      // fold unlanded-on reads as "nothing happened" to a VoiceOver user.
+      // Never focus the plain wrapper — that was the original silent no-op.
+      announce(title);
+      return;
+    }
     try {
       const tag = findNodeHandle(textNode as never);
       const target = tag ?? textNode;
@@ -2387,10 +2470,17 @@ export function Disclosure({
             // the tokens, where an opacity dim over transparent was not.
             backgroundColor: pressed || hovered ? theme.colors.surfacePressed : 'transparent',
           },
+          // Inset (`outlineOffset: -2`, the `ListRow`/`ToggleRow` rationale
+          // in Controls.tsx): drawn inside the row box, so this full-width
+          // row keeps a whole focus ring inside an overflow-hidden host
+          // (a Section/card surface) instead of its side bars being
+          // clipped to stray strokes — and the ring never spills past the
+          // host edge. Harmless on non-clipping hosts.
           focused
             ? {
                 outlineColor: theme.colors.accent,
                 outlineWidth: 2,
+                outlineOffset: -2,
                 outlineStyle: 'solid' as const,
               }
             : null,

@@ -81,12 +81,21 @@ export function Surface({
           // shadow; base separates with the plain border plus the card shadow
           // (in light, where white cards on the near-white ground would
           // otherwise read as a hairline alone). Dark elevation is all zeros,
-          // so spreading it costs nothing there.
+          // so spreading it costs nothing there. A bordered sunken well pairs
+          // `borderStrong` with its fill: the sunken fill itself is only
+          // ~1.02:1 (dark) / ~1.07:1 (light) against the page ground, so the
+          // plain `border` hairline (~1.17:1 / ~1.24:1) leaves the well
+          // reading as loose text on a low-end screen — the same pairing
+          // `States.tsx`'s sunken discs and BYOK's bordered sunken wells use.
           shouldBorder
             ? {
                 borderWidth: theme.hairline,
                 borderColor:
-                  level === 'elevated' ? theme.colors.borderElevated : theme.colors.border,
+                  level === 'elevated'
+                    ? theme.colors.borderElevated
+                    : level === 'sunken'
+                      ? theme.colors.borderStrong
+                      : theme.colors.border,
               }
             : null,
           level === 'elevated'

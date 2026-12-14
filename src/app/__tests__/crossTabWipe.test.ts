@@ -215,6 +215,56 @@ describe('crossTabWipe', () => {
     expect(onWipe).not.toHaveBeenCalled();
   });
 
+  it('ignores far-future broadcast/sentinel stamps so they cannot poison the handled high-water mark', () => {
+    // Mirror _layout.handleCrossTabWipe: receipt is gated on
+    // markCrossTabWipeHandled. A clock excursion in the publishing tab
+    // (device clock set ahead, corrected afterwards) must not be recorded
+    // as lastHandledWipeAt — otherwise the next genuine wipe, stamped
+    // with the corrected real now, fails `at <= lastHandledWipeAt` and is
+    // silently ignored until reload.
+    const handled: number[] = [];
+    unsubscribe = subscribeCrossTabWipe((at) => {
+      if (markCrossTabWipeHandled(at)) handled.push(at);
+    });
+
+    const now = Date.now();
+    // Far-future over both channels: a year-9999-class broadcast stamp and
+    // a one-hour-ahead broadcast + sentinel.
+    deliverToSubscribers({
+      type: 'or.credential-wiped',
+      at: now + 100 * 365 * 24 * 60 * 60 * 1000,
+      source: 'tab-a',
+    });
+    deliverToSubscribers({ type: 'or.credential-wiped', at: now + 3_600_000, source: 'tab-a' });
+    const callbacks = windowListeners.get('storage') ?? [];
+    callbacks.forEach((callback) =>
+      callback({ key: CROSS_TAB_WIPE_STORAGE_KEY, newValue: String(now + 3_600_000) })
+    );
+    expect(handled).toEqual([]);
+    // The sentinel read used by the foreground sweep rejects it too.
+    storage.setItem(CROSS_TAB_WIPE_STORAGE_KEY, String(now + 3_600_000));
+    expect(readCrossTabWipeSentinel()).toBeNull();
+
+    // The subsequent genuine, real-time wipe is still handled.
+    const realAt = Date.now();
+    deliverToSubscribers({ type: 'or.credential-wiped', at: realAt, source: 'tab-a' });
+    expect(handled).toEqual([realAt]);
+  });
+
+  it('still accepts a wipe stamped slightly ahead of this tab’s clock (within the skew bound)', () => {
+    const onWipe = jest.fn();
+    unsubscribe = subscribeCrossTabWipe(onWipe);
+    // Same-device tabs share one clock, so a genuine stamp can only be
+    // momentarily ahead; the bound allows generous headroom (pinned here
+    // with slack on both sides so the case is not timing-flaky).
+    const ahead = Date.now() + 60_000;
+    deliverToSubscribers({ type: 'or.credential-wiped', at: ahead, source: 'tab-a' });
+    expect(onWipe).toHaveBeenCalledWith(ahead, 'disconnect');
+    const justBeyond = Date.now() + 301_000;
+    deliverToSubscribers({ type: 'or.credential-wiped', at: justBeyond, source: 'tab-a' });
+    expect(onWipe).toHaveBeenCalledTimes(1);
+  });
+
   it('counts each wipe once, and only wipes newer than this session’s connection', () => {
     expect(markCrossTabWipeHandled(1000)).toBe(true);
     // The same wipe over the second channel (and a sweep re-check) is a no-op.

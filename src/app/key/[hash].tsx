@@ -49,7 +49,7 @@ import { openExternalOrSay } from '../../lib/external';
 import { useQueryClient } from '@tanstack/react-query';
 import { router, Stack, useIsFocused, useLocalSearchParams, useNavigation } from 'expo-router';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { View, type TextStyle } from 'react-native';
+import { InteractionManager, View, type TextStyle } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
 import { FreshnessNote } from '../../components/FreshnessNote';
@@ -92,6 +92,7 @@ import {
   Text,
   TextField,
   ToggleRow,
+  useScaledLineHeight,
 } from '../../components/ui';
 import { NO_KEY_HEADLINES } from '../../components/ui/States';
 import {
@@ -184,6 +185,56 @@ function onOff(value: boolean | null | undefined): string {
 }
 
 /**
+ * Upper bound on the post-delete credential probe (`GET /key`) wait. The
+ * shared client already allows 20s per attempt ×3 with backoff; left
+ * unbounded the probe could hold the delete sheet non-dismissible for over a
+ * minute. Aborting at this bound reads as inconclusive (see `afterDelete`),
+ * which safely stays connected for the next foreground verify to settle.
+ */
+const DELETE_PROBE_TIMEOUT_MS = 10_000;
+
+/**
+ * Bounded wait for the push transition to drain before the below-the-fold
+ * sections (usage windows, key facts, danger zone) mount — the generation
+ * detail's heavy-reveal race (`HEAVY_REVEAL_TIMEOUT_MS` there), without the
+ * `transitionEnd` leg: this screen traditionally reads `useNavigation` only
+ * for the dirty guard, and `InteractionManager` already waits for the
+ * transition's interactions to drain on its own.
+ */
+const BELOW_FOLD_REVEAL_TIMEOUT_MS = 1000;
+
+/**
+ * Mount latch for the below-the-fold sections. The status strip and edit
+ * form mount in the first commit; everything from Usage by window down
+ * (~90 native views) waits until interactions drain, so the push transition
+ * never competes with their mount commit on a $150 Android. The timeout
+ * bounds the wait when interactions never drain (continuous scrolling):
+ * the sections pop in below the fold rather than never appearing. A plain
+ * rAF would fire next frame — still inside the transition — which is why
+ * this is `runAfterInteractions`, mirroring `useTabWarm`'s delivery.
+ */
+function useBelowFoldReady(): boolean {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    if (ready) return;
+    let settled = false;
+    const reveal = () => {
+      if (settled) return;
+      settled = true;
+      setReady(true);
+    };
+    const handle = InteractionManager.runAfterInteractions(reveal);
+    const timer = setTimeout(reveal, BELOW_FOLD_REVEAL_TIMEOUT_MS);
+    return () => {
+      settled = true;
+      handle.cancel();
+      clearTimeout(timer);
+    };
+  }, [ready]);
+  return ready;
+}
+
+/**
  * The slice of the navigation prop the dirty guard uses. Typed structurally
  * rather than via the generic `NavigationProp` because expo-router's
  * `useNavigation` is unparameterised here and the guard only needs the
@@ -238,6 +289,11 @@ const liveRegionSrOnly: TextStyle = {
  */
 function KeyDetailSkeleton() {
   const theme = useTheme();
+  // Scaled like the real caption/overline text they stand in for, so the
+  // skeleton does not grow a line when the real text lands at large
+  // Dynamic Type (#0).
+  const captionHeight = useScaledLineHeight(theme.type.caption.lineHeight);
+  const overlineHeight = useScaledLineHeight(theme.type.overline.lineHeight);
   return (
     <SkeletonPulse style={{ gap: theme.spacing.md }}>
       <View style={{ gap: theme.spacing.sm }}>
@@ -246,16 +302,16 @@ function KeyDetailSkeleton() {
           <Skeleton width={104} height={24} radius={theme.radius.pill} />
           <Skeleton width={88} height={24} radius={theme.radius.pill} />
         </View>
-        <Skeleton width="55%" height={theme.type.caption.lineHeight} />
+        <Skeleton width="55%" height={captionHeight} />
         <View style={{ gap: theme.spacing.xs }}>
-          <Skeleton width="45%" height={theme.type.caption.lineHeight} />
+          <Skeleton width="45%" height={captionHeight} />
           <Skeleton width="100%" height={8} />
         </View>
-        <Skeleton width="40%" height={theme.type.caption.lineHeight} />
+        <Skeleton width="40%" height={captionHeight} />
       </View>
       {[0, 1].map((i) => (
         <View key={i} style={{ gap: theme.spacing.xs }}>
-          <Skeleton width="30%" height={theme.type.overline.lineHeight} />
+          <Skeleton width="30%" height={overlineHeight} />
           <Skeleton width="100%" height={64} radius={theme.radius.sm} />
         </View>
       ))}
@@ -304,7 +360,12 @@ function KeyDetailCheckingError() {
   // errorless ErrorState.
   if (!credentialError) {
     return (
-      <Screen testID="key-detail-screen">
+      <Screen
+        testID="key-detail-screen"
+        onRefresh={() => void retryCredential()}
+        refreshing={busy}
+        refreshTitle={undefined}
+      >
         <KeyDetailSkeleton />
       </Screen>
     );
@@ -356,12 +417,26 @@ function KeyDetailPendingBranch({
           error={new ApiError({ kind: 'offline', message: 'You are offline.' })}
           onRetry={onRefresh}
           busy={retryBusy}
+          paused={paused}
+          announceOnMount
         />
       </Screen>
     );
   }
+  // Online skeleton: pull-to-refresh must acknowledge the gesture even
+  // while the first load is still in flight (a hung-but-'online' network
+  // otherwise pulses this skeleton for up to a minute with a dead pull).
+  // `onRefresh` is the shared latch/Retry-After-guarded handler, and its
+  // refetch settles the manual latch via `settleOrPaused`, so repeat pulls
+  // coalesce instead of restarting the fetch.
   return (
-    <Screen testID="key-detail-screen">
+    <Screen
+      testID="key-detail-screen"
+      onRefresh={onRefresh}
+      refreshing={refreshing}
+      refreshDisabledUntil={refreshDisabledUntil}
+      refreshTitle={undefined}
+    >
       <KeyDetailSkeleton />
     </Screen>
   );
@@ -369,6 +444,12 @@ function KeyDetailPendingBranch({
 
 export default function KeyDetailScreen() {
   const theme = useTheme();
+  // Scaled reserves for the caption-height slots below (cap echo, saved
+  // confirmation, unsaved-changes placeholder): RN scales the real text's
+  // line box with fontScale but never a dp style value, so a raw
+  // `lineHeight` reserve collapses a line at large Dynamic Type (#0).
+  const captionHeight = useScaledLineHeight(theme.type.caption.lineHeight);
+  const captionStrongHeight = useScaledLineHeight(theme.type.captionStrong.lineHeight);
   const tier = useCredentialTier();
   const canManage = useCan('keys.manage');
   const profile = useCredentialStore((s) => s.profile);
@@ -482,7 +563,15 @@ export default function KeyDetailScreen() {
   // branches also read it (the idle-enabled skeleton guard), and the two
   // copies must never drift apart.
   const detailEnabled = canManage && listed === null && !query.isPending && hashIsPlausible;
-  const detail = useApiKey(hash, tier, detailEnabled);
+  // The raw route param must never enter the per-hash query key either: the
+  // hook builds its key from whatever hash it is handed, and TanStack hashes
+  // that key (JSON.stringify) on every render — a multi-megabyte deep-link
+  // hash would cost a megabyte stringify per render on a low-end phone and
+  // retain the string as a cache key, the exact cost the plausibility gate
+  // above claims to eliminate. Implausible hashes pass `''` (the unit key a
+  // disabled query never fetches under); the hook's own query-key derivation
+  // is hardened the same way in `hooks/queries.ts` (see spillover).
+  const detail = useApiKey(hashIsPlausible ? hash : '', tier, detailEnabled);
   const detailNotFoundEarly = detail.error?.kind === 'not_found';
   // The list has *settled* when it holds data OR has errored. The early-404
   // ghost guard must use this same test the render branches use: keying it
@@ -535,6 +624,14 @@ export default function KeyDetailScreen() {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [deleteAcknowledged, setDeleteAcknowledged] = useState(false);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  // The post-delete credential probe is in flight (see `afterDelete`): the
+  // sheet stays open and non-dismissible, and every edit/delete control is
+  // disabled, until the verdict lands — the key is already gone server-side,
+  // so a live form would PATCH/DELETE a ghost.
+  const [deleteProbePending, setDeleteProbePending] = useState(false);
+  // Below-the-fold sections mount only once the push transition has drained
+  // (see `useBelowFoldReady`); the strip/form above them mount immediately.
+  const belowFoldReady = useBelowFoldReady();
   const savedTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   /**
@@ -555,56 +652,85 @@ export default function KeyDetailScreen() {
    */
   const handleRefresh = useCallback(() => {
     if (manualRefreshing) return;
-    // The server-named Retry-After wait gates every pull path that lands
-    // here (Keys tab precedent): re-firing `GET /keys` or the per-hash read
-    // inside its named window earns a fresh 429 with a new full deadline.
-    // The ErrorState buttons enforce the wait on their own; the pulls bypass
-    // them, so the gate lives in the shared handler.
-    if (query.error && retryAfterRemainingMs(toApiError(query.error)) > 0) return;
-    if (detail.error && retryAfterRemainingMs(toApiError(detail.error)) > 0) return;
-    setManualRefreshing(true);
+    // Authority first, Retry-After second — and per task, not blanket. The
+    // server-named wait gates every pull path that lands here (Keys tab
+    // precedent): re-firing a read inside its named window earns a fresh 429
+    // with a new full deadline. But the gate must scope to the reads this
+    // refresh will actually fire: the held list when it contains this key,
+    // the per-hash read alone once it has answered for a beyond-page key,
+    // both only while neither has answered. The previous blanket gate let a
+    // non-authoritative list 429 (retained error, no data, screen long since
+    // switched to the per-hash record) deaden the pull — and, mirrored, left
+    // the detail error's enabled Try again button silently no-op'ing behind
+    // the list's wait. Skipping a gated task instead of refusing the whole
+    // refresh keeps the authoritative retry alive; only when every authority
+    // task is gated does the handler no-op (the ErrorState button then also
+    // enforces its own wait, so nothing looks enabled-but-dead).
+    const inRetryAfterWait = (error: unknown) =>
+      Boolean(error) && retryAfterRemainingMs(toApiError(error)) > 0;
     const tasks: Promise<unknown>[] = [];
     if (listed !== null) {
-      tasks.push(query.refetch());
+      if (!inRetryAfterWait(query.error)) tasks.push(query.refetch());
     } else if (detail.data !== undefined) {
-      tasks.push(detail.refetch());
+      if (!inRetryAfterWait(detail.error)) tasks.push(detail.refetch());
     } else {
-      tasks.push(query.refetch());
-      // `refetch()` ignores `enabled:false`, so the per-hash task is gated
-      // here on the same plausibility/management predicate as the hook:
-      // an implausible route hash (dots, slashes, controls, multi-MB
-      // params) must never reach a Management-credential request on
-      // retry/pull-to-refresh either — a list-matched record renders
-      // without the per-hash call. (Defense in depth for the hook's own
+      // `refetch()` ignores `enabled:false`, so both tasks here are gated on
+      // the same predicates as their hooks: the list refetch only under a
+      // resolved Management credential (a pull during the credential-pending
+      // skeleton must acknowledge the gesture without firing a credentialless
+      // request), and the per-hash task only on the plausibility/management
+      // predicate — an implausible route hash (dots, slashes, controls,
+      // multi-MB params) must never reach a Management-credential request on
+      // retry/pull-to-refresh either. (Defense in depth for the hook's own
       // `queryFn` belongs in `hooks/queries.ts`; see spillover.)
-      if (hashIsPlausible && canManage) tasks.push(detail.refetch());
+      if (canManage && !inRetryAfterWait(query.error)) tasks.push(query.refetch());
+      if (hashIsPlausible && canManage && !inRetryAfterWait(detail.error)) {
+        tasks.push(detail.refetch());
+      }
     }
+    // Even with zero runnable tasks (every authority read inside its
+    // Retry-After wait, or no Management credential resolved yet for the
+    // credential-pending skeleton pull) the latch still flips through
+    // `settleOrPaused`: the pull itself acknowledges — the RefreshControl
+    // engages and settles — instead of landing as a dead gesture, while no
+    // request is fired.
+    setManualRefreshing(true);
     void settleOrPaused(queryClient, tasks).finally(() => setManualRefreshing(false));
   }, [manualRefreshing, listed, query, detail, queryClient, hashIsPlausible, canManage]);
 
-  // Busy for the error branches' retry buttons: the latch, any live fetch,
-  // or a fetch paused offline (which `settleOrPaused` resolves instantly,
-  // so without the paused term an offline "Try again" paints no busy state
-  // and invites repeat taps against a dead network).
-  const refreshBusy =
-    manualRefreshing ||
-    query.isFetching ||
-    detail.isFetching ||
-    query.fetchStatus === 'paused' ||
-    detail.fetchStatus === 'paused';
-  // The latest Retry-After deadline behind either read, for the Screens'
-  // `refreshDisabledUntil`: inside the wait the pull control and the web
-  // Refresh pill render disabled instead of offering a refresh the handler
-  // above would refuse.
+  // Busy for the error branches' retry buttons: the latch or any live
+  // fetch. A fetch paused offline is NOT busy — `settleOrPaused` resolves
+  // the latch instantly against a dead network, and painting a spinner
+  // for it misreads as "working"; the error branches pass `paused=`
+  // separately instead, which disables the button without the spinner.
+  const refreshBusy = manualRefreshing || query.isFetching || detail.isFetching;
+  // The latest Retry-After deadline behind the *authority* read, for the
+  // Screens' `refreshDisabledUntil`: inside the wait the pull control and
+  // the web Refresh pill render disabled instead of offering a refresh the
+  // handler above would refuse. Scoped exactly like `handleRefresh` (list
+  // when it holds the key, per-hash once it has answered, both only while
+  // neither has): the previous max-over-both let a dead list wait disable
+  // the pull for an hour against a live per-hash record.
   const refreshDisabledUntil =
-    Math.max(
-      query.error ? (toApiError(query.error).retryAfterUntil ?? 0) : 0,
-      detail.error ? (toApiError(detail.error).retryAfterUntil ?? 0) : 0
-    ) || undefined;
+    (listed !== null
+      ? query.error
+        ? (toApiError(query.error).retryAfterUntil ?? 0)
+        : 0
+      : detail.data !== undefined
+        ? detail.error
+          ? (toApiError(detail.error).retryAfterUntil ?? 0)
+          : 0
+        : Math.max(
+            query.error ? (toApiError(query.error).retryAfterUntil ?? 0) : 0,
+            detail.error ? (toApiError(detail.error).retryAfterUntil ?? 0) : 0
+          )) || undefined;
   // Dirty-guard bookkeeping: the removal action we prevented, and the
   // allow-once flag that lets the confirmed dispatch through the same listener.
   const pendingRemoveActionRef = useRef<unknown>(null);
   const discardAllowedRef = useRef(false);
+  // Single-flight latch for `afterDelete`: a converged re-delete must not
+  // start a second probe/disconnect racing the first.
+  const afterDeleteInFlightRef = useRef(false);
 
   // Credential-swap reset (Keys tab `prevEpochRef` precedent, render-phase
   // form): the delete/discard sheets, the acknowledgement and the pending
@@ -619,30 +745,99 @@ export default function KeyDetailScreen() {
   // `reset()` notifies subscribers synchronously — calling it mid-render
   // would update this component from its own render — so those reset in the
   // effect below instead; behind the now-closed sheets they cannot flash.
+  // Previous-record tracking for the form sync below is declared here, above
+  // the epoch block, because the block nils both (see below) — a declaration
+  // further down would still be in its temporal dead zone when the block's
+  // render-phase setters run on an epoch-change render.
+  const [prevApiKey, setPrevApiKey] = useState<ApiKey | null>(null);
+  const [prevRouteHash, setPrevRouteHash] = useState<string | null>(null);
   const [prevCredentialEpoch, setPrevCredentialEpoch] = useState(credentialEpoch);
   if (prevCredentialEpoch !== credentialEpoch) {
     setPrevCredentialEpoch(credentialEpoch);
     setConfirmingDelete(false);
     setConfirmingDiscard(false);
     setDeleteAcknowledged(false);
+    // A "Saved" banner from the previous session must not paint on the
+    // reconnected record inside its 2.6s window.
+    setSavedAt(null);
+    // The edit form itself resets with the credential (Keys tab search /
+    // Models search precedent): pre-disconnect edits — a typed name, a cap —
+    // must not resurrect live and unsaved against the reconnected record.
+    // These resets stay unconditional (never behind the mutation-pending
+    // skip in the effect below), and nil-ing the previous-record trackers
+    // forces the next record down the full-seed path in the sync below.
+    setName('');
+    setNameTouched(false);
+    setCapMode('uncapped');
+    setCapText('');
+    setCapTouched(false);
+    setReset('never');
+    setResetTouched(false);
+    setKeyDisabled(false);
+    setDisabledTouched(false);
+    setPrevApiKey(null);
+    setPrevRouteHash(null);
   }
+  // Per-mutation reset latches, split from the epoch latch above: advancing
+  // one epoch latch unconditionally (the previous shape) meant a mutation
+  // still pending at swap time skipped its `reset()` — and because the latch
+  // had already advanced, the settle-time effect re-run early-returned and
+  // the reset never happened, so a stale save/delete error from the previous
+  // account rendered on the reconnected session. Each mutation's latch
+  // advances only when its own reset actually runs; settling re-runs this
+  // effect (new result identity) and performs the deferred reset.
   const mutationEpochRef = useRef(credentialEpoch);
+  const deleteResetEpochRef = useRef(credentialEpoch);
+  const updateResetEpochRef = useRef(credentialEpoch);
   useEffect(() => {
-    if (mutationEpochRef.current === credentialEpoch) return;
-    mutationEpochRef.current = credentialEpoch;
-    // The dirty-guard refs clear here rather than in the render-phase block
-    // above (refs are not render values): they are only read by the
-    // beforeRemove listener and the discard handler, neither of which can
-    // run between this commit and its effects.
-    pendingRemoveActionRef.current = null;
-    discardAllowedRef.current = false;
+    if (mutationEpochRef.current !== credentialEpoch) {
+      mutationEpochRef.current = credentialEpoch;
+      // The dirty-guard refs clear here rather than in the render-phase block
+      // above (refs are not render values): they are only read by the
+      // beforeRemove listener and the discard handler, neither of which can
+      // run between this commit and its effects.
+      pendingRemoveActionRef.current = null;
+      discardAllowedRef.current = false;
+    }
     // Never reset a mutation still in flight: detaching its observer would
     // swallow the settle callbacks the completion paths rely on (a credential
     // swap mid-DELETE is exactly the swapped-credential delete case). A
-    // pending mutation's own completion path owns its state from here.
-    if (!deleteKey.isPending) deleteKey.reset();
-    if (!updateKey.isPending) updateKey.reset();
+    // pending mutation's own completion path owns its state from here — and
+    // its reset latch stays unadvanced, so it still resets on settle.
+    if (deleteResetEpochRef.current !== credentialEpoch && !deleteKey.isPending) {
+      deleteResetEpochRef.current = credentialEpoch;
+      deleteKey.reset();
+    }
+    if (updateResetEpochRef.current !== credentialEpoch && !updateKey.isPending) {
+      updateResetEpochRef.current = credentialEpoch;
+      updateKey.reset();
+    }
   }, [credentialEpoch, deleteKey, updateKey]);
+  // In-place route-hash change: the render-phase block in the form sync below
+  // clears the sheet state before the new key paints, but the dirty-guard
+  // refs and the mutation results live outside render values — a captured
+  // discard action must never dispatch against the newly addressed key, and
+  // key A's delete/save errors must not render as key B's. Same split latch
+  // as the epoch effect above (reset forbidden mid-render, never while a
+  // mutation is pending, deferred to its settle instead).
+  const hashRefsEpochRef = useRef(hash);
+  const deleteResetHashRef = useRef(hash);
+  const updateResetHashRef = useRef(hash);
+  useEffect(() => {
+    if (hashRefsEpochRef.current !== hash) {
+      hashRefsEpochRef.current = hash;
+      pendingRemoveActionRef.current = null;
+      discardAllowedRef.current = false;
+    }
+    if (deleteResetHashRef.current !== hash && !deleteKey.isPending) {
+      deleteResetHashRef.current = hash;
+      deleteKey.reset();
+    }
+    if (updateResetHashRef.current !== hash && !updateKey.isPending) {
+      updateResetHashRef.current = hash;
+      updateKey.reset();
+    }
+  }, [hash, deleteKey, updateKey]);
 
   // The "Saved" confirmation reverts itself. The timer is cleared before it is
   // re-armed, but nothing tore it down on unmount, so backing out of the screen
@@ -673,13 +868,20 @@ export default function KeyDetailScreen() {
       ? 'Enter a cap above $0, or choose No limit.'
       : null;
   const nameError = name.trim().length === 0 ? 'A key needs a name.' : null;
-  // Only a *cleared* name blocks Save. A key that never had a name (the
-  // common label-only record) seeds `name === ''` untouched, and the wire
-  // omits an untouched name entirely — so gating every save on `nameError`
-  // would force inventing a name just to disable a leaked unnamed key, the
-  // most urgent save there is. Clearing an existing name (touched) still
-  // blocks, exactly as before.
-  const blockingNameError = nameTouched && name.trim().length === 0 ? nameError : null;
+  // Only a *cleared* name blocks Save — and only when the server record had
+  // a name to clear. A key that never had a name (the common label-only
+  // record) seeds `name === ''` untouched, and the wire omits an untouched
+  // name entirely — so gating every save on `nameError` would force
+  // inventing a name just to disable a leaked unnamed key, the most urgent
+  // save there is. Checking the server baseline too: touching then clearing
+  // the Name field on an unnamed key returns it to its server value (the
+  // wire omits it either way), and must not wedge Save forever behind
+  // "A key needs a name." Clearing an *existing* name (touched, server name
+  // present) still blocks, exactly as before.
+  const blockingNameError =
+    nameTouched && name.trim().length === 0 && (apiKey?.name ?? '').trim().length > 0
+      ? nameError
+      : null;
 
   const nextLimit = capMode === 'uncapped' ? null : parsedCap;
   const nextReset = capMode === 'uncapped' ? 'never' : reset;
@@ -746,12 +948,23 @@ export default function KeyDetailScreen() {
   // its mapped baseline (e.g. Never over a server "yearly") is
   // clean-by-comparison yet has still made the choice the save diff has to
   // honour. Post-save re-seeding is explicit, in handleSave's onSuccess.
-  const [prevApiKey, setPrevApiKey] = useState<ApiKey | null>(null);
-  const [prevRouteHash, setPrevRouteHash] = useState<string | null>(null);
   if (apiKey && apiKey !== prevApiKey) {
     setPrevApiKey(apiKey);
     if (prevRouteHash !== hash) {
       setPrevRouteHash(hash);
+      // In-place param change (deep link behind a presented sheet,
+      // navigate-in-place) must not carry the previous key's sheet state,
+      // pre-ticked sign-out acknowledgement or Saved banner onto this key:
+      // the button-open ack reset and the epoch block both bypass this path.
+      // Render-phase, so the resurrected sheet never paints — the settled
+      // return hosting the sheets early-returns while `apiKey` is null, and
+      // this runs before the new record's first paint. The dirty-guard refs
+      // and mutation results reset in the hash effect above (forbidden
+      // mid-render).
+      setConfirmingDelete(false);
+      setConfirmingDiscard(false);
+      setDeleteAcknowledged(false);
+      setSavedAt(null);
       syncForm(apiKey);
     } else {
       if (!nameTouched) setName(apiKey.name ?? '');
@@ -840,7 +1053,11 @@ export default function KeyDetailScreen() {
 
   const handleSave = useCallback(() => {
     const effectiveHash = apiKey?.hash ?? (hashIsPlausible ? hash || null : null);
-    if (!apiKey || !effectiveHash || !canSave) return;
+    // While the post-delete probe runs the record is already gone
+    // server-side: saving would PATCH a ghost (and its 404 would be
+    // steamrollered by the completion pop). The controls are disabled too;
+    // this is the handler-level belt.
+    if (!apiKey || !effectiveHash || !canSave || deleteProbePending) return;
     const input: {
       name?: string;
       limit?: number | null;
@@ -874,8 +1091,12 @@ export default function KeyDetailScreen() {
     // own access and where recovery lives (openrouter.ai / another
     // management client), mirroring the warning above Save.
     const disablingConnected = input.disabled === true && isConnectedKey(apiKey, profile);
+    // The connected match is a redacted-label heuristic (see
+    // `isConnectedKey`): in the false-match case the connected credential in
+    // this same form can simply toggle Disabled back off, so every recovery
+    // clause is scoped to the case where it really is the connected key.
     const successMessage = disablingConnected
-      ? 'Saved. This key is disabled. If it is the key this app is connected with, this app can no longer load Management screens with it. Re-enable it from openrouter.ai or another management key.'
+      ? 'Saved. This key is disabled. If it is the key this app is connected with, this app can no longer load Management screens with it, and re-enabling it then requires openrouter.ai or another management key.'
       : 'Saved. OpenRouter applied the change to this key.';
     updateKey.mutate(
       {
@@ -917,6 +1138,7 @@ export default function KeyDetailScreen() {
     syncForm,
     say,
     profile,
+    deleteProbePending,
   ]);
 
   /* ------------------------------------------------------------ delete -- */
@@ -932,9 +1154,11 @@ export default function KeyDetailScreen() {
    * mutation lands (keys-models#5).
    */
   const handleCloseDelete = useCallback(() => {
-    if (deleteKey.isPending) return;
+    // The probe window counts too: the sheet stays up (non-dismissible)
+    // until the credential verdict lands, exactly as during the DELETE.
+    if (deleteKey.isPending || deleteProbePending) return;
     setConfirmingDelete(false);
-  }, [deleteKey.isPending]);
+  }, [deleteKey.isPending, deleteProbePending]);
 
   /**
    * Everything that must happen once the account no longer holds this key.
@@ -952,102 +1176,128 @@ export default function KeyDetailScreen() {
       userId: string | null;
       hash: string;
     }) => {
-      setConfirmingDelete(false);
-      // Deleting the credential this app is holding removes the app's own
-      // access. Say so by actually doing it, rather than leaving a stored key
-      // that now 401s on the next request.
-      //
-      // The cache goes with it. `disconnect()` already drops every cached
-      // response, but this is the belt to that suspenders: the previous
-      // account's key list (names, hashes, spend caps) must not survive a
-      // sign-out and be served intact to whoever connects next.
-      const sameAsCaptured = () => {
-        if (captured === undefined) return true;
-        const now = useCredentialStore.getState();
-        return (
-          now.epoch === captured.epoch &&
-          (now.profile?.label ?? null) === captured.label &&
-          (now.profile?.tier ?? null) === captured.tier &&
-          (now.profile?.userId ?? null) === captured.userId
-        );
-      };
-      if (connected && sameAsCaptured()) {
-        // The label match that brought us here is only a heuristic — two
-        // keys can share a redacted label — so it never decides the sign-out
-        // on its own. Probe the stored credential now that the DELETE has
-        // landed: still valid (`GET /key` answers) means a same-label
-        // *different* key was deleted and the session must survive;
-        // unauthorized means the deleted key really was the connected one.
-        // A transport failure is inconclusive: staying connected is the
-        // recoverable error (the next foreground verify settles it), while a
-        // spurious disconnect would strand a working session. The probe
-        // itself never mutates the store — `fetchKeyInfo` reads the vault
-        // credential at request time and changes nothing on failure.
-        let verdict: 'still-valid' | 'auth-failed' | 'inconclusive' = 'inconclusive';
-        try {
-          await fetchKeyInfo();
-          verdict = 'still-valid';
-        } catch (err) {
-          verdict = toApiError(err).isAuthFailure ? 'auth-failed' : 'inconclusive';
-        }
-        if (!sameAsCaptured()) {
-          // The credential swapped while the probe was in flight; whatever
-          // is stored now is not ours to disconnect.
-          say('Key deleted.');
-          void haptics.success();
-        } else if (verdict === 'still-valid') {
-          say(
-            'Key deleted. This app is still connected with a different key that shares the same label.'
+      // Single flight: a converged re-delete (the first DELETE's reply lost
+      // server-side, the user confirms again) must not start a second
+      // probe/disconnect racing this one.
+      if (afterDeleteInFlightRef.current) return;
+      afterDeleteInFlightRef.current = true;
+      try {
+        // Deleting the credential this app is holding removes the app's own
+        // access. Say so by actually doing it, rather than leaving a stored key
+        // that now 401s on the next request.
+        //
+        // The cache goes with it. `disconnect()` already drops every cached
+        // response, but this is the belt to that suspenders: the previous
+        // account's key list (names, hashes, spend caps) must not survive a
+        // sign-out and be served intact to whoever connects next.
+        const sameAsCaptured = () => {
+          if (captured === undefined) return true;
+          const now = useCredentialStore.getState();
+          return (
+            now.epoch === captured.epoch &&
+            (now.profile?.label ?? null) === captured.label &&
+            (now.profile?.tier ?? null) === captured.tier &&
+            (now.profile?.userId ?? null) === captured.userId
           );
-          void haptics.success();
-        } else if (verdict === 'inconclusive') {
+        };
+        if (connected && sameAsCaptured()) {
+          // The label match that brought us here is only a heuristic — two
+          // keys can share a redacted label — so it never decides the sign-out
+          // on its own. Probe the stored credential now that the DELETE has
+          // landed: still valid (`GET /key` answers) means a same-label
+          // *different* key was deleted and the session must survive;
+          // unauthorized means the deleted key really was the connected one.
+          // A transport failure is inconclusive: staying connected is the
+          // recoverable error (the next foreground verify settles it), while a
+          // spurious disconnect would strand a working session. The probe
+          // itself never mutates the store — `fetchKeyInfo` reads the vault
+          // credential at request time and changes nothing on failure.
+          //
+          // The sheet stays open for the whole probe: closing it here (the
+          // previous shape) left a live, editable form for a key that no
+          // longer exists for up to a minute (3 attempts × 20s + backoff)
+          // with no busy state at all. `deleteProbePending` keeps the sheet
+          // non-dismissible and disables Save/Delete/form controls until the
+          // verdict lands; the bounded abort keeps the wait finite — an
+          // aborted probe reads inconclusive and stays connected for the
+          // next foreground verify to settle.
+          setDeleteProbePending(true);
+          let verdict: 'still-valid' | 'auth-failed' | 'inconclusive' = 'inconclusive';
+          const probeController = new AbortController();
+          const probeTimer = setTimeout(() => probeController.abort(), DELETE_PROBE_TIMEOUT_MS);
+          try {
+            await fetchKeyInfo(probeController.signal);
+            verdict = 'still-valid';
+          } catch (err) {
+            verdict = toApiError(err).isAuthFailure ? 'auth-failed' : 'inconclusive';
+          } finally {
+            clearTimeout(probeTimer);
+          }
+          setConfirmingDelete(false);
+          if (!sameAsCaptured()) {
+            // The credential swapped while the probe was in flight; whatever
+            // is stored now is not ours to disconnect.
+            say('Key deleted.');
+            void haptics.success();
+          } else if (verdict === 'still-valid') {
+            say(
+              'Key deleted. This app is still connected with a different key that shares the same label.'
+            );
+            void haptics.success();
+          } else if (verdict === 'inconclusive') {
+            say('Key deleted.');
+            void haptics.success();
+          } else {
+            await disconnect();
+            // Announce only after the disconnect settles: saying "signed out"
+            // before awaiting it told the user the credential was gone even
+            // when the keychain clear then failed and it was still stored.
+            // Mirror Settings' onDisconnect: a disconnect that left a store
+            // error (e.g. the copied key could not be cleared from the
+            // clipboard) is announced here, before navigating back — the Keys
+            // tab's disconnected branch does not surface it. Stay put only
+            // when the credential is still stored (the keychain clear failed
+            // and the app is still connected), exactly as Settings stays. One
+            // combined announcement when that error exists: two back-to-back
+            // `say()` calls in one turn clobber — the web singleton overwrites
+            // its live region synchronously and the native second announcement
+            // replaces the first — so the signed-out fact must ride in the
+            // same message or it is never heard.
+            const after = useCredentialStore.getState();
+            if (after.status !== 'disconnected') {
+              if (after.error) {
+                say(after.error.message);
+                void haptics.warning();
+              }
+              return;
+            }
+            if (after.error) {
+              say(`Key deleted. You have been signed out. ${after.error.message}`);
+              void haptics.warning();
+            } else {
+              say('Key deleted. You have been signed out.');
+              void haptics.success();
+            }
+            queryClient.clear();
+          }
+        } else {
+          // No probe on this path: the sheet closes immediately, as before.
+          setConfirmingDelete(false);
           say('Key deleted.');
           void haptics.success();
-        } else {
-          await disconnect();
-          // Announce only after the disconnect settles: saying "signed out"
-          // before awaiting it told the user the credential was gone even
-          // when the keychain clear then failed and it was still stored.
-          // Mirror Settings' onDisconnect: a disconnect that left a store
-          // error (e.g. the copied key could not be cleared from the
-          // clipboard) is announced here, before navigating back — the Keys
-          // tab's disconnected branch does not surface it. Stay put only
-          // when the credential is still stored (the keychain clear failed
-          // and the app is still connected), exactly as Settings stays. One
-          // combined announcement when that error exists: two back-to-back
-          // `say()` calls in one turn clobber — the web singleton overwrites
-          // its live region synchronously and the native second announcement
-          // replaces the first — so the signed-out fact must ride in the
-          // same message or it is never heard.
-          const after = useCredentialStore.getState();
-          if (after.status !== 'disconnected') {
-            if (after.error) {
-              say(after.error.message);
-              void haptics.warning();
-            }
-            return;
-          }
-          if (after.error) {
-            say(`Key deleted. You have been signed out. ${after.error.message}`);
-            void haptics.warning();
-          } else {
-            say('Key deleted. You have been signed out.');
-            void haptics.success();
-          }
-          queryClient.clear();
         }
-      } else {
-        say('Key deleted.');
-        void haptics.success();
+        // The delete has landed; any unsaved edits die with the key, so the dirty
+        // guard must not intercept this one removal.
+        discardAllowedRef.current = true;
+        // Pop only if this screen is still on top. The mutation can outlive the
+        // sheet if the user backed out of it (the sheet now prevents that while
+        // pending, but focus is still the authority — never pop whatever screen
+        // the user has since navigated to).
+        if (mountedRef.current && isFocusedRef.current) router.back();
+      } finally {
+        afterDeleteInFlightRef.current = false;
+        setDeleteProbePending(false);
       }
-      // The delete has landed; any unsaved edits die with the key, so the dirty
-      // guard must not intercept this one removal.
-      discardAllowedRef.current = true;
-      // Pop only if this screen is still on top. The mutation can outlive the
-      // sheet if the user backed out of it (the sheet now prevents that while
-      // pending, but focus is still the authority — never pop whatever screen
-      // the user has since navigated to).
-      if (mountedRef.current && isFocusedRef.current) router.back();
     },
     [connected, disconnect, queryClient, say]
   );
@@ -1057,7 +1307,14 @@ export default function KeyDetailScreen() {
     // A save in flight blocks the delete at the handler as well as the
     // button: confirming mid-PATCH would let the late save resurrect the
     // deleted per-hash cache entry and announce "Saved" over the list.
-    if (!apiKey || !effectiveHash || deleteKey.isPending || updateKey.isPending) return;
+    if (
+      !apiKey ||
+      !effectiveHash ||
+      deleteKey.isPending ||
+      updateKey.isPending ||
+      afterDeleteInFlightRef.current
+    )
+      return;
     const storeNow = useCredentialStore.getState();
     const captured = {
       epoch: storeNow.epoch,
@@ -1097,8 +1354,19 @@ export default function KeyDetailScreen() {
     return <KeyDetailCheckingError />;
   }
   if (credentialPending) {
+    // Pull-to-refresh acknowledges the gesture while the credential tier is
+    // still resolving: the shared handler's tasks stay gated off until a
+    // Management credential exists, so the pull settles the latch without
+    // firing a credentialless request — but the gesture is no longer dead
+    // for the whole resolve on a hung network.
     return (
-      <Screen testID="key-detail-screen">
+      <Screen
+        testID="key-detail-screen"
+        onRefresh={handleRefresh}
+        refreshing={manualRefreshing || query.isFetching || detail.isFetching}
+        refreshDisabledUntil={refreshDisabledUntil}
+        refreshTitle={undefined}
+      >
         <KeyDetailSkeleton />
       </Screen>
     );
@@ -1194,7 +1462,12 @@ export default function KeyDetailScreen() {
         refreshDisabledUntil={refreshDisabledUntil}
         refreshTitle={undefined}
       >
-        <ErrorState error={detail.error as ApiError} onRetry={handleRefresh} busy={refreshBusy} />
+        <ErrorState
+          error={detail.error as ApiError}
+          onRetry={handleRefresh}
+          busy={refreshBusy}
+          paused={detail.fetchStatus === 'paused'}
+        />
       </Screen>
     );
   }
@@ -1208,7 +1481,12 @@ export default function KeyDetailScreen() {
         refreshDisabledUntil={refreshDisabledUntil}
         refreshTitle={undefined}
       >
-        <ErrorState error={query.error as ApiError} onRetry={handleRefresh} busy={refreshBusy} />
+        <ErrorState
+          error={query.error as ApiError}
+          onRetry={handleRefresh}
+          busy={refreshBusy}
+          paused={query.fetchStatus === 'paused'}
+        />
       </Screen>
     );
   }
@@ -1284,16 +1562,28 @@ export default function KeyDetailScreen() {
   // a disabled/expired key serves nothing, and an expiring-soon key stops
   // at expiry, so "until the balance runs out" is only promised when it is
   // the endpoint that will actually arrive first.
+  // `disabled` is tri-state like the other softBool flags: absent/malformed
+  // parses null, and an unreported flag must never read as enabled — neither
+  // the green Active chip below nor the unconditional serving promise.
+  const disabledUnreported = apiKey.disabled !== true && apiKey.disabled !== false;
   const uncappedServingClaim =
-    isDisabledKey || expiry === 'expired'
+    isDisabledKey || disabledUnreported || expiry === 'expired'
       ? 'If this key is enabled and unexpired, OpenRouter will keep serving requests for it until the account balance runs out.'
       : expiry === 'soon'
         ? 'OpenRouter will keep serving requests for it until it expires or the account balance runs out.'
         : 'OpenRouter will keep serving requests for it until the account balance runs out.';
   const uncappedInlineText =
-    isDisabledKey || expiry === 'expired' || expiry === 'soon'
+    isDisabledKey || disabledUnreported || expiry === 'expired' || expiry === 'soon'
       ? uncappedServingClaim
       : 'This key can spend the entire balance';
+  // The top notice's balance sentence takes the same conditional: the
+  // present-tense "can spend your entire balance" only when the key is
+  // reported enabled and unexpired; otherwise prospective — a
+  // disabled/expired/unreported key currently spends nothing.
+  const uncappedBalanceClaim =
+    isDisabledKey || disabledUnreported || expiry === 'expired'
+      ? 'An uncapped key would be able to spend your entire balance if it were enabled and unexpired — set a cap and a reset period below if this key is not otherwise bounded.'
+      : 'An uncapped key can spend your entire balance — set a cap and a reset period below if this key is not otherwise bounded.';
 
   // This edit disables the connected key (the diff `handleSave` will send):
   // the sign-out consequence gets its own warning above Save, because the
@@ -1366,7 +1656,11 @@ export default function KeyDetailScreen() {
           ) : expiry === 'soon' ? (
             <Chip label="Expiring soon" tone="warning" />
           ) : null}
-          {!isDisabledKey && expiry !== 'expired' && expiry !== 'soon' ? (
+          {/* Active only when the server actually reported the key enabled
+              (`disabled === false`): an unreported flag wears no chip at
+              all, mirroring the tri-state facts — never a green claim the
+              API did not make. */}
+          {apiKey.disabled === false && expiry !== 'expired' && expiry !== 'soon' ? (
             <Chip label="Active" tone="success" />
           ) : null}
           {/* No "No spend cap" chip: the meter below already states it
@@ -1450,7 +1744,7 @@ export default function KeyDetailScreen() {
           // The serving claim is conditional: a disabled or expired key
           // serves nothing (its chip says so), and the warning must not
           // assert the opposite of the state beside it.
-          body={`${uncappedServingClaim} An uncapped key can spend your entire balance — set a cap and a reset period below if this key is not otherwise bounded.`}
+          body={`${uncappedServingClaim} ${uncappedBalanceClaim}`}
         />
       ) : isDisabledKey ? (
         <Notice
@@ -1482,7 +1776,7 @@ export default function KeyDetailScreen() {
                 testID="unsaved-changes-placeholder"
                 accessibilityElementsHidden
                 importantForAccessibility="no-hide-descendants"
-                style={{ minHeight: theme.type.captionStrong.lineHeight }}
+                style={{ minHeight: captionStrongHeight }}
               >
                 {''}
               </Text>
@@ -1502,7 +1796,7 @@ export default function KeyDetailScreen() {
           placeholder={NAME_PLACEHOLDER}
           hint={NAME_HINT}
           error={blockingNameError}
-          disabled={updateKey.isPending}
+          disabled={updateKey.isPending || deleteProbePending}
         />
 
         <View style={{ gap: theme.spacing.xs }}>
@@ -1521,7 +1815,7 @@ export default function KeyDetailScreen() {
               }
             }}
             accessibilityLabel="Spend cap"
-            disabled={updateKey.isPending}
+            disabled={updateKey.isPending || deleteProbePending}
           />
           {/* The inline warning repeats the top uncapped notice only when
               that notice is not already on screen: shown when the user
@@ -1558,15 +1852,19 @@ export default function KeyDetailScreen() {
                 $
               </Text>
             }
+            // 32 sits above any legitimate entry (`parseAmountInput`
+            // rejects the rest); the slice covers platforms that ignore
+            // `maxLength` — mirroring the Keys tab create sheet.
+            maxLength={32}
             value={capText}
             onChangeText={(text) => {
-              setCapText(text);
+              setCapText(text.slice(0, 32));
               setCapTouched(true);
             }}
             placeholder="e.g. 25"
             keyboardType="decimal-pad"
             error={capError}
-            disabled={updateKey.isPending}
+            disabled={updateKey.isPending || deleteProbePending}
             // An unlisted server cadence reads as "Never" in the picker, and
             // the generic never-caption ("does not refill automatically")
             // would then assert a policy the server never set. While the
@@ -1585,11 +1883,7 @@ export default function KeyDetailScreen() {
               // the echo line appearing/disappearing shifted the fields
               // below it, and the exact (non-compact) figure is the one the
               // reader compares digit by digit against what they typed.
-              <Text
-                variant="caption"
-                tone="tertiary"
-                style={{ minHeight: theme.type.caption.lineHeight }}
-              >
+              <Text variant="caption" tone="tertiary" style={{ minHeight: captionHeight }}>
                 {parsedCap !== null ? '= ' + formatMoney(parsedCap, { compact: false }) : ''}
               </Text>
             }
@@ -1620,7 +1914,7 @@ export default function KeyDetailScreen() {
                 }
               }}
               accessibilityLabel="Cap reset period"
-              disabled={updateKey.isPending}
+              disabled={updateKey.isPending || deleteProbePending}
             />
             {/* Suppressed while the hint above carries the verbatim
                 cadence, so the two statements cannot contradict. */}
@@ -1649,7 +1943,7 @@ export default function KeyDetailScreen() {
             label="Disabled"
             detail={
               connected
-                ? 'This looks like the key this app is connected with (same redacted label). If it is, disabling it signs the app out, and this app cannot re-enable it — re-enabling requires openrouter.ai or another management key.'
+                ? 'This looks like the key this app is connected with (same redacted label). If it is the connected key, disabling it signs the app out, and this app cannot re-enable it — re-enabling then requires openrouter.ai or another management key.'
                 : 'Rejects every request made with this key, without deleting it. Reversible.'
             }
             value={keyDisabled}
@@ -1659,16 +1953,16 @@ export default function KeyDetailScreen() {
               if (v && connected) {
                 lastSayAtRef.current = Date.now();
                 say(
-                  'Warning: Disabling this key looks like it would sign the app out. This app cannot re-enable it — re-enabling requires openrouter.ai or another management key.'
+                  'Warning: Disabling this key looks like it would sign the app out. If it is the connected key, this app cannot re-enable it — re-enabling then requires openrouter.ai or another management key.'
                 );
               }
             }}
             tone="danger"
-            disabled={updateKey.isPending}
+            disabled={updateKey.isPending || deleteProbePending}
           />
         </RowGroup>
 
-        {saveError ? <ErrorState error={saveError} compact /> : null}
+        {saveError ? <ErrorState error={saveError} compact announceOnMount /> : null}
 
         {/* Disabling the connected key signs the app out and cannot be
             undone from inside the app — the consequence sits directly above
@@ -1679,7 +1973,7 @@ export default function KeyDetailScreen() {
           <Notice
             tone="danger"
             title="Disabling this key may sign the app out"
-            body="If this is the connected key, every Management screen stops loading, and this app cannot re-enable the key with the disabled secret. After saving, re-enable it from openrouter.ai or with another management key."
+            body="If this is the connected key, every Management screen stops loading and this app cannot re-enable the key with the disabled secret — after saving, re-enable it from openrouter.ai or with another management key."
           />
         ) : null}
 
@@ -1688,7 +1982,7 @@ export default function KeyDetailScreen() {
           label="Save changes"
           block
           onPress={handleSave}
-          disabled={!canSave}
+          disabled={!canSave || deleteProbePending}
           loading={updateKey.isPending}
           accessibilityHint={
             !dirty
@@ -1711,226 +2005,247 @@ export default function KeyDetailScreen() {
           testID="saved-confirmation"
           accessibilityElementsHidden={!savedAt}
           importantForAccessibility={savedAt ? undefined : 'no-hide-descendants'}
-          style={{ minHeight: theme.type.caption.lineHeight }}
+          style={{ minHeight: captionHeight }}
         >
           {savedAt ? savedMessage : ''}
         </Text>
       </Section>
 
-      {/* ------------------------------------------------------------ facts */}
-      <Section gap={theme.spacing.sm}>
-        <SectionHeader title="Usage by window" />
-        <RowGroup>
-          <ListRow
-            title="Total"
-            subtitle="Since the key was created"
-            value={formatMoney(apiKey.usage)}
-          />
-          <ListRow
-            title="Today"
-            subtitle="Current UTC day"
-            value={formatMoney(apiKey.usage_daily)}
-          />
-          <ListRow
-            title="This week"
-            subtitle="Current UTC week"
-            value={formatMoney(apiKey.usage_weekly)}
-          />
-          <ListRow
-            title="This month"
-            subtitle="Current UTC month"
-            value={formatMoney(apiKey.usage_monthly)}
-          />
-          {byokWindows.map((row) => (
-            <ListRow
-              key={row.title}
-              title={row.title}
-              subtitle={row.subtitle}
-              value={formatMoney(row.value ?? 0)}
-            />
-          ))}
-        </RowGroup>
-      </Section>
+      {/* Below the fold: usage windows, key facts and the danger zone mount
+          only once the push transition has drained (see `useBelowFoldReady`)
+          — their ~90 native views must not compete with the transition (or
+          the strip/form above) in the first commit on a low-end phone. The
+          discard sheet below stays mounted: the edit form above can invoke
+          it immediately, and its return-focus invoker is the Save button. */}
+      {belowFoldReady ? (
+        <>
+          {/* ------------------------------------------------------------ facts */}
+          <Section gap={theme.spacing.sm}>
+            <SectionHeader title="Usage by window" />
+            <RowGroup>
+              <ListRow
+                title="Total"
+                subtitle="Since the key was created"
+                value={formatMoney(apiKey.usage)}
+              />
+              <ListRow
+                title="Today"
+                subtitle="Current UTC day"
+                value={formatMoney(apiKey.usage_daily)}
+              />
+              <ListRow
+                title="This week"
+                subtitle="Current UTC week"
+                value={formatMoney(apiKey.usage_weekly)}
+              />
+              <ListRow
+                title="This month"
+                subtitle="Current UTC month"
+                value={formatMoney(apiKey.usage_monthly)}
+              />
+              {byokWindows.map((row) => (
+                <ListRow
+                  key={row.title}
+                  title={row.title}
+                  subtitle={row.subtitle}
+                  value={formatMoney(row.value ?? 0)}
+                />
+              ))}
+            </RowGroup>
+          </Section>
 
-      {/* Facts only — nothing here restates the editable form above. Name,
+          {/* Facts only — nothing here restates the editable form above. Name,
           status and label used to be duplicated here in read-only form
           (keys-models#4); the strip carries the label, the chips carry the
           status, and the form carries the name. */}
-      <Section gap={theme.spacing.sm}>
-        <SectionHeader title="Key" />
-        <RowGroup>
-          <ListRow title="Type" value={keyTypeLabel(apiKey)} />
-          <ListRow
-            title="Expiry"
-            value={apiKey.expires_at ? formatTimestamp(apiKey.expires_at) : 'No expiry'}
-            valueTone={expiry === 'expired' || expiry === 'soon' ? 'warning' : 'secondary'}
-            detail={
-              expiry === 'expired' ? 'Expired' : expiry === 'soon' ? 'Expiring soon' : undefined
-            }
-          />
-          {uncapped ? null : (
-            <ListRow
-              title="Include BYOK spend in this cap"
-              subtitle="Whether spend billed to your own provider keys (BYOK) counts toward this cap"
-              value={onOff(apiKey.include_byok_in_limit)}
-              valueTone={
-                apiKey.include_byok_in_limit === null || apiKey.include_byok_in_limit === undefined
-                  ? 'tertiary'
-                  : 'secondary'
-              }
-            />
-          )}
-          <ListRow title="Created" value={formatTimestamp(apiKey.created_at)} />
-          <ListRow title="Last updated" value={formatTimestamp(apiKey.updated_at)} />
-          {/* §7.2 (Keys) and §4.2 (sign out): the app cannot revoke a key, so
+          <Section gap={theme.spacing.sm}>
+            <SectionHeader title="Key" />
+            <RowGroup>
+              <ListRow title="Type" value={keyTypeLabel(apiKey)} />
+              <ListRow
+                title="Expiry"
+                value={apiKey.expires_at ? formatTimestamp(apiKey.expires_at) : 'No expiry'}
+                valueTone={
+                  expiry === 'expired' ? 'danger' : expiry === 'soon' ? 'warning' : 'secondary'
+                }
+                detail={
+                  expiry === 'expired' ? 'Expired' : expiry === 'soon' ? 'Expiring soon' : undefined
+                }
+              />
+              {uncapped ? null : (
+                <ListRow
+                  title="Include BYOK spend in this cap"
+                  subtitle="Whether spend billed to your own provider keys (BYOK) counts toward this cap"
+                  value={onOff(apiKey.include_byok_in_limit)}
+                  valueTone={
+                    apiKey.include_byok_in_limit === null ||
+                    apiKey.include_byok_in_limit === undefined
+                      ? 'tertiary'
+                      : 'secondary'
+                  }
+                />
+              )}
+              <ListRow title="Created" value={formatTimestamp(apiKey.created_at)} />
+              <ListRow title="Last updated" value={formatTimestamp(apiKey.updated_at)} />
+              {/* §7.2 (Keys) and §4.2 (sign out): the app cannot revoke a key, so
               the one link it owes the user is the key's own page — not the
               list, which for an account with a page of keys is a hunt. */}
-          {keyHash ? (
-            <ListRow
-              external
-              title="Open this key on openrouter.ai"
-              subtitle="Revoke it, or see it in the account's key list"
-              navigates
-              onPress={() =>
-                void openExternalOrSay(openRouterKeyUrl(keyHash), say, openRouterKeyUrl(keyHash))
-              }
-              accessibilityHint="Opens this key's page on openrouter.ai in your browser"
+              {keyHash ? (
+                <ListRow
+                  external
+                  title="Open this key on openrouter.ai"
+                  subtitle="Revoke it, or see it in the account's key list"
+                  navigates
+                  onPress={() =>
+                    void openExternalOrSay(
+                      openRouterKeyUrl(keyHash),
+                      say,
+                      openRouterKeyUrl(keyHash)
+                    )
+                  }
+                  accessibilityHint="Opens this key's page on openrouter.ai in your browser"
+                />
+              ) : null}
+            </RowGroup>
+          </Section>
+
+          {/* ---------------------------------------------------------- danger -- */}
+          <Section gap={theme.spacing.sm}>
+            <SectionHeader title="Danger zone" />
+            <Notice
+              tone="danger"
+              title="Deleting a key cannot be undone"
+              body="There is no restore, no archive, and no way to read the key back. Deletion takes effect on the account immediately, not on the next sync."
             />
-          ) : null}
-        </RowGroup>
-      </Section>
-
-      {/* ---------------------------------------------------------- danger -- */}
-      <Section gap={theme.spacing.sm}>
-        <SectionHeader title="Danger zone" />
-        <Notice
-          tone="danger"
-          title="Deleting a key cannot be undone"
-          body="There is no restore, no archive, and no way to read the key back. Deletion takes effect on the account immediately, not on the next sync."
-        />
-        {/* One surface at a time: while the sheet is open it covers this, so
+            {/* One surface at a time: while the sheet is open it covers this, so
             the same failure is rendered inside the sheet instead. */}
-        {deleteError && !confirmingDelete ? <ErrorState error={deleteError} compact /> : null}
-        <Button
-          ref={deleteInvokerRef}
-          label={`Delete ${displayName(apiKey)}`}
-          variant="destructive"
-          block
-          leading={<Icon name="delete" size={16} />}
-          // Disabled while a save is in flight, like every edit control:
-          // confirming a delete mid-PATCH let the late save resurrect the
-          // deleted cache entry and announce "Saved" over the list (the
-          // handler guards too).
-          disabled={updateKey.isPending}
-          onPress={() => {
-            if (updateKey.isPending) return;
-            // A failure from the last attempt is not evidence about this one.
-            deleteKey.reset();
-            setDeleteAcknowledged(false);
-            setConfirmingDelete(true);
-          }}
-          accessibilityHint={
-            updateKey.isPending
-              ? 'Wait for the save to finish before deleting this key'
-              : 'Opens a confirmation before permanently deleting this key'
-          }
-        />
-        <Button
-          label="Manage keys on openrouter.ai"
-          variant="secondary"
-          size="sm"
-          onPress={() => void openExternalOrSay(KEYS_URL, say, 'openrouter.ai/settings/keys')}
-          leading={<Icon name="external" size={14} />}
-          style={{ alignSelf: 'flex-start' }}
-        />
-      </Section>
+            {deleteError && !confirmingDelete ? <ErrorState error={deleteError} compact /> : null}
+            <Button
+              ref={deleteInvokerRef}
+              label={`Delete ${displayName(apiKey)}`}
+              variant="destructive"
+              block
+              leading={<Icon name="delete" size={16} />}
+              // Disabled while a save is in flight, like every edit control:
+              // confirming a delete mid-PATCH let the late save resurrect the
+              // deleted cache entry and announce "Saved" over the list (the
+              // handler guards too).
+              disabled={updateKey.isPending || deleteProbePending}
+              onPress={() => {
+                if (updateKey.isPending || deleteProbePending) return;
+                // A failure from the last attempt is not evidence about this one.
+                deleteKey.reset();
+                setDeleteAcknowledged(false);
+                setConfirmingDelete(true);
+              }}
+              accessibilityHint={
+                deleteProbePending
+                  ? 'Deleting — please wait'
+                  : updateKey.isPending
+                    ? 'Wait for the save to finish before deleting this key'
+                    : 'Opens a confirmation before permanently deleting this key'
+              }
+            />
+            <Button
+              label="Manage keys on openrouter.ai"
+              variant="secondary"
+              size="sm"
+              onPress={() => void openExternalOrSay(KEYS_URL, say, 'openrouter.ai/settings/keys')}
+              leading={<Icon name="external" size={14} />}
+              style={{ alignSelf: 'flex-start' }}
+            />
+          </Section>
 
-      <Sheet
-        visible={confirmingDelete}
-        testID="delete-key-sheet"
-        onRequestClose={handleCloseDelete}
-        onBackRequest={handleCloseDelete}
-        onBlockedBack={() =>
-          say('Deletion in progress — please wait. Use “Keep the key” once it settles.')
-        }
-        dismissible={!deleteKey.isPending}
-        returnFocus={{ ref: deleteInvokerRef, label: `Delete ${displayName(apiKey)}` }}
-        title={`Delete ${displayName(apiKey)}?`}
-        subtitle="This cannot be undone"
-      >
-        {connected ? (
-          <>
-            {/* One danger slab, spent on the gating fact. The clients-fail
+          <Sheet
+            visible={confirmingDelete}
+            testID="delete-key-sheet"
+            onRequestClose={handleCloseDelete}
+            onBackRequest={handleCloseDelete}
+            onBlockedBack={() =>
+              say('Deletion in progress — please wait. Use “Keep the key” once it settles.')
+            }
+            dismissible={!deleteKey.isPending && !deleteProbePending}
+            returnFocus={{ ref: deleteInvokerRef, label: `Delete ${displayName(apiKey)}` }}
+            title={`Delete ${displayName(apiKey)}?`}
+            subtitle="This cannot be undone"
+          >
+            {connected ? (
+              <>
+                {/* One danger slab, spent on the gating fact. The clients-fail
                 consequence is demoted to a plain secondary caption beside
                 the usage sentence below: two identical danger Notices back
                 to back flattened the hierarchy and pushed the confirm
                 toward the fold on small phones. */}
-            <Notice
-              tone="danger"
-              title="This looks like the key this app is connected with"
-              body="It shares the redacted label of the connected key. If it is that key, deleting it signs this app out immediately, and screens that need a Management key stop loading until you connect a new one."
-            />
-            {/* Scaled friction for the sign-out case (keys-models#6): the
+                <Notice
+                  tone="danger"
+                  title="This looks like the key this app is connected with"
+                  body="It shares the redacted label of the connected key. If it is that key, deleting it signs this app out immediately, and screens that need a Management key stop loading until you connect a new one."
+                />
+                {/* Scaled friction for the sign-out case (keys-models#6): the
                 acknowledgement must be switched on before Delete enables.
                 Boxed in a RowGroup like the Disabled toggle (borderStrong
                 on the sheet's elevated ground, BYOK/guardrails precedent). */}
-            <RowGroup borderTone="borderStrong">
-              <ToggleRow
-                label="I understand this may sign the app out if this is the connected key"
-                value={deleteAcknowledged}
-                onToggle={setDeleteAcknowledged}
+                <RowGroup borderTone="borderStrong">
+                  <ToggleRow
+                    label="I understand this may sign the app out if this is the connected key"
+                    value={deleteAcknowledged}
+                    onToggle={setDeleteAcknowledged}
+                    tone="danger"
+                  />
+                </RowGroup>
+                <Text variant="caption" tone="secondary">
+                  Every client using this key will start failing. The key is invalid the moment
+                  OpenRouter accepts the deletion. Any app, script, CI job or server still holding
+                  it gets 401 Unauthorized on its next request and must be given a new key.
+                </Text>
+              </>
+            ) : (
+              <Notice
                 tone="danger"
+                title="Every client using this key will start failing"
+                body="The key is invalid the moment OpenRouter accepts the deletion. Any app, script, CI job or server still holding it gets 401 Unauthorized on its next request and must be given a new key."
               />
-            </RowGroup>
+            )}
             <Text variant="caption" tone="secondary">
-              Every client using this key will start failing. The key is invalid the moment
-              OpenRouter accepts the deletion. Any app, script, CI job or server still holding it
-              gets 401 Unauthorized on its next request and must be given a new key.
+              {deleteUsageCopy}
             </Text>
-          </>
-        ) : (
-          <Notice
-            tone="danger"
-            title="Every client using this key will start failing"
-            body="The key is invalid the moment OpenRouter accepts the deletion. Any app, script, CI job or server still holding it gets 401 Unauthorized on its next request and must be given a new key."
-          />
-        )}
-        <Text variant="caption" tone="secondary">
-          {deleteUsageCopy}
-        </Text>
-        {/* The failure has to be readable *while the sheet is open* — a message
+            {/* The failure has to be readable *while the sheet is open* — a message
             rendered behind the modal was invisible, so a failed delete looked
             like a button that did nothing. */}
-        {deleteError ? <ErrorState error={deleteError} compact /> : null}
-        {/* Stacked, safe action first and full-width (keys-models#6): the
+            {deleteError ? <ErrorState error={deleteError} compact announceOnMount /> : null}
+            {/* Stacked, safe action first and full-width (keys-models#6): the
             destructive confirm reads stronger than the way out — solid danger
             fill against the neutral Keep — instead of two equal buttons where
             the filled one was the safe choice. Keep is disabled (and the sheet
             non-dismissible) while the DELETE is in flight. */}
-        <View style={{ gap: theme.spacing.sm }}>
-          <Button
-            label="Keep the key"
-            variant="secondary"
-            block
-            disabled={deleteKey.isPending}
-            onPress={handleCloseDelete}
-          />
-          <Button
-            label="Delete permanently"
-            variant="destructive"
-            filledDanger
-            block
-            disabled={connected && !deleteAcknowledged}
-            onPress={handleConfirmDelete}
-            loading={deleteKey.isPending}
-            accessibilityHint={
-              connected && !deleteAcknowledged
-                ? 'Turn on the switch above to enable deletion. Permanently deletes this key and may sign you out if it is the connected key.'
-                : 'Permanently deletes this key. This cannot be undone.'
-            }
-          />
-        </View>
-      </Sheet>
+            <View style={{ gap: theme.spacing.sm }}>
+              <Button
+                label="Keep the key"
+                variant="secondary"
+                block
+                disabled={deleteKey.isPending || deleteProbePending}
+                onPress={handleCloseDelete}
+              />
+              <Button
+                label="Delete permanently"
+                variant="destructive"
+                filledDanger
+                block
+                disabled={(connected && !deleteAcknowledged) || deleteProbePending}
+                onPress={handleConfirmDelete}
+                loading={deleteKey.isPending || deleteProbePending}
+                accessibilityHint={
+                  deleteProbePending
+                    ? 'Deleting — please wait'
+                    : connected && !deleteAcknowledged
+                      ? 'Turn on the switch above to enable deletion. Permanently deletes this key and may sign you out if it is the connected key.'
+                      : 'Permanently deletes this key. This cannot be undone.'
+                }
+              />
+            </View>
+          </Sheet>
+        </>
+      ) : null}
 
       <Sheet
         visible={confirmingDiscard}

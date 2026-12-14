@@ -45,13 +45,25 @@
  *     changes text in place on an already-live node and announces; a region
  *     mounted with its content would stay silent (one speech mechanism per
  *     platform, so nothing double-speaks).
- *   - The hint/error slot reserves its height: the hint's first rendered
- *     height (lines × caption lineHeight, via `onTextLayout`) becomes the
- *     slot's `minHeight`, so an error swapping in for the hint does not
- *     jump the content below the field. The hint always mounts first, so
- *     the reserve is known by swap time. The row is likewise a sunken
- *     surface context, so its eye/clear IconButtons press to the sunken
- *     pressed fill instead of washing out on the well.
+ *   - The hint/error slot reserves its height: the hint's laid-out height
+ *     (summed from `onTextLayout`'s per-line heights, which RN has already
+ *     fontScale-scaled) becomes the slot's `minHeight`, so an error
+ *     swapping in for the hint does not jump the content below the field —
+ *     at 1.3x–2.0x Dynamic Type a raw dp product (lines × caption
+ *     lineHeight) reserved the 1x box for a scaled line and collapsed by
+ *     up to a full line on swap (the `States` `useScaledLineHeight` house
+ *     rule). The capture is stored with the font scale it was laid out at
+ *     and rescaled per render, so the reserve follows a mid-session
+ *     font-scale change instead of freezing at first layout, and the
+ *     (scale-normalized) floor only ever rises, so a rewrap cannot shrink
+ *     the slot under a standing error. A field handed an `error` prop at all
+ *     (`!== undefined`, even while it is still null) pre-seeds one scaled
+ *     line — the guardrail name/cap fields are error-without-hint, and
+ *     without the seed their first invalid blur mounted a whole caption
+ *     line into the sheet; fields that never pass `error` (search) keep
+ *     no reserve. The row is likewise a sunken surface context, so its
+ *     eye/clear IconButtons press to the sunken pressed fill instead of
+ *     washing out on the well.
  *   - Clearing returns focus to the input: the clear button takes focus on
  *     press and then unmounts with the emptied value, which would drop
  *     focus to the body/next stop (#24 — byok's provider-search local
@@ -83,6 +95,7 @@ import { IconButton } from './Button';
 import { Icon } from './Icon';
 import { SurfaceLevelContext } from './Surface';
 import { Text } from './Text';
+import { useDisplayFontScale } from './useDisplayFontScale';
 
 interface TextFieldBaseProps {
   label?: string;
@@ -211,19 +224,65 @@ export function TextField(props: TextFieldProps) {
   const theme = useTheme();
   const [focused, setFocused] = useState(false);
 
-  // The hint/error slot's height reserve: captured once, from the hint's
-  // first layout (lines × caption lineHeight). The hint always mounts
-  // before an error can appear, so by swap time the slot holds the hint's
-  // height as a floor and the error replacing it cannot jump the content
-  // below. First capture wins — a later hint rewrap must not move the
-  // floor under a standing error.
-  const [hintHeight, setHintHeight] = useState<number | undefined>(undefined);
-  const captureHintHeight = (event: { nativeEvent: { lines: readonly unknown[] } }) => {
-    const lines = event.nativeEvent.lines.length;
-    if (lines > 0) {
-      setHintHeight((current) => current ?? lines * theme.type.caption.lineHeight);
+  // The hint/error slot's height reserve, in scaled dp per render: the
+  // hint's laid-out height, summed from `onTextLayout`'s per-line heights.
+  // RN scales the real caption line box with `fontScale` but never scales
+  // a dp style value, so a lines × raw-caption-lineHeight product reserved
+  // the 1x box at large Dynamic Type — swapping in a one-line error
+  // collapsed the slot by up to a full scaled line, precisely for the
+  // large-type users the reserve exists for (the `States.tsx`
+  // `useScaledLineHeight` rule; the `Controls.tsx` `Segmented` precedent
+  // for reading the shared scale). A line without a usable height falls
+  // back to the scaled caption lineHeight. The capture is stored with
+  // the font scale it was laid out at and rescaled per render below, so
+  // it follows a mid-session scale change instead of freezing at first
+  // layout (a bare first-capture dp height would), and the
+  // scale-normalized floor only ever rises: a narrower rewrap
+  // (rotation/split-screen) raises the reserve to the hint's new height,
+  // and a wider rewrap cannot shrink it under a standing error.
+  const fontScaleValue = useDisplayFontScale();
+  const fontScale = Number.isFinite(fontScaleValue) && fontScaleValue > 0 ? fontScaleValue : 1;
+  const scaledCaptionLineHeight = theme.type.caption.lineHeight * fontScale;
+  const [hintHeightReserve, setHintHeightReserve] = useState<{
+    height: number;
+    scale: number;
+  } | null>(null);
+  const captureHintHeight = (event: { nativeEvent: { lines: readonly { height?: number }[] } }) => {
+    const lines = event.nativeEvent.lines;
+    if (lines.length > 0) {
+      const total = lines.reduce(
+        (sum, line) =>
+          sum +
+          (typeof line.height === 'number' && line.height > 0
+            ? line.height
+            : scaledCaptionLineHeight),
+        0
+      );
+      setHintHeightReserve((current) => {
+        if (current == null) return { height: total, scale: fontScale };
+        // Compare scale-normalized heights: a pure font-scale change
+        // re-lays the same lines at a new total, which must rescale the
+        // reserve (below), not raise the floor.
+        return total / fontScale > current.height / current.scale
+          ? { height: total, scale: fontScale }
+          : current;
+      });
     }
   };
+  // Error-without-hint fields (the guardrail name/cap fields) never mount
+  // a hint to capture from, so a bare first-wins capture left them with
+  // no reserve at all and the slot jumped a full line on the first
+  // invalid blur. A caller that hands this field an `error` prop at all
+  // — `null` while valid counts, omitted/`undefined` does not — pre-seeds
+  // one scaled line until a real hint capture replaces it; the slot
+  // renders at that reserve even while empty, which is what stops the
+  // jump. Search fields never pass `error` and keep zero reserve.
+  const slotMinHeight =
+    hintHeightReserve != null
+      ? hintHeightReserve.height * (fontScale / hintHeightReserve.scale)
+      : error !== undefined
+        ? scaledCaptionLineHeight
+        : undefined;
 
   // The input ref is merged, never chosen between: the internal handle
   // below is what the clear-refocus drives, so it must be populated for
@@ -466,8 +525,8 @@ export function TextField(props: TextFieldProps) {
           {error ?? ''}
         </Text>
       ) : null}
-      {error || hint ? (
-        <View style={hintHeight != null ? { minHeight: hintHeight } : undefined}>
+      {error || hint || slotMinHeight != null ? (
+        <View style={slotMinHeight != null ? { minHeight: slotMinHeight } : undefined}>
           {error ? (
             <Text
               variant="caption"

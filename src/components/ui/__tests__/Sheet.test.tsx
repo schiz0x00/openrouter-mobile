@@ -18,6 +18,13 @@
  *     `onScroll` (resting offset only, via drag/momentum end).
  *   - `returnFocus` moves accessibility focus back to the invoker on
  *     dismiss (iOS focus, Android/web announcement), before `onDismiss`.
+ *   - RN Modal `onDismiss` is iOS-only (Android never dispatches it), so
+ *     on Android the dismiss completion is synthesised from the
+ *     `visible` true→false edge — settled after the slide-out (0 ms when
+ *     the effective `animationType` is already `'none'`), exactly once
+ *     per showing, cancelled by a re-show. Tests therefore flip
+ *     `visible` (the production trigger) and only fire the Modal prop
+ *     on iOS, where RN really dispatches it.
  *   - Secure sheets: no revealed children until capture protection +
  *     remount land, the remount presentation does not re-fire the header
  *     focus move, and the epoch reset on dismiss restores slide animation
@@ -149,10 +156,19 @@ function findModalNode(root: unknown): TreeNode {
   return holder.node as TreeNode;
 }
 
-/** Fires the Modal's `onDismiss` (dismissal completed). */
-function fireModalDismiss(root: unknown): void {
+/**
+ * Captures the Modal's `onDismiss` prop while the sheet is still visible.
+ * Needed for production-shaped iOS sequences: once `visible` flips false
+ * the Modal leaves the test tree (RN renders nothing), so the prop must
+ * be grabbed first and invoked after the flip — the order RN itself uses
+ * (flip, slide-out, then the event). Sheet's completion reads its inputs
+ * through refs, so the captured closure cannot go stale across the flip.
+ */
+function captureModalOnDismiss(root: unknown): () => void {
   const node = findModalNode(root);
-  (node.props?.onDismiss as (() => void) | undefined)?.();
+  const fn = node.props?.onDismiss as (() => void) | undefined;
+  expect(typeof fn).toBe('function');
+  return fn as () => void;
 }
 
 /** The body ScrollView node (identified by its scroll-end handlers). */
@@ -579,24 +595,35 @@ describe('Sheet back vs close', () => {
   });
 
   it('passes onDismiss through to the Modal (fired after dismissal completes)', async () => {
+    // iOS shape: the caller flips `visible` false and RN fires the Modal
+    // `onDismiss` once the slide-out ends. (On Android RN never fires it;
+    // the synthesis describe below covers that path.)
+    setPlatformOS('ios');
     const onDismiss = jest.fn();
-    const { root } = await renderSheet(
+    const { root, rerender } = await renderSheet(
       <Sheet visible testID="sheet" title="Plain" onRequestClose={jest.fn()} onDismiss={onDismiss}>
         <RNText>Sheet body</RNText>
       </Sheet>
     );
-    const holder: { node: TreeNode | null } = { node: null };
-    walk(root, (node) => {
-      if (
-        !holder.node &&
-        typeof node.props?.onDismiss === 'function' &&
-        'visible' in (node.props ?? {})
-      ) {
-        holder.node = node;
-      }
-    });
-    expect(holder.node).toBeTruthy();
-    (holder.node!.props!.onDismiss as () => void)();
+    // Capture while visible (the Modal leaves the tree once hidden), flip
+    // `visible` false, then fire — production order.
+    const modalOnDismiss = captureModalOnDismiss(root);
+    await rerender(
+      <SafeAreaProvider initialMetrics={METRICS}>
+        <ThemeProvider>
+          <Sheet
+            visible={false}
+            testID="sheet"
+            title="Plain"
+            onRequestClose={jest.fn()}
+            onDismiss={onDismiss}
+          >
+            <RNText>Sheet body</RNText>
+          </Sheet>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+    modalOnDismiss();
     expect(onDismiss).toHaveBeenCalledTimes(1);
   });
 
@@ -611,7 +638,7 @@ describe('Sheet back vs close', () => {
       const onDismiss = jest.fn(() => {
         order.push('onDismiss');
       });
-      const { root } = await renderSheet(
+      const { root, rerender } = await renderSheet(
         <>
           <View ref={invokerRef} accessible accessibilityLabel="Create key" testID="invoker" />
           <Sheet
@@ -627,8 +654,32 @@ describe('Sheet back vs close', () => {
         </>
       );
 
+      // Production iOS shape: `visible` flips false first, then RN fires
+      // the Modal `onDismiss` after the slide-out. Fired twice here to pin
+      // the completion's exactly-once contract.
+      const modalOnDismiss = captureModalOnDismiss(root);
+      await rerender(
+        <SafeAreaProvider initialMetrics={METRICS}>
+          <ThemeProvider>
+            <>
+              <View ref={invokerRef} accessible accessibilityLabel="Create key" testID="invoker" />
+              <Sheet
+                visible={false}
+                testID="sheet"
+                title="Plain"
+                onRequestClose={jest.fn()}
+                onDismiss={onDismiss}
+                returnFocus={{ ref: invokerRef, label: 'Create key' }}
+              >
+                <RNText>Sheet body</RNText>
+              </Sheet>
+            </>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      );
       await act(async () => {
-        fireModalDismiss(root);
+        modalOnDismiss();
+        modalOnDismiss();
       });
 
       // Focus landed on the invoker (not the sheet header), and the
@@ -645,6 +696,10 @@ describe('Sheet back vs close', () => {
   });
 
   it('announces the invoker label on dismiss instead of focussing on Android', async () => {
+    // Production Android shape: RN's Modal never fires `onDismiss` there
+    // (iOS-only), so the test must flip `visible` and let Sheet's
+    // synthesised completion run — manually firing the Modal prop here
+    // would pin a path production Android never takes.
     setPlatformOS('android');
     const focus = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
@@ -652,9 +707,31 @@ describe('Sheet back vs close', () => {
     const announceSpy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
+    // spyOn wraps the preset's existing mock without clearing history.
+    announceSpy.mockClear();
     try {
       const invokerRef = React.createRef<View>();
-      const { root } = await renderSheet(
+      const onDismiss = jest.fn();
+      const tree = (visible: boolean) => (
+        <SafeAreaProvider initialMetrics={METRICS}>
+          <ThemeProvider>
+            <>
+              <View ref={invokerRef} accessible accessibilityLabel="Create key" testID="invoker" />
+              <Sheet
+                visible={visible}
+                testID="sheet"
+                title="Plain"
+                onRequestClose={jest.fn()}
+                onDismiss={onDismiss}
+                returnFocus={{ ref: invokerRef, label: 'Create key' }}
+              >
+                <RNText>Sheet body</RNText>
+              </Sheet>
+            </>
+          </ThemeProvider>
+        </SafeAreaProvider>
+      );
+      const { rerender } = await renderSheet(
         <>
           <View ref={invokerRef} accessible accessibilityLabel="Create key" testID="invoker" />
           <Sheet
@@ -662,6 +739,7 @@ describe('Sheet back vs close', () => {
             testID="sheet"
             title="Plain"
             onRequestClose={jest.fn()}
+            onDismiss={onDismiss}
             returnFocus={{ ref: invokerRef, label: 'Create key' }}
           >
             <RNText>Sheet body</RNText>
@@ -669,14 +747,19 @@ describe('Sheet back vs close', () => {
         </>
       );
 
-      await act(async () => {
-        fireModalDismiss(root);
-      });
+      // Real timers (fake timers leak into later tests in this file and
+      // starve React's passive-effect flush in the harness).
+      await rerender(tree(false));
+      // Still sliding out: the completion settles only after it.
+      await new Promise<void>((resolve) => setTimeout(resolve, 150));
+      expect(announceSpy).not.toHaveBeenCalledWith('Create key');
+      expect(onDismiss).not.toHaveBeenCalled();
 
       // RN's setAccessibilityFocus is an iOS-only stub on Android, so the
       // invoker is named by announcement instead of silently unfocussed.
-      expect(announceSpy).toHaveBeenCalledWith('Create key');
+      await waitFor(() => expect(announceSpy).toHaveBeenCalledWith('Create key'));
       expect(focus).not.toHaveBeenCalled();
+      expect(onDismiss).toHaveBeenCalledTimes(1);
     } finally {
       focus.mockRestore();
       announceSpy.mockRestore();
@@ -1149,7 +1232,8 @@ describe('Sheet secure (screen-capture protection)', () => {
   });
 
   it('resets the secure epoch on dismiss so the next presentation slides again', async () => {
-    const { root } = await renderSheet(
+    setPlatformOS('ios');
+    const { root, rerender } = await renderSheet(
       <Sheet visible secure testID="sheet" title="Your new key" onRequestClose={jest.fn()}>
         <RNText>secret</RNText>
       </Sheet>
@@ -1158,14 +1242,43 @@ describe('Sheet secure (screen-capture protection)', () => {
     const modalRemounted = findModalNode(root);
     expect(modalRemounted.props?.animationType).toBe('none');
 
-    // Dismissal completed (Modal onDismiss wrapper): epoch back to 0 —
-    // a long-lived sheet (keys create lives for the tab's lifetime) must
-    // not lose its slide animation forever after its first reveal.
+    // Production iOS shape: `visible` flips false, then the Modal
+    // `onDismiss` fires after the slide-out — epoch back to 0, so a
+    // long-lived sheet (keys create lives for the tab's lifetime) must
+    // not lose its slide animation forever after its first reveal. (The
+    // Android flip-only equivalent is pinned in the synthesis describe.)
+    const modalOnDismiss = captureModalOnDismiss(root);
+    await rerender(
+      <SafeAreaProvider initialMetrics={METRICS}>
+        <ThemeProvider>
+          <Sheet
+            visible={false}
+            secure
+            testID="sheet"
+            title="Your new key"
+            onRequestClose={jest.fn()}
+          >
+            <RNText>secret</RNText>
+          </Sheet>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
     await act(async () => {
-      fireModalDismiss(root);
+      modalOnDismiss();
     });
-    // Epoch reset remounts the hidden Modal again and the next
-    // presentation slides.
+    // Epoch reset: the next presentation slides again. Reopened
+    // unsecured (the create-form shape) — a stale epoch would still pin
+    // `animationType` to 'none' here, which is exactly the regression
+    // this pins.
+    await rerender(
+      <SafeAreaProvider initialMetrics={METRICS}>
+        <ThemeProvider>
+          <Sheet visible testID="sheet" title="Your new key" onRequestClose={jest.fn()}>
+            <RNText>secret</RNText>
+          </Sheet>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
     expect(findModalNode(root)).not.toBe(modalRemounted);
     expect(findModalNode(root).props?.animationType).toBe('slide');
   });
@@ -1302,5 +1415,137 @@ describe('Sheet secure (screen-capture protection)', () => {
     } finally {
       scrollTo.mockRestore();
     }
+  });
+});
+
+describe('Sheet Android dismissal synthesis (RN Modal onDismiss is iOS-only)', () => {
+  // RN 0.86 gates Modal `onDismiss` to iOS (`Libraries/Modal/Modal.js`
+  // wraps the emitter in `Platform.OS === 'ios'`; Android's
+  // ReactModalHostView registers only an onShow listener), so on the
+  // primary platform the dismiss completion — return-focus, caller
+  // `onDismiss`, secure-epoch/scroll reset — must be synthesised from
+  // the `visible` true→false edge. These tests flip `visible` only and
+  // never touch the Modal `onDismiss` prop: manually firing it pins a
+  // path production Android never takes.
+
+  function providerTree(
+    visible: boolean,
+    props: {
+      invokerRef: React.RefObject<View | null>;
+      onDismiss?: () => void;
+      secure?: boolean;
+    }
+  ) {
+    return (
+      <SafeAreaProvider initialMetrics={METRICS}>
+        <ThemeProvider>
+          <>
+            <View
+              ref={props.invokerRef}
+              accessible
+              accessibilityLabel="Create key"
+              testID="invoker"
+            />
+            <Sheet
+              visible={visible}
+              secure={props.secure}
+              testID="sheet"
+              title="Plain"
+              onRequestClose={jest.fn()}
+              onDismiss={props.onDismiss}
+              returnFocus={{ ref: props.invokerRef, label: 'Create key' }}
+            >
+              <RNText>Sheet body</RNText>
+            </Sheet>
+          </>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+  }
+
+  it('resets the secure epoch on Android from the visible flip alone, at 0 ms (effective animationType none)', async () => {
+    setPlatformOS('android');
+    const onDismiss = jest.fn();
+    const invokerRef = React.createRef<View>();
+    // Rendered directly (not via renderSheet): providerTree carries its own
+    // providers, and nesting them would change the tree shape on rerender,
+    // remounting Sheet fresh instead of flipping its `visible` prop.
+    const { root, rerender } = await render(
+      providerTree(true, { invokerRef, onDismiss, secure: true })
+    );
+    // Engagement (prevent + remount) lands: epoch 1, no slide on remount.
+    await waitFor(() => expect(screen.getByText('Sheet body')).toBeTruthy());
+    expect(findModalNode(root).props?.animationType).toBe('none');
+
+    const flippedAt = Date.now();
+    await rerender(providerTree(false, { invokerRef, onDismiss, secure: true }));
+    // Effective `animationType` is already 'none' (secure epoch engaged),
+    // so there is no slide-out to wait for: the completion lands at 0 ms,
+    // well inside the 300 ms slide settle a plain presentation pays.
+    await waitFor(() => expect(onDismiss).toHaveBeenCalledTimes(1));
+    expect(Date.now() - flippedAt).toBeLessThan(300);
+
+    // The epoch reset ran: the next presentation slides again instead of
+    // inheriting 'none' forever. (Reopened unsecured, as the keys/BYOK
+    // create sheets reopen on their form; flipping `secure` again inside
+    // the reopened sheet would re-engage and bump a fresh epoch.)
+    await rerender(providerTree(true, { invokerRef, onDismiss }));
+    expect(findModalNode(root).props?.animationType).toBe('slide');
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a pending Android completion on a rapid re-show, then completes the next close exactly once', async () => {
+    setPlatformOS('android');
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    // spyOn wraps the preset's existing mock without clearing its history:
+    // drop any earlier test's recorded calls so the assertions below only
+    // see this test's announcements.
+    announceSpy.mockClear();
+    const onDismiss = jest.fn();
+    const invokerRef = React.createRef<View>();
+    try {
+      const { rerender } = await render(providerTree(true, { invokerRef, onDismiss }));
+
+      // Real timers throughout: under fake timers React's passive-effect
+      // flush (a real macrotask) starves behind `advanceTimersByTime`, so
+      // the re-show would cancel too late in the harness while production
+      // ordering cancels first. Waits are real but bounded.
+      const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+      await rerender(providerTree(false, { invokerRef, onDismiss }));
+      await sleep(100);
+      // Re-show inside the 300 ms slide settle window: the pending
+      // completion is cancelled — focus/announcement must not fire into
+      // the reopened sheet.
+      await rerender(providerTree(true, { invokerRef, onDismiss }));
+      await sleep(450);
+      expect(onDismiss).not.toHaveBeenCalled();
+      expect(announceSpy).not.toHaveBeenCalledWith('Create key');
+
+      // The next close completes exactly once, after the slide settles.
+      await rerender(providerTree(false, { invokerRef, onDismiss }));
+      await sleep(150);
+      expect(onDismiss).not.toHaveBeenCalled();
+      await waitFor(() => expect(onDismiss).toHaveBeenCalledTimes(1));
+      expect(announceSpy).toHaveBeenCalledWith('Create key');
+      await sleep(450);
+      expect(onDismiss).toHaveBeenCalledTimes(1);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('does not synthesise a completion on iOS, where the real Modal event drives it', async () => {
+    setPlatformOS('ios');
+    const onDismiss = jest.fn();
+    const invokerRef = React.createRef<View>();
+    const { rerender } = await render(providerTree(true, { invokerRef, onDismiss }));
+
+    await rerender(providerTree(false, { invokerRef, onDismiss }));
+    // Well past every Android settle window: iOS keeps the real
+    // animation-end `onDismiss` timing, so nothing has fired yet.
+    await new Promise<void>((resolve) => setTimeout(resolve, 450));
+    expect(onDismiss).not.toHaveBeenCalled();
   });
 });

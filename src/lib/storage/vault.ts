@@ -27,6 +27,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
+import { maskApiKeyLabel } from '../analytics/series';
 import { DISPLAY_CONTROL_RE, isDisplayStrippedCodePoint } from '../format/display';
 
 import { clearPersistSuppressed } from './queryCache';
@@ -537,6 +538,32 @@ function sanitiseStoredLabel(value: unknown): string | undefined {
 }
 
 /**
+ * Sanitise, then run-only-mask a stored label (`maskApiKeyLabel('', …)` in
+ * `lib/analytics/series.ts`): a legacy profile persisted by a pre-fix build
+ * can carry the raw 64-hex key hash *as* its label (the server returns the
+ * hash in the label column for unnamed keys), possibly grouped/interleaved
+ * or with a word affixed — `maskApiKeyLabel`'s unconditional 64+-hex-run
+ * clause catches every one of those shapes without needing the secret,
+ * which this read boundary does not have. Safe labels pass through
+ * unchanged; the fail-safe direction (a legitimate 64+-hex name masking)
+ * is the documented acceptable error for a credential.
+ *
+ * This is the read/write choke point for the vault profile, so masking here
+ * covers what the store's connect/verify-time masking cannot: a profile
+ * installed verbatim by `hydrate()` (normal branch and the
+ * `VaultReadUnavailable` branch alike — both arrive via `loadProfile()`),
+ * whose raw hash would otherwise render and be spoken on Overview until a
+ * successful online verify re-persists it, indefinitely for a user who
+ * launches offline. It also covers direct `persistProfile`/`saveCredential`
+ * callers that never masked. `undefined` (blank after stripping) passes
+ * through so the caller's existing blank-label handling is unchanged.
+ */
+function sanitiseAndMaskStoredLabel(value: unknown): string | undefined {
+  const sanitised = sanitiseStoredLabel(value);
+  return sanitised === undefined ? undefined : maskApiKeyLabel('', sanitised);
+}
+
+/**
  * `userId` is a machine string, so it gets the schema boundary's machine
  * treatment (`strOrNull` in `schemas.ts`): same invisible-strip, trim, and a
  * 4096-code-point cap, blank degrading to `null` rather than passing a
@@ -560,7 +587,7 @@ function sanitiseProfile(profile: CredentialProfile): CredentialProfile {
     // `state/credential.ts` already mask a blank fresh label before calling,
     // so this is only the legacy/direct-call path. Never persist the raw
     // blank/control-laden value.
-    label: sanitiseStoredLabel(profile.label) as string,
+    label: sanitiseAndMaskStoredLabel(profile.label) as string,
     tier: profile.tier,
     userId: sanitiseStoredUserId(profile.userId),
     // Never mirror or persist a verification time the device clock cannot
@@ -587,7 +614,11 @@ function sanitiseProfile(profile: CredentialProfile): CredentialProfile {
  * is dropped; label is required on `CredentialProfile` (Overview/Settings
  * render it directly), so a profile with no usable label is dropped whole
  * and the re-verify that follows re-persists the masked label, exactly the
- * schema boundary's blank-label-to-mask fallback.
+ * schema boundary's blank-label-to-mask fallback. A sanitised label that is
+ * (or carries) a raw 64-hex hash is additionally run-only-masked here
+ * (`sanitiseAndMaskStoredLabel`): the optimistic-connected install must
+ * never render the stored hash verbatim while offline, and `loadProfile`
+ * re-persists the masked profile so the scrub reaches disk too.
  * `userId`/`verifiedAt` are metadata the probe refreshes anyway, so a
  * malformed one degrades to absent rather than discarding a good label/tier.
  * For `verifiedAt` "malformed" includes out-of-range values the finite check
@@ -601,7 +632,10 @@ function sanitiseProfile(profile: CredentialProfile): CredentialProfile {
 function parseStoredProfile(raw: unknown): CredentialProfile | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const record = raw as Record<string, unknown>;
-  const label = sanitiseStoredLabel(record.label);
+  // Masked, not merely sanitised: a legacy/backup-restored profile may carry
+  // the raw key hash as its label (see `sanitiseAndMaskStoredLabel`), and
+  // this parse is the only boundary every cold-launch install path crosses.
+  const label = sanitiseAndMaskStoredLabel(record.label);
   if (label === undefined) return null;
   if (record.tier !== 'regular' && record.tier !== 'management') return null;
   return {
@@ -740,8 +774,12 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
           const nativeWrite = invokeNative(() =>
             store.setItemAsync(SECRET_KEY, secret, {
               keychainService: KEYCHAIN_SERVICE,
-              // Readable only while the device is unlocked, and never migrated to a
-              // new device by a backup restore. A credential that rides a backup onto
+              // iOS: readable only while the device is unlocked (keychainAccessible is
+              // @platform ios in expo-secure-store and is silently dropped on Android,
+              // where no requireAuthentication is passed either — the app has no
+              // biometric gate, so the Android entry is Keystore-protected after
+              // first unlock). Never migrated to a new device by a backup restore.
+              // A credential that rides a backup onto
               // another phone is a credential the user never meant to share.
               keychainAccessible: (
                 SecureStore as unknown as { WHEN_UNLOCKED_THIS_DEVICE_ONLY?: unknown }
@@ -974,6 +1012,19 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
       // half that gates this session; the queued remove settles the disk.
       await removeStoredProfileBestEffort();
       return null;
+    }
+    // Scrub a legacy raw-hash label at rest, not only in the mirror: the
+    // masked label differs from the sanitised stored one exactly when
+    // `parseStoredProfile` masked a hash run out of it. Re-persisting through
+    // the serialised queue (unawaited, like `verify()`'s own persist) keeps
+    // the scrub ordered against a racing clear/save, and leaves the disk
+    // holding only the masked form even if the session never gets online to
+    // verify. The profile cache is best-effort by contract, so a queued
+    // timeout is swallowed by `persistProfile` itself; the extra catch is
+    // for any other rejection leaking out of the queue.
+    const storedLabel = sanitiseStoredLabel((parsed as Record<string, unknown>).label);
+    if (storedLabel !== undefined && profile.label !== storedLabel) {
+      void persistProfile(profile).catch(() => {});
     }
     memoryProfile = profile;
     return memoryProfile;
@@ -1276,6 +1327,16 @@ function applyExternalClear(nonce: string): void {
       /* one listener failing must not stop the others settling */
     }
   }
+}
+
+/**
+ * Test seam: fires the real external-clear dispatch (`applyExternalClear`)
+ * with a fresh nonce, so suites can exercise the registered listeners
+ * end-to-end without replacing `onCredentialClearedExternally` with a
+ * capture mock. Test code only — production must not call this.
+ */
+export function __simulateExternalClearForTests(): void {
+  applyExternalClear(newCrossTabNonce());
 }
 
 function ensureCrossTabListener(): void {

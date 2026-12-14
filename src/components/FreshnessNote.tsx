@@ -41,6 +41,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Platform, Pressable, type StyleProp, type TextStyle, type ViewStyle } from 'react-native';
 
 import { announce, FreshnessLine, Text, type FreshnessLineState, type TextTone } from './ui';
+import { formatRefreshWaitSpelled } from './ui/Screen';
 import { useTheme } from '../theme/ThemeProvider';
 import type { ApiError } from '../lib/api/errors';
 import { formatLastUpdated, formatRelative, formatTimestamp } from '../lib/format/dates';
@@ -130,6 +131,21 @@ export function FreshnessNote({
             };
   const kind = state?.kind ?? null;
 
+  // The Retry-After wait still running on the failed read, named in the
+  // retained-data line itself. Computed here from the `ApiError` this
+  // component already receives, on its own `now` tick — never a
+  // parent-rendered suffix (a parent whose tick wakes only at the deadline
+  // would go stale showing a wait that has already expired). The spelled
+  // form (`formatRefreshWaitSpelled`) because the visible text is also the
+  // accessible label on web. The 30s tick re-derives it, so the clause
+  // self-retires at the deadline. The not-loaded-yet branch below is
+  // unaffected (no data is being retained there).
+  const waitMs = error?.retryAfterUntil ? Math.max(0, error.retryAfterUntil - now) : 0;
+  const effectiveSuffix =
+    waitMs > 0
+      ? `${suffix} · Wait about ${formatRefreshWaitSpelled(waitMs)} before refreshing`
+      : suffix;
+
   // Announce a flip into `offline`/`refreshFailed` (a11y-platform#9): the
   // line changing is a state change a screen-reader user otherwise has no
   // way to learn about — the data simply stays old, silently. Only on the
@@ -156,7 +172,7 @@ export function FreshnessNote({
     const previousStaleWarning = previousStaleWarningRef.current;
     previousStaleWarningRef.current = staleWarning;
     if (previousStaleWarning === false && staleWarning && timestamp !== null) {
-      announce(`${formatLastUpdated(Math.min(timestamp, now), now)}${suffix}`);
+      announce(`${formatLastUpdated(Math.min(timestamp, now), now)}${effectiveSuffix}`);
     }
     const previousKind = previousKindRef.current;
     previousKindRef.current = kind;
@@ -165,8 +181,8 @@ export function FreshnessNote({
     if (timestamp === null) return;
     const prefix =
       kind === 'offline' ? 'Offline · showing data from' : "Couldn't refresh · showing data from";
-    announce(`${prefix} ${formatRelative(Math.min(timestamp, now), now)}${suffix}`);
-  }, [active, kind, now, staleWarning, suffix, timestamp]);
+    announce(`${prefix} ${formatRelative(Math.min(timestamp, now), now)}${effectiveSuffix}`);
+  }, [active, kind, now, staleWarning, effectiveSuffix, timestamp]);
 
   // Nothing has ever loaded. `formatRelative` has no meaningful value for that,
   // and "Offline · showing data from —" would be worse than saying so plainly.
@@ -207,11 +223,11 @@ export function FreshnessNote({
           ? 'warning'
           : 'tertiary';
   const shownAt = Math.min(state.updatedAt, now);
-  const absoluteText = `${prefix} ${formatTimestamp(state.updatedAt)}${suffix}`;
+  const absoluteText = `${prefix} ${formatTimestamp(state.updatedAt)}${effectiveSuffix}`;
   const relativeText =
     state.kind === 'offline' || state.kind === 'refreshFailed'
-      ? `${prefix} ${formatRelative(shownAt, now)}${suffix}`
-      : `${formatLastUpdated(shownAt, now)}${suffix}`;
+      ? `${prefix} ${formatRelative(shownAt, now)}${effectiveSuffix}`
+      : `${formatLastUpdated(shownAt, now)}${effectiveSuffix}`;
   const visibleText = showAbsolute ? absoluteText : relativeText;
 
   return (
@@ -257,7 +273,7 @@ export function FreshnessNote({
           {absoluteText}
         </Text>
       ) : (
-        <FreshnessLine state={state} now={now} suffix={suffix} />
+        <FreshnessLine state={state} now={now} suffix={effectiveSuffix} />
       )}
     </Pressable>
   );

@@ -75,9 +75,14 @@ import { Icon } from '../../components/ui/Icon';
 import { useGeneration, useGenerationContent } from '../../hooks/queries';
 import { useIsAppActive, useIsOnline, useTabFocused } from '../../hooks/useTabWarm';
 import { LOGS_URL } from '../../lib/api/capabilities';
-import { rememberCopiedText } from '../../lib/storage/clipboardSecret';
-import { ApiError, toApiError } from '../../lib/api/errors';
-import { validGenerationId, type Generation, type GenerationContent } from '../../lib/api/schemas';
+import { clearCopiedSecretNow, rememberCopiedText } from '../../lib/storage/clipboardSecret';
+import { ApiError, retryAfterRemainingMs, toApiError } from '../../lib/api/errors';
+import {
+  GENERATION_ID_MAX_LENGTH,
+  validGenerationId,
+  type Generation,
+  type GenerationContent,
+} from '../../lib/api/schemas';
 import { openExternalOrSay } from '../../lib/external';
 import {
   formatLastUpdated,
@@ -204,7 +209,10 @@ function isNothingStored(
     !isPending &&
     !isError &&
     data !== undefined &&
-    data.input === null &&
+    // Nullish, not strict null: the schema declares `input` nullish, so a
+    // settled payload with the key omitted parses as `undefined` — and must
+    // get the same nothing-stored verdict as an explicit null (#12).
+    data.input == null &&
     !data.output?.completion &&
     !data.output?.reasoning &&
     (data.error === null || data.error === undefined)
@@ -247,6 +255,54 @@ function truncate(value: string, limit = 1200): { text: string; clipped: boolean
 }
 
 /* ------------------------------------------------------------- primitives -- */
+
+/**
+ * Rendered-length promotion threshold (#7): a `Field` value longer than
+ * this cannot share the label-left/value-right row at 360dp and 2x type —
+ * it wraps into a tall narrow right-aligned block. Promotion is by the
+ * length actually rendered, never by field identity, so a 60-char origin
+ * and a 60-char request id get the same full-width mono treatment.
+ */
+const STACKED_VALUE_THRESHOLD = 28;
+
+function needsStackedValue(value: string): boolean {
+  return value.length > STACKED_VALUE_THRESHOLD;
+}
+
+/**
+ * The one selectable routing-id field list (#5): `RoutingSection` renders
+ * exactly these as stacked mono fields, and the body's long-press copy
+ * disclosure keys off exactly this list — so a field can never be rendered
+ * copyable without also counting toward the copies-survive-wipe warning.
+ */
+type RoutingIdFieldKey =
+  | 'request_id'
+  | 'workspace_id'
+  | 'session_id'
+  | 'external_user'
+  | 'response_cache_source_id'
+  | 'user_agent'
+  | 'http_referer'
+  | 'upstream_id';
+
+const ROUTING_ID_FIELDS: { label: string; key: RoutingIdFieldKey; note?: string }[] = [
+  { label: 'Request id', key: 'request_id', note: 'OpenRouter’s per-request trace id.' },
+  { label: 'Workspace', key: 'workspace_id' },
+  { label: 'Session', key: 'session_id' },
+  { label: 'External user', key: 'external_user' },
+  {
+    label: 'Response cache',
+    key: 'response_cache_source_id',
+    note: 'Set when OpenRouter served this from its own response cache.',
+  },
+  { label: 'User agent', key: 'user_agent' },
+  { label: 'HTTP referer', key: 'http_referer' },
+  {
+    label: 'Upstream id',
+    key: 'upstream_id',
+    note: 'The provider’s own id for this completion.',
+  },
+];
 
 /**
  * A label/value pair. `unavailable` renders the value in the tertiary tone so
@@ -832,7 +888,28 @@ const MessageItem = memo(
  */
 const MESSAGE_LIMIT = 40;
 
-function MessageList({ items }: { items: readonly unknown[] }) {
+/**
+ * Spoken focus-successor line for Android (#4): `setAccessibilityFocus` is
+ * an iOS-only stub in RN 0.86, so TalkBack focus cannot move to the first
+ * newly revealed message — the header (same sanitized role `MessageItem`
+ * shows) plus a bounded excerpt is announced instead, the Sheet/model
+ * platform-split precedent folded into this list's own announcement.
+ */
+function messageFocusAnnouncement(message: unknown, index: number): string {
+  const record =
+    message !== null && typeof message === 'object' ? (message as Record<string, unknown>) : null;
+  const cleanedRole =
+    record && typeof record.role === 'string' ? sanitizeSingleLine(record.role) : '';
+  const header =
+    cleanedRole !== '' ? `Message ${index + 1} · ${cleanedRole}` : `Message ${index + 1}`;
+  const content = record ? record.content : message;
+  const excerpt = typeof content === 'string' ? sanitizeSingleLine(content) : '';
+  if (excerpt === '') return header;
+  const bounded = excerpt.length > 160 ? `${excerpt.slice(0, 159)}…` : excerpt;
+  return `${header}: ${bounded}`;
+}
+
+const MessageList = memo(function MessageList({ items }: { items: readonly unknown[] }) {
   const theme = useTheme();
   // First page mounts with the (already deferred) payload; the rest page in
   // on demand so a hundreds-of-turns conversation never mounts whole. The
@@ -881,14 +958,25 @@ function MessageList({ items }: { items: readonly unknown[] }) {
     const node = itemRefs.current.get(focusIndex) ?? null;
     if (!node) return;
     try {
-      const domNode = node as unknown as { focus?: () => void };
-      if (typeof domNode.focus === 'function') domNode.focus();
-      const tag = findNodeHandle(node);
-      if (tag !== null && tag !== undefined) AccessibilityInfo.setAccessibilityFocus(tag);
+      // Platform-split focus successor (#4): web DOM-focuses the body
+      // Text, iOS moves accessibility focus to it, and Android — where
+      // `setAccessibilityFocus` is an empty stub in RN 0.86 — announces
+      // the first new message's header/excerpt instead, so TalkBack
+      // users land on the new content rather than on the Show-more
+      // button the press just pushed a page down (or unmounted).
+      if (Platform.OS === 'web') {
+        const domNode = node as unknown as { focus?: () => void };
+        if (typeof domNode.focus === 'function') domNode.focus();
+      } else if (Platform.OS === 'ios') {
+        const tag = findNodeHandle(node);
+        if (tag !== null && tag !== undefined) AccessibilityInfo.setAccessibilityFocus(tag);
+      } else {
+        announce(messageFocusAnnouncement(items[focusIndex], focusIndex));
+      }
     } catch {
       // Focus is best-effort: the announcement and status line still land.
     }
-  }, [visibleCount]);
+  }, [visibleCount, items]);
 
   const showMore = useCallback(() => {
     const next = Math.min(items.length, visibleCount + MESSAGE_LIMIT);
@@ -935,7 +1023,7 @@ function MessageList({ items }: { items: readonly unknown[] }) {
       ) : null}
     </View>
   );
-}
+});
 
 /* ----------------------------------------------------------------- loading -- */
 
@@ -1077,6 +1165,8 @@ function GenerationErrorCard({
   paused?: boolean;
 }) {
   const router = useRouter();
+  const tabFocused = useTabFocused();
+  const appActive = useIsAppActive();
 
   // The three EmptyState branches below carry only a header-role title —
   // no live region — and this card mounts asynchronously in place of the
@@ -1101,30 +1191,84 @@ function GenerationErrorCard({
             }
           : null;
   const announceCopy = cardCopy ? `${cardCopy.title}. ${cardCopy.body}` : null;
+  // Focus/active-gated WITHOUT advancing any ref while inactive (#15, the
+  // ErrorState/PartialNotice pattern): a card mounting blurred must speak
+  // exactly once on return to the focused tab, not over it — the gate in
+  // the deps re-runs the effect on the return transition.
   useEffect(() => {
+    if (!tabFocused || !appActive) return;
     if (announceCopy) announce(announceCopy);
-  }, [announceCopy]);
-  // Generic branch (#14): `ErrorState` seeds its announcement with the mount
-  // message, so an error that mounts already-settled — replacing the
+  }, [announceCopy, tabFocused, appActive]);
+  // Generic branch (#14/#13): `ErrorState` seeds its announcement with the
+  // mount message, so an error that mounts already-settled — replacing the
   // skeleton — is never announced natively. Announce it once on mount here
   // (native only; on web the role=alert block announces on insertion, so
-  // `announce()` there would double-speak). The ref guards the announce-once
-  // contract: a later message change is announced by `ErrorState` itself.
-  const mountAnnouncedRef = React.useRef(false);
+  // `announce()` there would double-speak). The guard is keyed by error
+  // kind, not a one-shot boolean: a card that mounted for a 404
+  // (EmptyState, announced via `announceCopy` above) and whose retry fails
+  // with a 500 swaps branches in the same card instance — the fresh
+  // `ErrorState` mount seeds silent again, so the kind change must re-arm
+  // exactly one announcement. Staying within one kind keeps the guard:
+  // a later message change is announced by the mounted `ErrorState`
+  // itself, and re-announcing here would double-speak it.
+  const mountAnnouncedKindRef = React.useRef<string | null>(null);
   useEffect(() => {
-    if (mountAnnouncedRef.current) return;
-    mountAnnouncedRef.current = true;
+    // Gated on focus/active WITHOUT advancing the ref while inactive
+    // (#15): a kind change made blurred must still announce exactly once
+    // on return, so the ref stays at its last-seen value until then.
+    if (!tabFocused || !appActive) return;
+    if (announceCopy) {
+      mountAnnouncedKindRef.current = error.kind;
+      return;
+    }
+    if (Platform.OS === 'web') return;
     // Offline excluded: the paused-waiting announcement already speaks that
     // state once, and this would stack a second "You are offline." over it.
-    if (!announceCopy && error.kind !== 'offline' && Platform.OS !== 'web') announce(error.message);
-  }, [announceCopy, error.message, error.kind]);
+    if (error.kind === 'offline') return;
+    if (mountAnnouncedKindRef.current === error.kind) return;
+    mountAnnouncedKindRef.current = error.kind;
+    announce(error.message);
+  }, [announceCopy, error.message, error.kind, tabFocused, appActive]);
+
+  // Retry-After wait (#3): the EmptyState branches' plain Button has no
+  // countdown of its own (the generic ErrorState branch below retires its
+  // own wait), so disable the Retry here and retire the disabled state
+  // with one wake at the deadline — a render-time `Date.now() < until`
+  // boolean would freeze the Retry disabled until an unrelated re-render.
+  const retryUntil = error.retryAfterUntil;
+  const [retryWaitNow, setRetryWaitNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (retryUntil === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const schedule = () => {
+      const remaining = retryUntil - Date.now();
+      if (remaining <= 0) {
+        setRetryWaitNow(Date.now());
+        return;
+      }
+      // Cap the sleep (`setTimeout` overflows past ~24.8 days) and let the
+      // next wake recompute, exactly as Screen's own wake does.
+      timer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [retryUntil]);
+  const retryWaiting = retryUntil !== undefined && retryAfterRemainingMs(error, retryWaitNow) > 0;
 
   // Stacked so the logs label plus Retry cannot overflow side by side at
   // large type: Retry (the live recovery — a fresh id can 404 transiently
   // under eventual consistency) above the logs exit.
   const retryLogsAction = (
     <View style={{ gap: 8 }}>
-      <Button label="Retry" variant="primary" onPress={onRetry} loading={busy} disabled={paused} />
+      <Button
+        label="Retry"
+        variant="primary"
+        onPress={onRetry}
+        loading={busy}
+        disabled={paused || retryWaiting}
+      />
       <Button label="Open your logs on openrouter.ai" variant="secondary" onPress={openLogsPage} />
     </View>
   );
@@ -1176,6 +1320,65 @@ function GenerationErrorCard({
   return <ErrorState error={error} onRetry={onRetry} busy={busy} paused={paused} />;
 }
 
+/**
+ * The checking+error branch, as a leaf owning the `isRevalidating`
+ * subscription (#9): the root never reads it (every other branch ignores
+ * it), so subscribing at the root re-rendered the whole screen on every
+ * credential foreground probe. Here only this branch re-renders (the
+ * activity CredentialCheckingError precedent). The pull control honours
+ * the retained credential error's Retry-After wait via
+ * `refreshDisabledUntil`, like the main Screen below.
+ */
+function GenerationCredentialChecking({
+  error,
+  title,
+  onRetry,
+}: {
+  error: ApiError;
+  title: string;
+  onRetry: () => void;
+}) {
+  const verifying = useIsRevalidating();
+  return (
+    <Screen
+      testID="generation-detail"
+      onRefresh={onRetry}
+      refreshTitle={undefined}
+      refreshing={verifying}
+      refreshDisabledUntil={error.retryAfterUntil}
+    >
+      <Stack.Screen options={{ title }} />
+      <GenerationErrorCard error={error} onRetry={onRetry} busy={verifying} />
+    </Screen>
+  );
+}
+
+/**
+ * Announces the credential-settle edge into `NoKeyState` (#15): the
+ * skeleton's labelled pulse unmounts into a headline-only card with no
+ * live region, so a cold open (or deep link) heard the pulse vanish and
+ * got no verdict. Mounted already settled is silent (the ref seeds from
+ * the mount value — there was no pulse to replace); the pending→settled
+ * edge speaks headline+copy once, gated on tab focus + app-active
+ * WITHOUT advancing the ref while inactive, so a settle made
+ * blurred/backgrounded announces exactly once on return (the house
+ * announcer pattern — activity's CredentialSettleAnnouncer). Mounted at
+ * the same child position in the skeleton and NoKey branches so the
+ * instance, and its ref, survives the settle flip. Renders nothing.
+ */
+function CredentialSettleAnnouncer({ pending, copy }: { pending: boolean; copy: string | null }) {
+  const focused = useTabFocused();
+  const appActive = useIsAppActive();
+  const wasPendingRef = useRef(pending);
+  useEffect(() => {
+    if (!focused || !appActive) return;
+    const wasPending = wasPendingRef.current;
+    wasPendingRef.current = pending;
+    if (wasPending && !pending && copy) announce(copy);
+  }, [focused, appActive, pending, copy]);
+  return null;
+}
+
 /* ------------------------------------------------------------------ screen -- */
 
 export default function GenerationDetailScreen() {
@@ -1191,7 +1394,6 @@ export default function GenerationDetailScreen() {
   const credentialStatus = useCredentialStore((s) => s.status);
   const credentialPending = useCredentialPending();
   const credentialError = useCredentialStore((s) => s.error);
-  const credentialVerifying = useIsRevalidating();
   const verifyCredential = useCredentialStore((s) => s.verify);
   const online = useIsOnline();
   const query = useGeneration(allowed ? validId : null);
@@ -1241,6 +1443,13 @@ export default function GenerationDetailScreen() {
   // never re-asked. The pull gate used to read `generation` at gesture
   // time — pre-recovery null — and silently dropped the content refetch.
   const refetchBoth = useCallback(() => {
+    // In-handler Retry-After gate (#3): `refreshDisabledUntil` below
+    // disables the pull control, but iOS strips `RefreshControl.enabled`
+    // and every hand-rolled Retry funnels through here — refuse while
+    // either read is inside its server-named wait instead of re-hammering
+    // a 429 (which can extend the lockout).
+    if (query.error && retryAfterRemainingMs(toApiError(query.error)) > 0) return;
+    if (contentQuery.error && retryAfterRemainingMs(toApiError(contentQuery.error)) > 0) return;
     void Promise.allSettled([query.refetch(), contentQuery.refetch()]);
   }, [query, contentQuery]);
   const contentError = useMemo(
@@ -1251,6 +1460,16 @@ export default function GenerationDetailScreen() {
     () => (query.isError ? toApiError(query.error) : null),
     [query.isError, query.error]
   );
+  // The later of the two reads' Retry-After deadlines (#3): the main
+  // Screen's pull control disables until the last wait retires itself
+  // (Screen's own wake), `undefined` when neither read named a wait.
+  const refreshDisabledUntil = useMemo(() => {
+    const later = Math.max(
+      freshnessError?.retryAfterUntil ?? 0,
+      contentError?.retryAfterUntil ?? 0
+    );
+    return later > 0 ? later : undefined;
+  }, [freshnessError, contentError]);
 
   const title = generation ? text(generation.model, 'Request') : 'Request';
 
@@ -1259,19 +1478,11 @@ export default function GenerationDetailScreen() {
   // and only a settled disconnected/invalid reaches the connect copy.
   if (!allowed && credentialStatus === 'checking' && credentialError) {
     return (
-      <Screen
-        testID="generation-detail"
-        onRefresh={() => void verifyCredential()}
-        refreshTitle={undefined}
-        refreshing={credentialVerifying}
-      >
-        <Stack.Screen options={{ title }} />
-        <GenerationErrorCard
-          error={credentialError}
-          onRetry={() => void verifyCredential()}
-          busy={credentialVerifying}
-        />
-      </Screen>
+      <GenerationCredentialChecking
+        error={credentialError}
+        title={title}
+        onRetry={() => void verifyCredential()}
+      />
     );
   }
 
@@ -1279,6 +1490,7 @@ export default function GenerationDetailScreen() {
     return (
       <Screen testID="generation-detail">
         <Stack.Screen options={{ title }} />
+        <CredentialSettleAnnouncer pending copy={null} />
         <RequestSkeleton />
       </Screen>
     );
@@ -1286,16 +1498,17 @@ export default function GenerationDetailScreen() {
 
   if (!allowed) {
     const invalid = credentialStatus === 'invalid';
+    const noKeyHeadline = invalid ? NO_KEY_HEADLINES.invalid : NO_KEY_HEADLINES.disconnected;
+    const noKeyCopy = invalid
+      ? 'OpenRouter did not accept the stored key. Connect a different key to read this request.'
+      : 'Connect a key to read a request. Generation details are per-request data, readable with the key that made the request; a different key may not see this one.';
     return (
       <Screen testID="generation-detail">
         <Stack.Screen options={{ title }} />
+        <CredentialSettleAnnouncer pending={false} copy={`${noKeyHeadline}. ${noKeyCopy}`} />
         <NoKeyState
-          headline={invalid ? NO_KEY_HEADLINES.invalid : NO_KEY_HEADLINES.disconnected}
-          copy={
-            invalid
-              ? 'OpenRouter did not accept the stored key. Connect a different key to read this request.'
-              : 'Connect a key to read a request. Generation details are per-request data, readable with the key that made the request; a different key may not see this one.'
-          }
+          headline={noKeyHeadline}
+          copy={noKeyCopy}
           primaryAction={
             <Button label="Connect a key" block onPress={() => router.push('/connect')} />
           }
@@ -1310,7 +1523,7 @@ export default function GenerationDetailScreen() {
         <Stack.Screen options={{ title: 'Request' }} />
         <EmptyState
           title="That is not a generation id"
-          body="A generation id starts with gen- followed by letters, digits, - or _. Paste the id exactly as it appears in the response header or Logs dashboard."
+          body={`A generation id starts with gen- followed by letters, digits, - or _ (max ${GENERATION_ID_MAX_LENGTH} characters). Paste the id exactly as it appears in the response header or Logs dashboard.`}
           action={
             <Button
               label="Back to Activity"
@@ -1353,6 +1566,7 @@ export default function GenerationDetailScreen() {
     <Screen
       testID="generation-detail"
       onRefresh={refetchBoth}
+      refreshDisabledUntil={refreshDisabledUntil}
       refreshTitle={query.dataUpdatedAt > 0 ? formatLastUpdated(query.dataUpdatedAt) : undefined}
       // Either query drives the spinner while a generation is on screen.
       // The content term is gated on `!isPending` so its first-load skeleton
@@ -1384,18 +1598,23 @@ export default function GenerationDetailScreen() {
         />
       ) : null}
 
-      {/* Pre-mounted empty polite live region (the TextField/activity
+      {/* Pre-mounted empty polite live region, web only (the TextField
           pattern): a region that mounts already containing text stays
           silent, so it stands empty from mount and is filled on the
-          transition into the paused wait. The visible caption carries no
-          live region of its own. */}
-      <Text
-        accessibilityLiveRegion="polite"
-        testID="generation-record-waiting-live-region"
-        style={styles.srOnly}
-      >
-        {showRecordWaiting ? WAITING_FOR_CONNECTION : ''}
-      </Text>
+          transition into the paused wait. Native speaks through
+          `useAnnouncePausedWaiting` instead — rendering this region on
+          native too would give the one transition two speech mechanisms
+          (live-region announcement plus `announceForAccessibility`).
+          The visible caption carries no live region of its own. */}
+      {Platform.OS === 'web' ? (
+        <Text
+          accessibilityLiveRegion="polite"
+          testID="generation-record-waiting-live-region"
+          style={styles.srOnly}
+        >
+          {showRecordWaiting ? WAITING_FOR_CONNECTION : ''}
+        </Text>
+      ) : null}
       {showRecordWaiting ? (
         <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.md }}>
           {WAITING_FOR_CONNECTION}
@@ -1510,8 +1729,13 @@ interface TransitionEndNavigationLike {
  * Reveal the heavy below-fold payload — the stored-content section and the
  * waterfall overflow beyond its first rows — only once the navigation
  * transition has ended, so mounting hundreds of message cards never competes
- * with the push animation on a low-end Android. The header card and the cheap
- * sections (cost, tokens, performance, routing) render immediately.
+ * with the push animation on a low-end Android. The header card renders
+ * immediately; the cheap below-fold sections (cost, tokens, performance,
+ * routing) wait for this same race in `GenerationBody` behind skeleton
+ * placeholders (#2) — cheap per-section, but ~350 native views in aggregate
+ * on a cache-hit push. With no transition running (deep link) the
+ * `InteractionManager` arm fires on the next drain, so they appear within
+ * a frame or two rather than after the 1000ms bound.
  *
  * `transitionEnd` is raced against `InteractionManager` (which itself waits
  * for the transition's interactions to drain) and a bounded timeout, because
@@ -1576,12 +1800,11 @@ function useHeavyContentReady(): boolean {
 /**
  * Announce the transition into the offline-paused waiting state, once.
  * Seeded so a read that mounts already paused counts as the transition (the
- * waiting line is new information then, too). Runs on every platform:
- * `announce()` speaks natively and writes the singleton aria-live region on
- * web, while the pre-mounted srOnly polite regions beside the visible
- * captions fill on the same transition — the mount-with-content captions
- * this replaced stayed silent, so web previously delegated to a region
- * that never spoke.
+ * waiting line is new information then, too). Native only: on web the
+ * pre-mounted srOnly polite regions beside the visible captions fill on
+ * the same transition and speak there, while `announce()` writes the web
+ * singleton aria-live region — running both would double-speak the one
+ * sentence (the house rule: one speech mechanism per platform).
  */
 /**
  * Module-level dedupe for the paused-waiting announcement: this hook is
@@ -1605,6 +1828,10 @@ function useAnnouncePausedWaiting(
     const prev = prevRef.current;
     prevRef.current = fetchStatus;
     if (active && prev !== 'paused' && fetchStatus === 'paused') {
+      // Web speaks through the pre-mounted polite regions beside the
+      // waiting captions; `announce()` there would write the singleton
+      // live region a second time for the identical sentence.
+      if (Platform.OS === 'web') return;
       const now = Date.now();
       if (
         lastPausedWaitingMessage === WAITING_FOR_CONNECTION &&
@@ -1672,10 +1899,21 @@ const GenerationHeader = memo(function GenerationHeader({
 
   const onCopy = useCallback(() => {
     const summary = buildDebugSummary(g);
+    // Credential-epoch guard (the MoneyDisplay pattern): the write is
+    // async and can land after a disconnect/wipe already swept and
+    // reported clean. Registration stays unconditional — the text *is*
+    // on the clipboard — but an epoch change during the flight clears
+    // the just-written copy immediately instead of arming a fresh
+    // minute of coverage under the new account.
+    const pressEpoch = useCredentialStore.getState().epoch;
     void Clipboard.setStringAsync(summary)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
         rememberCopiedText(summary, { persistComparator: false });
+        if (useCredentialStore.getState().epoch !== pressEpoch) {
+          void clearCopiedSecretNow();
+          return;
+        }
         if (!mountedRef.current) return;
         setCopyFailed(false);
         setCopied(true);
@@ -1686,6 +1924,7 @@ const GenerationHeader = memo(function GenerationHeader({
       })
       .catch(() => {
         if (!mountedRef.current) return;
+        if (useCredentialStore.getState().epoch !== pressEpoch) return;
         if (copiedTimer.current) clearTimeout(copiedTimer.current);
         setCopied(false);
         setCopyFailed(true);
@@ -1697,10 +1936,16 @@ const GenerationHeader = memo(function GenerationHeader({
   }, [g]);
 
   const onCopyId = useCallback(() => {
+    // Same credential-epoch guard as `onCopy` above.
+    const pressEpoch = useCredentialStore.getState().epoch;
     void Clipboard.setStringAsync(g.id)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
         rememberCopiedText(g.id, { persistComparator: false });
+        if (useCredentialStore.getState().epoch !== pressEpoch) {
+          void clearCopiedSecretNow();
+          return;
+        }
         if (!mountedRef.current) return;
         setIdCopyFailed(false);
         setIdCopied(true);
@@ -1710,6 +1955,7 @@ const GenerationHeader = memo(function GenerationHeader({
       })
       .catch(() => {
         if (!mountedRef.current) return;
+        if (useCredentialStore.getState().epoch !== pressEpoch) return;
         if (idCopiedTimer.current) clearTimeout(idCopiedTimer.current);
         setIdCopied(false);
         setIdCopyFailed(true);
@@ -1732,6 +1978,12 @@ const GenerationHeader = memo(function GenerationHeader({
     !(g.created_at && hasImpossibleCalendarPrefix(g.created_at))
       ? createdMs
       : null;
+
+  // The provider chip takes the accent treatment only for a provider
+  // OpenRouter actually reported: an absent provider rendered as the
+  // loudest chip on the card asserted a brand fact the record does not
+  // contain (#0). The fallback label stays; the tone goes neutral.
+  const providerName = text(g.provider_name, '');
 
   return (
     <Surface level="base" padding={theme.spacing.lg}>
@@ -1762,7 +2014,10 @@ const GenerationHeader = memo(function GenerationHeader({
           .filter(Boolean)
           .join(', ')}
       >
-        <Chip label={text(g.provider_name, 'Provider not reported')} tone="accent" />
+        <Chip
+          label={providerName !== '' ? providerName : 'Provider not reported'}
+          tone={providerName !== '' ? 'accent' : 'neutral'}
+        />
         {g.is_byok ? <Chip label="BYOK" tone="info" /> : null}
         {g.streamed ? <Chip label="Streamed" /> : null}
         {g.cancelled ? <Chip label="Cancelled" tone="warning" /> : null}
@@ -1872,6 +2127,60 @@ const GenerationHeader = memo(function GenerationHeader({
   );
 });
 
+/**
+ * Error-section settle skeleton (#1): owns its own `useWindowDimensions`
+ * so the fontScale subscription lives in this leaf instead of
+ * `GenerationBody` — a dimension flip re-renders this placeholder, not
+ * every section below the header. Memoized on no props (it never takes
+ * any): renders once per mount.
+ */
+const ErrorSettleSkeleton = memo(function ErrorSettleSkeleton() {
+  const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
+  const scaled = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  return (
+    <Surface level="base" padding={theme.spacing.lg}>
+      <SkeletonPulse>
+        <Skeleton width="40%" height={theme.type.overline.lineHeight * scaled} />
+        <Skeleton
+          width="100%"
+          height={theme.type.bodyStrong.lineHeight * scaled * 2}
+          style={{ marginTop: theme.spacing.md }}
+        />
+      </SkeletonPulse>
+    </Surface>
+  );
+});
+
+/**
+ * Below-fold section placeholder (#2): the settled `SectionHeader` stands
+ * in its final position over static skeleton bars (the RequestSkeleton
+ * rule — one pulse animates the first-load skeleton, these bars stay
+ * plain) while the cheap sections wait out the navigation transition.
+ * Owns its dimension subscription for the same reason as above.
+ */
+const BelowFoldPlaceholder = memo(function BelowFoldPlaceholder({ title }: { title: string }) {
+  const theme = useTheme();
+  const { fontScale } = useWindowDimensions();
+  const scaled = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+  return (
+    <View>
+      <SectionHeader title={title} />
+      <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.md }}>
+        {Array.from({ length: 3 }, (_, i) => (
+          <View key={i} style={{ gap: 4 }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
+              <Skeleton width="38%" height={theme.type.body.lineHeight * scaled} />
+              <Skeleton width="22%" height={theme.type.body.lineHeight * scaled} />
+            </View>
+            <Skeleton width="80%" height={theme.type.caption.lineHeight * scaled} />
+          </View>
+        ))}
+      </Surface>
+    </View>
+  );
+});
+
 function GenerationBody({
   generation: g,
   contentData,
@@ -1905,11 +2214,10 @@ function GenerationBody({
   onRefetchRecord: () => void;
 }) {
   const theme = useTheme();
-  const { fontScale } = useWindowDimensions();
-  // FontScale-scaled token line heights for the error-section skeleton
-  // below (the RequestSkeleton rule): scaled line boxes, never raw dp.
-  const scaledLineHeight = (lineHeight: number) =>
-    lineHeight * (Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1);
+  // No `useWindowDimensions` here (#1): the two skeletons that need
+  // fontScale are leaf components above owning the subscription, so a
+  // dimension flip no longer re-executes this body (and, with the
+  // sections memoized below, re-renders nothing but the placeholders).
   const online = useIsOnline();
   const heavyReady = useHeavyContentReady();
   // Ref-counted shared guard (#18): engage through the root counter so this
@@ -1991,6 +2299,16 @@ function GenerationBody({
   // bounded slice of work. Stages only advance while both gates are open,
   // and a closed gate (new sensitive payload re-arming capture) resets to 0.
   const revealReady = heavyReady && captureSettled;
+  // Below-fold cheap sections (#2): gated on `heavyReady` alone — the
+  // InteractionManager/transitionEnd race — never on capture settling or
+  // the staged reveal (cost/tokens/performance/routing carry no
+  // capture-protected payload). The race is itself the deep-link fast
+  // path: with no transition running, `runAfterInteractions` fires on
+  // the next drain rather than waiting out the 1000ms fallback bound,
+  // so a screen that mounts already settled never blanks these sections
+  // for a second; during a push it fires at transition end, keeping
+  // ~350 native views out of the animation's frames.
+  const belowFoldReady = heavyReady;
   const [revealStage, setRevealStage] = useState(0);
   const [prevRevealReady, setPrevRevealReady] = useState(revealReady);
   if (prevRevealReady !== revealReady) {
@@ -2060,15 +2378,19 @@ function GenerationBody({
   // Long-press disclosure (#19), hoisted: selectable sensitive text also
   // lives in the error section and the routing ids, not only in the stored
   // payload — named here once, above all of them.
-  const hasRoutingIds = [g.request_id, g.user_agent, g.http_referer, g.upstream_id].some(
-    (v) => displayText(v, '') !== ''
-  );
+  // Keys off the same field list `RoutingSection` renders copyable
+  // (`ROUTING_ID_FIELDS`), so every selectable routing value — workspace,
+  // session, external user, response cache included — counts here (#5).
+  const hasRoutingIds = ROUTING_ID_FIELDS.some((f) => displayText(g[f.key], '') !== '');
   const showCopyDisclosure = sensitiveVisible || hasRoutingIds;
 
   // Record-refresh failure over retained data (#13): the header footnote
   // alone was the only signal — no inline notice, no retry. Mirror Activity:
   // PartialNotice+Retry owns the failure, and the header FreshnessNote drops
-  // its error prop below so one failure is not announced twice.
+  // its error prop below so one failure is not announced twice. The notice
+  // therefore carries the Retry-After wait (`disabledUntil`) and speaks its
+  // mount label (`announceOnMount` — this conditional mount IS the failure
+  // arriving, and no FreshnessNote flip announces behind it any more).
   const showRecordNotice = recordIsError;
   const showRecordPaused = !recordIsError && recordFetchStatus === 'paused';
 
@@ -2081,6 +2403,8 @@ function GenerationBody({
           onRetry={onRefetchRecord}
           busy={recordIsFetching}
           paused={recordFetchStatus === 'paused'}
+          disabledUntil={freshnessError?.retryAfterUntil}
+          announceOnMount
         />
       ) : showRecordPaused ? (
         <Text variant="caption" tone="secondary">
@@ -2110,18 +2434,7 @@ function GenerationBody({
           render last, after the stored-content section it explains. Its
           retry history defers like the waterfall (#12); head/message/raw
           stay up front, gated only on capture settling (#18). */}
-      {contentData?.error && !captureSettled ? (
-        <Surface level="base" padding={theme.spacing.lg}>
-          <SkeletonPulse>
-            <Skeleton width="40%" height={scaledLineHeight(theme.type.overline.lineHeight)} />
-            <Skeleton
-              width="100%"
-              height={scaledLineHeight(theme.type.bodyStrong.lineHeight) * 2}
-              style={{ marginTop: theme.spacing.md }}
-            />
-          </SkeletonPulse>
-        </Surface>
-      ) : null}
+      {contentData?.error && !captureSettled ? <ErrorSettleSkeleton /> : null}
       {contentData?.error && captureSettled ? (
         <GenerationErrorSection
           content={contentData}
@@ -2145,24 +2458,25 @@ function GenerationBody({
       {/* 4 — provider waterfall */}
       <WaterfallSection g={g} heavyReady={revealStage >= 3} />
 
-      {/* 5 — cost */}
-      <CostSection g={g} />
-
-      {/* 6 — tokens */}
-      <TokenSection g={g} />
-
-      {/* 7 — performance */}
-      <PerformanceSection g={g} />
-
-      {/* 8 + identifiers + tools */}
-      <RoutingSection g={g} />
+      {/* 5–8 — cost, tokens, performance, routing/tools. Below the fold
+          and cheap per-section, but ~350 native views in aggregate:
+          during a push transition they mount behind their settled
+          SectionHeaders over skeleton bars (`belowFoldReady`, #2)
+          instead of competing with the animation frames. The
+          InteractionManager race is the deep-link fast path (fires on
+          the next drain with no transition running), so an already-
+          settled mount shows them within a frame or two. */}
+      {belowFoldReady ? <CostSection g={g} /> : <BelowFoldPlaceholder title="Cost" />}
+      {belowFoldReady ? <TokenSection g={g} /> : <BelowFoldPlaceholder title="Tokens" />}
+      {belowFoldReady ? <PerformanceSection g={g} /> : <BelowFoldPlaceholder title="Performance" />}
+      {belowFoldReady ? <RoutingSection g={g} /> : <BelowFoldPlaceholder title="Routing" />}
     </Section>
   );
 }
 
 /* ------------------------------------------------------------------- cost -- */
 
-function CostSection({ g }: { g: Generation }) {
+const CostSection = memo(function CostSection({ g }: { g: Generation }) {
   const theme = useTheme();
 
   // A side that `/generation` did not report is unavailable, not zero: two
@@ -2227,7 +2541,7 @@ function CostSection({ g }: { g: Generation }) {
               ? 'Usage differs from total_cost here — the charged cost is the first figure above.'
               : 'One figure was not reported, so the two cannot be compared.'}
         </Text>
-        <Disclosure title="Why these two figures can differ">
+        <Disclosure title="What OpenRouter documents">
           <Text variant="caption" tone="secondary" style={styles.explain}>
             {agreeState === 'agree'
               ? 'OpenRouter documents usage and total_cost as equal.'
@@ -2291,7 +2605,7 @@ function CostSection({ g }: { g: Generation }) {
       </Surface>
     </View>
   );
-}
+});
 
 /* ----------------------------------------------------------------- tokens -- */
 
@@ -2325,7 +2639,7 @@ function TokenTile({
   );
 }
 
-function TokenSection({ g }: { g: Generation }) {
+const TokenSection = memo(function TokenSection({ g }: { g: Generation }) {
   const theme = useTheme();
   const fontScaleRaw = PixelRatio.getFontScale();
   const fontScale = Number.isFinite(fontScaleRaw) ? Math.min(2, Math.max(1, fontScaleRaw)) : 1;
@@ -2455,11 +2769,11 @@ function TokenSection({ g }: { g: Generation }) {
       </Surface>
     </View>
   );
-}
+});
 
 /* ------------------------------------------------------------ performance -- */
 
-function PerformanceSection({ g }: { g: Generation }) {
+const PerformanceSection = memo(function PerformanceSection({ g }: { g: Generation }) {
   const theme = useTheme();
 
   const speed =
@@ -2486,7 +2800,7 @@ function PerformanceSection({ g }: { g: Generation }) {
           label="Time to first byte"
           value={num(g.first_byte_time, (n) => formatDuration(n))}
           unavailable={g.first_byte_time === null || g.first_byte_time === undefined}
-          note="Queue plus provider time before the first token."
+          note="Queue plus provider time before the first byte was sent."
         />
         <Field
           label="Generation time"
@@ -2515,26 +2829,47 @@ function PerformanceSection({ g }: { g: Generation }) {
 
         <Divider />
 
-        <Field
-          label="Finish reason"
-          value={text(g.finish_reason)}
-          unavailable={g.finish_reason === null || g.finish_reason === undefined}
-          note="OpenRouter’s normalised value."
-        />
-        <Field
-          label="Native finish reason"
-          value={text(g.native_finish_reason)}
-          unavailable={g.native_finish_reason === null || g.native_finish_reason === undefined}
-          note="The provider’s own value, verbatim. Its wording may differ from the normalised value above."
-        />
+        {/* Finish reasons promote to the stacked treatment by rendered
+            length (#7), like the routing enums below: a long provider
+            finish string must not squeeze into the right column. */}
+        {needsStackedValue(text(g.finish_reason)) ? (
+          <StackedField
+            label="Finish reason"
+            value={text(g.finish_reason)}
+            unavailable={g.finish_reason === null || g.finish_reason === undefined}
+            note="OpenRouter’s normalised value."
+          />
+        ) : (
+          <Field
+            label="Finish reason"
+            value={text(g.finish_reason)}
+            unavailable={g.finish_reason === null || g.finish_reason === undefined}
+            note="OpenRouter’s normalised value."
+          />
+        )}
+        {needsStackedValue(text(g.native_finish_reason)) ? (
+          <StackedField
+            label="Native finish reason"
+            value={text(g.native_finish_reason)}
+            unavailable={g.native_finish_reason === null || g.native_finish_reason === undefined}
+            note="The provider’s own value, verbatim. Its wording may differ from the normalised value above."
+          />
+        ) : (
+          <Field
+            label="Native finish reason"
+            value={text(g.native_finish_reason)}
+            unavailable={g.native_finish_reason === null || g.native_finish_reason === undefined}
+            note="The provider’s own value, verbatim. Its wording may differ from the normalised value above."
+          />
+        )}
       </Surface>
     </View>
   );
-}
+});
 
 /* --------------------------------------------------------------- routing -- */
 
-function RoutingSection({ g }: { g: Generation }) {
+const RoutingSection = memo(function RoutingSection({ g }: { g: Generation }) {
   const theme = useTheme();
 
   // Short enums stay in the label-left/value-right Field rows.
@@ -2548,27 +2883,20 @@ function RoutingSection({ g }: { g: Generation }) {
     { label: 'Preset', value: g.preset_id },
   ];
   const present = simple.filter((entry) => text(entry.value, '') !== '');
+  // Promotion by rendered length, not field identity (#7): a long enum
+  // value (a 60-char origin or router name) joins the stacked group
+  // below instead of squeezing into the right-aligned Field column.
+  const inlineSimple = present.filter((entry) => !needsStackedValue(text(entry.value, '')));
+  const promotedSimple = present.filter((entry) => needsStackedValue(text(entry.value, '')));
 
   // Identifier-shaped values get the mono stacked treatment: a 36-char
   // workspace/session id or an email cannot fit beside its label in the
   // right-aligned Field column, and these are values a reader copies.
+  // Built from the shared `ROUTING_ID_FIELDS` list (#5) — the same list
+  // the copy-disclosure predicate reads.
   const long: { label: string; value: string | null | undefined; note?: string }[] = [
-    { label: 'Request id', value: g.request_id, note: 'OpenRouter’s per-request trace id.' },
-    { label: 'Workspace', value: g.workspace_id },
-    { label: 'Session', value: g.session_id },
-    { label: 'External user', value: g.external_user },
-    {
-      label: 'Response cache',
-      value: g.response_cache_source_id,
-      note: 'Set when OpenRouter served this from its own response cache.',
-    },
-    { label: 'User agent', value: g.user_agent },
-    { label: 'HTTP referer', value: g.http_referer },
-    {
-      label: 'Upstream id',
-      value: g.upstream_id,
-      note: 'The provider’s own id for this completion.',
-    },
+    ...promotedSimple,
+    ...ROUTING_ID_FIELDS.map((f) => ({ label: f.label, value: g[f.key], note: f.note })),
   ];
   const presentLong = long.filter((entry) => displayText(entry.value, '') !== '');
 
@@ -2582,8 +2910,8 @@ function RoutingSection({ g }: { g: Generation }) {
           </Text>
         ) : null}
 
-        {present.length > 0
-          ? present.map((entry, i) => (
+        {inlineSimple.length > 0
+          ? inlineSimple.map((entry, i) => (
               <View key={entry.label} style={i === 0 ? undefined : { marginTop: theme.spacing.md }}>
                 <Field label={entry.label} value={text(entry.value)} note={entry.note} />
               </View>
@@ -2593,11 +2921,11 @@ function RoutingSection({ g }: { g: Generation }) {
         {presentLong.length > 0 ? (
           <View
             style={{
-              marginTop: present.length > 0 ? theme.spacing.md : undefined,
+              marginTop: inlineSimple.length > 0 ? theme.spacing.md : undefined,
               gap: theme.spacing.md,
             }}
           >
-            {present.length > 0 ? <Divider /> : null}
+            {inlineSimple.length > 0 ? <Divider /> : null}
             {presentLong.map((entry) => {
               // Verbatim path (#9): strip controls/BiDi only, then bound at
               // 900 with an honest clipped note — never the 256 single-line
@@ -2629,10 +2957,10 @@ function RoutingSection({ g }: { g: Generation }) {
       <MediaSection g={g} />
     </View>
   );
-}
+});
 
 /** The non-text modality counters. Shown only when something was sent. */
-function MediaSection({ g }: { g: Generation }) {
+const MediaSection = memo(function MediaSection({ g }: { g: Generation }) {
   const theme = useTheme();
   // Singulars are spelled out: stripping a trailing "s" would turn
   // "fetches" into "fetche", so the naive plural-strip is wrong for one of
@@ -2674,24 +3002,37 @@ function MediaSection({ g }: { g: Generation }) {
             key={row.label}
             style={i === 0 && engine === '' ? undefined : { marginTop: theme.spacing.md }}
           >
+            {/* Unit composed into the value (#8), the TokenTile pattern:
+                a bare unit in the note slot floated alone under the
+                label at the opposite edge from its count, and spoke as
+                "Media in prompt: 5. items". */}
             <Field
               label={row.label}
-              value={num(row.value, (n) => formatInteger(n))}
-              note={`${row.value === 1 ? row.singular : row.unit}`}
+              value={
+                row.value === null || row.value === undefined || !Number.isFinite(row.value)
+                  ? NOT_REPORTED
+                  : `${formatInteger(row.value)} ${row.value === 1 ? row.singular : row.unit}`
+              }
             />
           </View>
         ))}
       </Surface>
     </View>
   );
-}
+});
 
 /* ------------------------------------------------------------- waterfall -- */
 
 /** Attempts mounted during the navigation transition; the rest follow. */
 const FIRST_ATTEMPT_ROWS = 8;
 
-function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?: boolean }) {
+const WaterfallSection = memo(function WaterfallSection({
+  g,
+  heavyReady = true,
+}: {
+  g: Generation;
+  heavyReady?: boolean;
+}) {
   const theme = useTheme();
   const chain = g.provider_responses ?? null;
 
@@ -2778,7 +3119,7 @@ function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?
       : attemptsBefore === 0
         ? total === 1
           ? 'Served on the first attempt — no fallback was needed.'
-          : `Served on the first of ${total} attempts.`
+          : `Served on the first of ${total} attempts.${afterWinner}`
         : (summary?.unnamedBefore ?? 0) > 0
           ? `${attemptsBefore} ${attemptsBefore === 1 ? 'attempt' : 'attempts'} did not serve the request before ${text(winner?.provider_name, 'this one')} answered.${afterWinner}`
           : `${attemptsBefore} ${attemptsBefore === 1 ? 'attempt' : 'attempts'} across ${failedProviders} ${
@@ -2836,7 +3177,7 @@ function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?
       </View>
     </View>
   );
-}
+});
 
 /* --------------------------------------------------------------- content -- */
 
@@ -2847,7 +3188,11 @@ function WaterfallSection({ g, heavyReady = true }: { g: Generation; heavyReady?
  * states around it (pending skeleton, offline wait, not-logged note) stay in
  * `ContentSection` and render immediately.
  */
-function StoredContentPayload({ data }: { data: GenerationContent }) {
+const StoredContentPayload = memo(function StoredContentPayload({
+  data,
+}: {
+  data: GenerationContent;
+}) {
   const theme = useTheme();
   const resolved = useMemo(() => resolveInput(data.input), [data.input]);
 
@@ -2879,9 +3224,9 @@ function StoredContentPayload({ data }: { data: GenerationContent }) {
       ) : null}
     </View>
   );
-}
+});
 
-function ContentSection({
+const ContentSection = memo(function ContentSection({
   data,
   isPending,
   isError,
@@ -2991,6 +3336,7 @@ function ContentSection({
           onRetry={onRefetch}
           busy={isFetching}
           paused={fetchStatus === 'paused'}
+          disabledUntil={error?.retryAfterUntil}
         />
       ) : null}
       {showOfflineRetained ? (
@@ -2999,17 +3345,21 @@ function ContentSection({
         </Text>
       ) : null}
 
-      {/* Pre-mounted empty polite live region (the TextField/activity
+      {/* Pre-mounted empty polite live region, web only (the TextField
           pattern): filled on the transition into the paused wait instead
-          of mounting with its text. The visible caption carries no live
-          region of its own. */}
-      <Text
-        accessibilityLiveRegion="polite"
-        testID="generation-content-waiting-live-region"
-        style={styles.srOnly}
-      >
-        {showPausedWaiting ? WAITING_FOR_CONNECTION : ''}
-      </Text>
+          of mounting with its text. Native speaks through
+          `useAnnouncePausedWaiting`; rendering this region natively too
+          would double-speak the one sentence (#3). The visible caption
+          carries no live region of its own. */}
+      {Platform.OS === 'web' ? (
+        <Text
+          accessibilityLiveRegion="polite"
+          testID="generation-content-waiting-live-region"
+          style={styles.srOnly}
+        >
+          {showPausedWaiting ? WAITING_FOR_CONNECTION : ''}
+        </Text>
+      ) : null}
       {showPausedWaiting ? (
         <Text variant="caption" tone="secondary" style={{ marginTop: theme.spacing.sm }}>
           {WAITING_FOR_CONNECTION}
@@ -3063,6 +3413,8 @@ function ContentSection({
           onRetry={onRefetch}
           busy={isFetching}
           paused={fetchStatus === 'paused'}
+          disabledUntil={error?.retryAfterUntil}
+          announceOnMount
         />
       ) : null}
 
@@ -3103,7 +3455,7 @@ function ContentSection({
       ) : null}
     </View>
   );
-}
+});
 
 /**
  * A 404/403 here means "logging was off", not "something broke". Those two
@@ -3145,9 +3497,10 @@ const ErrorAttemptRow = memo(function ErrorAttemptRow({
     () => (attempt.message ? truncate(attempt.message, 900) : null),
     [attempt.message]
   );
-  // One built string for eye and ear (#17): the grouped row's explicit
+  // Spoken-label string (#17/#6): the grouped row's explicit
   // accessibility label swallows descendants, so the clipped suffix the
-  // sighted reader sees must be folded into the label, not only the Text.
+  // sighted reader sees (as its own caption below) must be folded into
+  // the label — but the selectable visible text stays provider-only.
   const visibleMessage = truncated
     ? `${truncated.text}${
         truncated.clipped
@@ -3187,19 +3540,35 @@ const ErrorAttemptRow = memo(function ErrorAttemptRow({
           {provider}
         </Text>
         {attempt.code !== null && attempt.code !== undefined ? (
-          <Chip label={sanitizeSingleLine(String(attempt.code))} tone="warning" />
+          // Severity by the same `statusTone` mapping the waterfall uses
+          // (#0): 429 warns, 5xx alarms, anything else neutral — never a
+          // blanket amber over every code.
+          <Chip label={sanitizeSingleLine(String(attempt.code))} tone={statusTone(attempt.code)} />
         ) : null}
       </View>
       {attempt.message && truncated ? (
-        <Text variant="caption" tone="secondary" style={{ marginTop: 4 }} selectable>
-          {visibleMessage}
-        </Text>
+        <>
+          {/* Provider words only in the selectable text (#6): our
+              clipped annotation is a separate caption below, so a
+              long-press copy never passes our words off as the
+              provider's. The spoken label above keeps the suffix. */}
+          <Text variant="caption" tone="secondary" style={{ marginTop: 4 }} selectable>
+            {truncated.text}
+          </Text>
+          {truncated.clipped ? (
+            <Text variant="caption" tone="warning" style={{ marginTop: 4 }}>
+              {`… (clipped, ${formatInteger(attempt.message?.length ?? truncated.total)} ${
+                (attempt.message?.length ?? truncated.total) === 1 ? 'character' : 'characters'
+              } total)`}
+            </Text>
+          ) : null}
+        </>
       ) : null}
     </View>
   );
 });
 
-function GenerationErrorSection({
+const GenerationErrorSection = memo(function GenerationErrorSection({
   content,
   totalCost,
   heavyReady = true,
@@ -3245,10 +3614,23 @@ function GenerationErrorSection({
       <SectionHeader title="Generation error" />
       <Surface level="base" padding={theme.spacing.lg}>
         <View style={styles.errorHead}>
-          <Chip label={statusText} tone="danger" />
+          {/* Reported-ness gates the alarm (#0): a null status is an
+              absence, not a severe failure — neutral until a status was
+              actually reported, then the shared `statusTone` severity. */}
+          <Chip
+            label={statusText}
+            tone={
+              error.status === null || error.status === undefined
+                ? 'neutral'
+                : statusTone(error.status)
+            }
+          />
           {providerLabel ? <Chip label={providerLabel} tone="warning" /> : null}
         </View>
 
+        {/* Provider message only in the selectable text (#6): the
+            clipped annotation is a separate caption below, so a copy
+            never passes our words off as part of the provider error. */}
         <Text
           variant="bodyStrong"
           tone="primary"
@@ -3256,10 +3638,12 @@ function GenerationErrorSection({
           style={{ marginTop: theme.spacing.md }}
         >
           {messageTruncated.text}
-          {messageTruncated.clipped
-            ? ` … (clipped, ${formatInteger(messageText.length)} ${messageText.length === 1 ? 'character' : 'characters'} total)`
-            : ''}
         </Text>
+        {messageTruncated.clipped ? (
+          <Text variant="caption" tone="warning" style={{ marginTop: theme.spacing.xs }}>
+            {`… (clipped, ${formatInteger(messageText.length)} ${messageText.length === 1 ? 'character' : 'characters'} total)`}
+          </Text>
+        ) : null}
 
         {error.raw ? (
           <View style={{ marginTop: theme.spacing.md }}>
@@ -3320,7 +3704,7 @@ function GenerationErrorSection({
       </Surface>
     </View>
   );
-}
+});
 
 /* ------------------------------------------------------------- clipboard -- */
 

@@ -282,6 +282,27 @@ describe('buildTimeSeries: rows outside the emitted grid', () => {
   });
 });
 
+describe('buildTimeSeries: nonNegative floors count buckets, spend stays signed', () => {
+  const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
+  const rows = [{ date__day: '2026-09-01T00:00:00.000Z', request_count: -5, total_usage: -5 }];
+
+  it('floors a negative count bucket (and its total) at 0 with nonNegative', () => {
+    const series = buildTimeSeries(rows, {
+      valueColumn: 'request_count',
+      range,
+      nonNegative: true,
+    });
+    expect(series.points.map((p) => p.v)).toContain(0);
+    expect(series.points.map((p) => p.v)).not.toContain(-5);
+    expect(series.total).toBe(0);
+  });
+
+  it('keeps the negative bucket without the option (spend/refund shape)', () => {
+    const series = buildTimeSeries(rows, { valueColumn: 'total_usage', range });
+    expect(series.points.map((p) => p.v)).toContain(-5);
+  });
+});
+
 describe('Series: the rate metric is weighted, not averaged twice', () => {
   it('weights per-bucket averages by their request counts', () => {
     // Day 1: one request at 5,000 ms. Day 2: 1,000 requests at 100 ms.
@@ -583,6 +604,51 @@ describe('buildRanked: zero totals and deterministic order', () => {
       tokens_completion: 0,
     },
   ];
+
+  it('floors negative counts/tokens at exposure while spend stays signed', () => {
+    const ranked = buildRanked(
+      [
+        {
+          model: 'neg/one',
+          total_usage: -5,
+          request_count: -5,
+          tokens_prompt: -3,
+          tokens_completion: -2,
+        },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0]?.requestCount).toBe(0);
+    expect(ranked[0]?.tokens).toBe(0);
+    expect(ranked[0]?.totalTokens).toBe(0);
+    expect(ranked[0]?.value).toBe(-5);
+  });
+
+  it('nets offsetting rows before flooring (signed accumulation)', () => {
+    const ranked = buildRanked(
+      [
+        {
+          model: 'net/one',
+          total_usage: 10,
+          request_count: 10,
+          tokens_prompt: 10,
+          tokens_completion: 0,
+        },
+        {
+          model: 'net/one',
+          total_usage: -3,
+          request_count: -3,
+          tokens_prompt: -3,
+          tokens_completion: 0,
+        },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0]?.requestCount).toBe(7);
+    expect(ranked[0]?.tokens).toBe(7);
+  });
 
   it('marks every row hasShare=false at a zero grand total', () => {
     const ranked = buildRanked(freeRows, { dimension: 'model', valueColumn: 'total_usage' });
@@ -1850,5 +1916,221 @@ describe('spillover: collapseRanked folds totalTokens', () => {
     expect(other?.value).toBe(Number.MAX_VALUE);
     expect(other?.requestCount).toBe(Number.MAX_VALUE);
     expect(other?.totalTokens).toBe(Number.MAX_VALUE);
+  });
+});
+
+describe('mask: punctuation grouping and combining marks cannot bypass it', () => {
+  const hash = '0123456789abcdef'.repeat(4); // 64-hex, ends "cdef"
+  const grouped = (sep: string, size = 8) =>
+    Array.from({ length: 64 / size }, (_, i) => hash.slice(i * size, i * size + size)).join(sep);
+
+  // Every separator outside the old strip enumeration used to keep the
+  // maximal hex run at one group (< 64) and fail equality with the key, so
+  // the full hash rendered and was spoken under the "masked" caption —
+  // and, through the credential store's own call, persisted as the
+  // profile label. The comparison copy now keeps only [A-Za-z0-9], so no
+  // separator alphabet can break the run.
+  it.each([',', ';', '|', '•', '·', '*', '#', '+', "'", '~', ' – ', '***', '[', ']'])(
+    'masks a hash grouped with %j on a numeric-id key',
+    (sep) => {
+      const label = grouped(sep);
+      expect(isRawApiKeyLabel('482910', label)).toBe(true);
+      expect(maskApiKeyLabel('482910', label)).toBe('Key ••••cdef');
+      // The credential profile-label path passes the real key: a grouped
+      // hash must mask there too, to the genuine suffix.
+      expect(maskApiKeyLabel(hash, label)).toBe('Key ••••cdef');
+    }
+  );
+
+  it('masks a hash grouped every 4 chars with commas', () => {
+    expect(maskApiKeyLabel('482910', grouped(',', 4))).toBe('Key ••••cdef');
+  });
+
+  it('masks a hash interleaved with combining marks after every character', () => {
+    // U+0301 after every hex char: NFKC alone would compose e.g. `a` +
+    // U+0301 into `á` and drop the letter from the copy entirely; the
+    // decompose-first pipeline keeps the base letters and drops the marks.
+    const interleaved = hash
+      .split('')
+      .map((ch) => ch + '\u0301')
+      .join('');
+    expect(isRawApiKeyLabel('482910', interleaved)).toBe(true);
+    expect(maskApiKeyLabel('482910', interleaved)).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel(hash, interleaved)).toBe('Key ••••cdef');
+  });
+
+  it('masks a hash interleaved with non-hex letters via the hex-only copy', () => {
+    // `x` between every character breaks the alphanumeric run at every
+    // char; the hex-only copy drops the `x`s and rejoins the hash.
+    const interleaved = hash.split('').join('x');
+    expect(isRawApiKeyLabel('482910', interleaved)).toBe(true);
+    expect(maskApiKeyLabel('482910', interleaved)).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel(hash, interleaved)).toBe('Key ••••cdef');
+  });
+
+  it('masks the comma-grouped hash in buildRanked on a numeric-id key', () => {
+    const ranked = buildRanked(
+      [{ api_key_id: '482910', api_key_id_label: grouped(',,'), total_usage: 1 }],
+      { dimension: 'api_key_id', valueColumn: 'total_usage' }
+    );
+    expect(ranked[0]?.label).toBe('Key ••••cdef');
+  });
+
+  it('still passes legitimate names through, punctuation and short ids included', () => {
+    // The substring clause is length-gated to the hex-only copy: a short
+    // numeric id inside a punctuated name is not a raw id.
+    expect(maskApiKeyLabel('482910', 'Release 482910, prod; backup')).toBe(
+      'Release 482910, prod; backup'
+    );
+    expect(maskApiKeyLabel(hash, 'My key, prod (main) #2')).toBe('My key, prod (main) #2');
+    expect(isRawApiKeyLabel('482910', 'Project 482910 backup')).toBe(false);
+  });
+
+  it('masks hashes grouped with non-Latin and emoji separators, upper-cased or word-affixed', () => {
+    // The separator alphabet is unbounded Unicode: the keep-only-[A-Za-z0-9]
+    // copy drops CJK and emoji groups too, so the run rejoins either way.
+    expect(maskApiKeyLabel('482910', grouped('漢'))).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel('482910', grouped('🔑'))).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel('482910', grouped(')(', 4))).toBe('Key ••••cdef');
+    // Upper-case grouped hash: the run match is case-insensitive and the
+    // suffix keeps the label copy's own casing.
+    const upper = hash.toUpperCase().match(/.{8}/g)!.join(',');
+    expect(maskApiKeyLabel('482910', upper)).toBe('Key ••••CDEF');
+    // A word affixed to a grouped hash never hijacks the suffix.
+    expect(maskApiKeyLabel('482910', `key: ${grouped(';')} prod`)).toBe('Key ••••cdef');
+  });
+});
+
+describe('overflow: paired 1e308 magnitudes stay finite and proportional', () => {
+  const range = buildTimeRange('7d', NOW); // Sep 21..27
+  const day = (n: number) => `2026-09-${20 + n}T00:00:00.000Z`;
+  const dayRows = (values: number[]) =>
+    values.map((total_usage, i) => ({ date__day: day(i + 1), total_usage }));
+
+  it('saturates additive totals while mean and peakShare keep true proportions', () => {
+    const series = buildTimeSeries(dayRows([1e308, 1e308]), {
+      valueColumn: 'total_usage',
+      range,
+    });
+    expect(series.points[0]?.v).toBe(1e308);
+    expect(series.total).toBe(Number.MAX_VALUE);
+    expect(series.windowTotal).toBe(Number.MAX_VALUE);
+    // Two equal huge buckets: peak share is exactly one half (dividing by
+    // the saturated total read 1e308 / MAX_VALUE ≈ 0.555), and the mean is
+    // the true 2e308/7 over the zero-filled week, not MAX_VALUE/7.
+    expect(series.peakShare).toBe(0.5);
+    expect(Math.abs(series.mean / (1e308 * (2 / 7)) - 1)).toBeLessThan(1e-12);
+    expect(series.points.every((p) => p.v === null || Number.isFinite(p.v))).toBe(true);
+  });
+
+  it('saturates a same-bucket pair instead of plotting Infinity', () => {
+    const series = buildTimeSeries(
+      [
+        { date__day: day(1), total_usage: 1e308 },
+        { date__day: day(1), total_usage: 1e308 },
+      ],
+      { valueColumn: 'total_usage', range }
+    );
+    expect(series.points[0]?.v).toBe(Number.MAX_VALUE);
+    expect(series.total).toBe(Number.MAX_VALUE);
+  });
+
+  it('keeps rate points and the weighted mean finite at 1e308 magnitudes', () => {
+    const series = buildTimeSeries(
+      [
+        { date__day: day(1), avg_latency: 1e308, request_count: 1e308 },
+        { date__day: day(2), avg_latency: 5e307, request_count: 1e308 },
+      ],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    // Raw `value * weight` overflowed to Infinity and the mean read
+    // Infinity/Infinity = NaN; the scaled accumulators recover both.
+    expect(series.points[0]?.v).toBe(1e308);
+    expect(Number.isFinite(series.weightedMean)).toBe(true);
+    expect(Math.abs((series.weightedMean as number) / 7.5e307 - 1)).toBeLessThan(1e-12);
+  });
+
+  it('keeps a same-bucket weighted rate pair at 1e308 x 1e308 finite', () => {
+    const series = buildTimeSeries(
+      [
+        { date__day: day(1), avg_latency: 1e308, request_count: 1e308 },
+        { date__day: day(1), avg_latency: 1e308, request_count: 1e308 },
+      ],
+      { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
+    );
+    expect(series.points[0]?.v).toBe(1e308);
+    expect(series.weightedMean).toBe(1e308);
+  });
+
+  it('saturates paired negative buckets to a finite floor instead of -Infinity', () => {
+    const series = buildTimeSeries(dayRows([-1e308, -1e308]), {
+      valueColumn: 'total_usage',
+      range,
+    });
+    expect(series.total).toBe(-Number.MAX_VALUE);
+    expect(series.windowTotal).toBe(-Number.MAX_VALUE);
+    expect(Number.isFinite(series.mean)).toBe(true);
+    expect(series.peakShare).toBe(0);
+  });
+
+  it('keeps the no-weight plain-mean rate fallback finite', () => {
+    const series = buildTimeSeries(
+      [
+        { date__day: day(1), avg_latency: 1e308 },
+        { date__day: day(1), avg_latency: 1e308 },
+      ],
+      { valueColumn: 'avg_latency', range, isRate: true }
+    );
+    expect(series.points[0]?.v).toBe(1e308);
+  });
+
+  it('gives two 1e308 ranked items 0.5 shares instead of a confident 0%', () => {
+    const ranked = buildRanked(
+      [
+        { model: 'a/b', total_usage: 1e308 },
+        { model: 'c/d', total_usage: 1e308 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage' }
+    );
+    expect(ranked).toHaveLength(2);
+    for (const item of ranked) {
+      expect(item.hasShare).toBe(true);
+      expect(item.share).toBe(0.5);
+    }
+    const folded = buildRanked(
+      [
+        { model: 'a/b', total_usage: 1e308 },
+        { model: 'c/d', total_usage: 1e308 },
+      ],
+      { dimension: 'model', valueColumn: 'total_usage', limit: 1 }
+    );
+    expect(folded.find((i) => i.key === '__other__')?.share).toBe(0.5);
+    // Folding everything: the Other row owns the whole (scaled) total.
+    expect(collapseRanked(ranked, 0)[0]?.share).toBe(1);
+  });
+
+  it('trends and shapes a falling huge series instead of flat/Mixed', () => {
+    const series = buildTimeSeries(dayRows([1e308, 1e308, 1e308, 1e308, 5e307, 5e307, 5e307]), {
+      valueColumn: 'total_usage',
+      range,
+    });
+    // Raw half-sums overflowed to Infinity and Infinity/Infinity read NaN.
+    expect(trendDirection(series)).toBe('down');
+    expect(describeShape(series)).toBe('Fading');
+  });
+
+  it('shapes an even huge series Steady through the CV gate', () => {
+    const series = buildTimeSeries(dayRows([1e308, 9e307, 1e308, 9e307, 1e308, 9e307, 1e308]), {
+      valueColumn: 'total_usage',
+      range,
+    });
+    // Raw mean/variance overflowed to Infinity/NaN, so the near-even gate
+    // silently never fired at this magnitude.
+    expect(describeShape(series)).toBe('Steady');
+  });
+
+  it('percentChange of opposite-sign extremes is the true ratio, not Infinity', () => {
+    expect(percentChange(1e308, -1e308)).toBe(2);
+    expect(percentChange(-1e308, 1e308)).toBe(-2);
   });
 });

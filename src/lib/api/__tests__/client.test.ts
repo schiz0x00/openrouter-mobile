@@ -718,6 +718,43 @@ describe('attempt: a 2xx error envelope is a bad_request with our headline, the 
     expect(error.remedy).not.toMatch(/[\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/);
   });
 
+  it('strips the full shared display set (fillers, format chars, invisible tags) from the remedy', async () => {
+    const { queue } = stubFetch();
+    // Parity with `lib/format/display.ts` beyond the C1/BiDi subset above:
+    // ZWSP (U+200B), word joiner (U+2060), ALM (U+061C), soft hyphen
+    // (U+00AD), combining grapheme joiner (U+034F), Hangul filler (U+3164)
+    // and a Unicode tag char (U+E0067, invisible ASCII) — none may survive
+    // into the rendered remedy or invisibly pad it.
+    queue({
+      status: 200,
+      body: {
+        success: false,
+        error: {
+          message: 'id \u200bis \u2060required \u061cnow\u00ad \u034fdone \u3164ok\u{E0067} end',
+        },
+      },
+    });
+
+    const error = (await attempt({ path: '/generation' }).catch((e: unknown) => e)) as ApiError;
+    expect(error.remedy).toBe('id is required now done ok end');
+    expect(error.remedy).not.toMatch(
+      /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b\u2060-\u2065\u20d0-\u20ff\u3164\uffa0\ufff9-\ufffb\u{E0001}\u{E0020}-\u{E007F}]/u
+    );
+
+    // A message that is *solely* such characters single-lines to nothing,
+    // so the envelope is not evidence of a refusal and passes through —
+    // and the shared global regex still strips on this second call (no
+    // `lastIndex` leaks between remedies).
+    queue({
+      status: 200,
+      body: { success: false, error: { message: '\u200b\u2060\u{E0067}' } },
+    });
+    await expect(attempt({ path: '/generation' })).resolves.toEqual({
+      success: false,
+      error: { message: '\u200b\u2060\u{E0067}' },
+    });
+  });
+
   it('validates the envelope code instead of casting it', async () => {
     const { queue } = stubFetch();
     queue({

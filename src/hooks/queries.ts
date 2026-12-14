@@ -259,6 +259,22 @@ const GUARDRAIL_RETURN_STAGGER_MS = {
   allMembers: 1_250,
 } as const;
 
+/**
+ * Return-edge stagger for the keys reads, on the same 250 ms-step ladder.
+ * `GET /keys` is the heaviest synchronous parse in the foreground burst
+ * (up to 100 records zod-parsed on the JS thread), and on a foreground /
+ * tab return every hook's edge fired in the same commit tick — the list
+ * landed in the first frame alongside the credential verify probe for no
+ * freshness benefit, since the stale list was already on screen behind
+ * it. The list waits longest; the per-hash detail (one record) sits one
+ * step earlier. The 5-minute poll cadence is untouched, and the timer
+ * cancels on blur/unmount like every other bucket.
+ */
+const KEYS_RETURN_STAGGER_MS = {
+  list: 500,
+  detail: 250,
+} as const;
+
 /** Milliseconds of a server-named `Retry-After` wait still ahead of us. */
 function retryAfterRemaining(error: unknown): number {
   if (!error) return 0;
@@ -339,12 +355,40 @@ function useWindowFocused(): boolean {
  * own instead of staying frozen until the next focus change.
  */
 /** The slice of a query observer `useRefetchWhenFocused` reads. */
-type TabReturnQuery = {
+export type TabReturnQuery = {
   dataUpdatedAt: number;
+  /**
+   * When the observer last failed. A query that succeeded recently and
+   * then failed a refetch keeps a *fresh* `dataUpdatedAt` beside a live
+   * error, so TanStack's own `isStale` stays false and a foreground /
+   * reconnect edge inside the stale window would do nothing — stranding
+   * the failure notice on non-polling screens until the stale window
+   * expires. `errorUpdatedAt > dataUpdatedAt` therefore counts as stale
+   * for the edges below (after the Retry-After gate). A successful
+   * refetch stamps a newer `dataUpdatedAt` and clears the condition.
+   */
+  errorUpdatedAt?: number;
+  status?: string;
   error: unknown;
   isStale?: boolean;
-  refetch: () => Promise<unknown>;
+  refetch: (options?: { cancelRefetch?: boolean }) => Promise<unknown>;
 };
+
+/**
+ * The four foreground signals the return-edge logic reads, as one bag a
+ * screen root can subscribe to once (`useForegroundSignals`) and hand to
+ * every query hook on that screen — instead of each hook instance
+ * subscribing to all four stores itself, so one foregrounding re-renders
+ * every mounted tab's worth of observers. `useWorkspaceBudgetsWithEpochSignals`
+ * takes this bag from its caller (the workspaces screen root subscribes
+ * once), so ever-opened workspace cards hold no per-card subscriptions.
+ */
+export interface ForegroundSignals {
+  focused: boolean;
+  appActive: boolean;
+  windowFocused: boolean;
+  isOnline: boolean;
+}
 
 /**
  * The `useRefetchOnTabReturn` body with the focus flag supplied by the
@@ -358,16 +402,14 @@ type TabReturnQuery = {
  * compliant, and cards that burst-blocked together do not re-fire into a
  * fresh 429 in the same millisecond.
  */
-function useRefetchWhenFocused(
+function useRefetchWhenFocusedCore(
   query: TabReturnQuery,
   staleTime: number,
   enabled: boolean,
-  focused: boolean,
+  signals: ForegroundSignals,
   options?: { foregroundEdge?: boolean; reconnectEdge?: boolean; refetchDelayMs?: number }
 ): void {
-  const appActive = useIsAppActive();
-  const windowFocused = useWindowFocused();
-  const isOnline = useIsOnline();
+  const { focused, appActive, windowFocused, isOnline } = signals;
   const foregroundEdge = options?.foregroundEdge ?? true;
   const reconnectEdge = options?.reconnectEdge ?? true;
   const refetchDelayMs = options?.refetchDelayMs ?? 0;
@@ -375,7 +417,10 @@ function useRefetchWhenFocused(
   const visible = foregroundEdge ? foreground : focused;
   const wasVisibleRef = useRef(visible);
   const wasOnlineRef = useRef(isOnline);
-  const { dataUpdatedAt, error, isStale: queryIsStale, refetch } = query;
+  const { dataUpdatedAt, errorUpdatedAt, error, isStale: queryIsStale, refetch } = query;
+  // Errored-but-fresh counts as stale (see `TabReturnQuery.errorUpdatedAt`):
+  // covered by the Retry-After gate above each use, never instead of it.
+  const hasNewerError = errorUpdatedAt !== undefined && errorUpdatedAt > dataUpdatedAt;
   // The observer's own `isStale` already folds in the invalidated flag and
   // its `staleTime` (the same value passed here at every call site); the
   // timestamp comparison inside the effects is the fallback for a shape
@@ -391,10 +436,17 @@ function useRefetchWhenFocused(
     const reconnected = reconnectEdge && isOnline && !wasOnline && foreground;
     if (!becameVisible && !reconnected) return;
     if (retryAfterRemaining(error) > 0) return;
-    const isStale = queryIsStale ?? (dataUpdatedAt === 0 || Date.now() - dataUpdatedAt > staleTime);
+    const isStale =
+      hasNewerError ||
+      (queryIsStale ?? (dataUpdatedAt === 0 || Date.now() - dataUpdatedAt > staleTime));
     if (!isStale) return;
     if (refetchDelayMs <= 0) {
-      void refetch();
+      // `cancelRefetch: false`: several observers of one query (the
+      // provider-icons double-observer, a screen plus its row leaves)
+      // each fire this edge in the same commit; the default
+      // cancel-and-restart would abort the fetch the first observer just
+      // started and pay a second metered request for the same answer.
+      void refetch({ cancelRefetch: false });
       return;
     }
     // Staggered rising edge: the timer is cleaned up on blur, unmount, or
@@ -402,7 +454,7 @@ function useRefetchWhenFocused(
     // that freshened in the meantime, which reruns this effect with no
     // edge) never fires the delayed refetch it no longer needs.
     const timer = setTimeout(() => {
-      void refetch();
+      void refetch({ cancelRefetch: false });
     }, refetchDelayMs);
     return () => clearTimeout(timer);
   }, [
@@ -412,6 +464,7 @@ function useRefetchWhenFocused(
     reconnectEdge,
     enabled,
     queryIsStale,
+    hasNewerError,
     dataUpdatedAt,
     staleTime,
     error,
@@ -428,8 +481,9 @@ function useRefetchWhenFocused(
     const timer = setTimeout(() => {
       if (retryAfterRemaining(error) > 0) return;
       const isStale =
-        queryIsStale ?? (dataUpdatedAt === 0 || Date.now() - dataUpdatedAt > staleTime);
-      if (isStale) void refetch();
+        hasNewerError ||
+        (queryIsStale ?? (dataUpdatedAt === 0 || Date.now() - dataUpdatedAt > staleTime));
+      if (isStale) void refetch({ cancelRefetch: false });
     }, remaining + refetchDelayMs);
     return () => clearTimeout(timer);
   }, [
@@ -437,12 +491,91 @@ function useRefetchWhenFocused(
     foreground,
     isOnline,
     queryIsStale,
+    hasNewerError,
     dataUpdatedAt,
     staleTime,
     error,
     refetch,
     refetchDelayMs,
   ]);
+}
+
+/**
+ * `useRefetchWhenFocusedCore` with the three remaining signal
+ * subscriptions read here — the per-workspace budgets cards'
+ * `useRefetchWhenFocused` shape (caller supplies `focused`, this hook
+ * supplies the rest exactly once).
+ */
+function useRefetchWhenFocused(
+  query: TabReturnQuery,
+  staleTime: number,
+  enabled: boolean,
+  focused: boolean,
+  options?: { foregroundEdge?: boolean; reconnectEdge?: boolean; refetchDelayMs?: number }
+): void {
+  const appActive = useIsAppActive();
+  const windowFocused = useWindowFocused();
+  const isOnline = useIsOnline();
+  useRefetchWhenFocusedCore(
+    query,
+    staleTime,
+    enabled,
+    { focused, appActive, windowFocused, isOnline },
+    options
+  );
+}
+
+/**
+ * The four foreground signals, subscribed once by whoever calls this —
+ * a screen root hoisting them for every query hook beneath it (via
+ * `useRefetchWithForegroundSignals` directly, or by threading the bag
+ * into a hook that already holds some of the flags for its polling
+ * gate, so no hook subscribes to the same store twice).
+ */
+export function useForegroundSignals(): ForegroundSignals {
+  const focused = useTabFocused();
+  const appActive = useIsAppActive();
+  const windowFocused = useWindowFocused();
+  const isOnline = useIsOnline();
+  return useMemo(
+    () => ({ focused, appActive, windowFocused, isOnline }),
+    [focused, appActive, windowFocused, isOnline]
+  );
+}
+
+/**
+ * The return-edge logic over a caller-supplied `ForegroundSignals` bag:
+ * subscribes to no store itself, so a screen root that already holds
+ * the bag (see `useForegroundSignals`) pays one subscription set for
+ * every query on the screen instead of one set per query hook.
+ */
+export function useRefetchWithForegroundSignals(
+  query: TabReturnQuery,
+  staleTime: number,
+  enabled: boolean,
+  signals: ForegroundSignals,
+  options?: { foregroundEdge?: boolean; reconnectEdge?: boolean; refetchDelayMs?: number }
+): void {
+  useRefetchWhenFocusedCore(query, staleTime, enabled, signals, options);
+}
+
+/**
+ * `useRefetchWhenFocused` with the three non-focus signals supplied by the
+ * caller instead of subscribed here: the caller already holds `focused`
+ * (and subscribes the remaining three once, e.g. at a screen root), so this
+ * hook instance holds no external-store subscription of its own. Equivalent
+ * to {@link useRefetchWithForegroundSignals} with the bag split at the
+ * `focused` boundary `useRefetchWhenFocused` already used.
+ */
+export function useRefetchWhenFocusedWithSignals(
+  query: TabReturnQuery,
+  staleTime: number,
+  enabled: boolean,
+  focused: boolean,
+  signals: { appActive: boolean; windowFocused: boolean; isOnline: boolean },
+  options?: { foregroundEdge?: boolean; reconnectEdge?: boolean; refetchDelayMs?: number }
+): void {
+  useRefetchWhenFocusedCore(query, staleTime, enabled, { focused, ...signals }, options);
 }
 
 /** `useRefetchWhenFocused` with its own `useTabFocused()` read — the common case. */
@@ -526,6 +659,11 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
   // life of the process with nobody watching.
   const focused = useTabFocused();
   const appActive = useIsAppActive();
+  // Held here (not re-subscribed inside the return-edge wrapper below):
+  // this hook already pays for `focused`/`appActive` above, so all four
+  // signals live in the body once and the edge logic runs over them.
+  const windowFocused = useWindowFocused();
+  const isOnline = useIsOnline();
   const query = useQuery<Awaited<ReturnType<typeof fetchKeyInfo>>, ApiError>({
     queryKey: queryKeys.keyInfo(tier, epoch),
     enabled,
@@ -559,7 +697,13 @@ export function useKeyInfo(tier: CredentialTier | null, enabled = true) {
   // foreground edge is passed off: the credential store's seed probe already
   // re-reads `/key` on every AppState return, so an AppState edge here would
   // duplicate that probe. The reconnect edge stays on, Retry-After-gated.
-  useRefetchOnTabReturn(query, REFETCH_INTERVALS.live, enabled, { foregroundEdge: false });
+  useRefetchWhenFocusedCore(
+    query,
+    REFETCH_INTERVALS.live,
+    enabled,
+    { focused, appActive, windowFocused, isOnline },
+    { foregroundEdge: false }
+  );
   return query;
 }
 
@@ -570,6 +714,8 @@ export function useCredits(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
   const focused = useTabFocused();
   const appActive = useIsAppActive();
+  const windowFocused = useWindowFocused();
+  const isOnline = useIsOnline();
   const creditsEnabled = enabled && tier === 'management';
   const query = useQuery<Awaited<ReturnType<typeof fetchCredits>>, ApiError>({
     queryKey: queryKeys.credits(tier, epoch),
@@ -584,7 +730,12 @@ export function useCredits(tier: CredentialTier | null, enabled = true) {
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  useRefetchOnTabReturn(query, REFETCH_INTERVALS.credits, creditsEnabled);
+  useRefetchWhenFocusedCore(query, REFETCH_INTERVALS.credits, creditsEnabled, {
+    focused,
+    appActive,
+    windowFocused,
+    isOnline,
+  });
   return query;
 }
 
@@ -795,7 +946,13 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
   // the bucket ISO below joins the key as well: either alone would suffice
   // for derived windows today, but stating the roll in both places keeps a
   // future fingerprint change from silently re-freezing windows at mount.
-  const fingerprint = analyticsFingerprint({ ...rest, timeRange });
+  // Normalise the metric list once, before fingerprinting, so the wire
+  // request and the cache key agree for every caller: an empty metric name
+  // would be sent (and fingerprinted) verbatim, and a duplicated metric
+  // would occupy two slots in both. Dropping '' and deduping here closes
+  // that centrally instead of relying on each caller to sanitise.
+  const metrics = [...new Set(rest.metrics.filter((metric) => metric !== ''))];
+  const fingerprint = analyticsFingerprint({ ...rest, metrics, timeRange });
   // Part of the query's identity, not just its body: a ranked request and a
   // bucketed one over identical metrics and dimensions are two different
   // requests, and sharing a cache entry would serve one shape for the other.
@@ -834,7 +991,7 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
     queryFn: async ({ signal }) => {
       const response = await queryAnalytics(
         {
-          metrics: rest.metrics,
+          metrics,
           dimensions: rest.dimensions,
           orderBy: rest.orderBy,
           groupLimit: rest.groupLimit,
@@ -895,6 +1052,13 @@ export const OVERVIEW_STAT_METRICS: readonly string[] = [
   METRICS.requestCount,
   METRICS.tokensPrompt,
   METRICS.tokensCompletion,
+  // Server-reported total, requested even though most rows synthesise it
+  // from the two halves above: a tokens_total-only account (or one whose
+  // halves arrive incomplete) can only populate the tokens tile and its
+  // delta through the real wire if the projection asks for the column.
+  // Unadvertised-metric precedent is `byok_usage` below — on rows that
+  // never report it the column is simply omitted.
+  METRICS.tokensTotal,
   METRICS.reasoningTokens,
   // BYOK traffic must ride along: `summarizeRows`' free-spend gate only
   // engages its BYOK limb when a row actually reports a BYOK column, so
@@ -1039,8 +1203,10 @@ export function useModels(
     meta: { persist: 'deferred' },
   });
   // Navigation-focus edge only: TanStack's focused policies above own the
-  // foreground/reconnect edges for this public query.
-  useRefetchOnTabReturn(query, 60 * 60_000, enabled, {
+  // foreground/reconnect edges for this public query. The body's own
+  // `focused` subscription (held for those policies) is passed in, so
+  // this hook does not subscribe to the same store a second time.
+  useRefetchWhenFocused(query, 60 * 60_000, enabled, focused, {
     foregroundEdge: false,
     reconnectEdge: false,
   });
@@ -1079,7 +1245,7 @@ function useProviderIconsQuery(enabled: boolean) {
     // failed icon read still yields the empty map above — the error never
     // reaches a screen either way.
   });
-  useRefetchOnTabReturn(query, 24 * 60 * 60_000, enabled, {
+  useRefetchWhenFocused(query, 24 * 60 * 60_000, enabled, focused, {
     foregroundEdge: false,
     reconnectEdge: false,
   });
@@ -1175,7 +1341,7 @@ export function useModel(modelId: string | null) {
   });
   // Cover/uncover edge (see `useModels`): without it a stack detail that
   // stayed mounted under a pushed screen never re-read on uncover.
-  useRefetchOnTabReturn(query, 60 * 60_000, Boolean(modelId), {
+  useRefetchWhenFocused(query, 60 * 60_000, Boolean(modelId), focused, {
     foregroundEdge: false,
     reconnectEdge: false,
   });
@@ -1191,7 +1357,21 @@ export function useModel(modelId: string | null) {
   useEffect(() => {
     if (!modelId || !listed) return;
     const state = client.getQueryState(queryKeys.model(modelId));
-    if (!state || listed.updatedAt <= state.dataUpdatedAt) return;
+    if (!state) return;
+    const seedIsStale = Date.now() - listed.updatedAt > 60 * 60_000;
+    if (listed.updatedAt <= state.dataUpdatedAt) {
+      // The seed is already applied at this timestamp (`initialData` on
+      // the render the catalog record arrived, before this effect could
+      // cancel anything) or the detail record is newer still. A stale
+      // seed with a fetch in flight needs nothing — that fetch lands
+      // fresh — but a stale seed at rest strands the mounted observer,
+      // so re-ask it (exactly once per seed arrival: the landed record
+      // stamps a newer `dataUpdatedAt` and this branch stops matching).
+      if (seedIsStale && listed.updatedAt === state.dataUpdatedAt && state.fetchStatus === 'idle') {
+        void client.invalidateQueries({ queryKey: queryKeys.model(modelId), exact: true });
+      }
+      return;
+    }
     // Cancel any in-flight detail fetch first (`exact: true`: the endpoints
     // key extends this one, and a prefix cancel would abort its fetch and
     // strand Providers on a skeleton — see `useModelEndpoints`): it snapshots pre-refresh
@@ -1203,6 +1383,17 @@ export function useModel(modelId: string | null) {
     client.setQueryData(queryKeys.model(modelId), listed.model, {
       updatedAt: listed.updatedAt,
     });
+    // A stale seed must not strand the detail on the catalog's old
+    // timestamp: the cancel above discarded the in-flight fetch that
+    // would have refreshed it, and `setQueryData` with an old
+    // `updatedAt` never fetches on a mounted observer — so a catalog
+    // restored from disk (timestamps preserved, hours/days old) seeding
+    // a deep-linked detail showed stale pricing until a foreground or
+    // tab edge. Invalidating the exact key re-asks the active observer
+    // for the record the cancel threw away; a fresh seed needs nothing.
+    if (seedIsStale) {
+      void client.invalidateQueries({ queryKey: queryKeys.model(modelId), exact: true });
+    }
   }, [client, listed, modelId]);
   return query;
 }
@@ -1227,7 +1418,7 @@ export function useModelEndpoints(modelId: string | null) {
     refetchOnWindowFocus: focused,
     refetchOnReconnect: focused,
   });
-  useRefetchOnTabReturn(query, 60 * 60_000, endpointsEnabled, {
+  useRefetchWhenFocused(query, 60 * 60_000, endpointsEnabled, focused, {
     foregroundEdge: false,
     reconnectEdge: false,
   });
@@ -1309,7 +1500,17 @@ export function useGenerationContent(id: string | null) {
           );
         })
         .sort((a, b) => b.state.dataUpdatedAt - a.state.dataUpdatedAt);
-      for (const cached of siblings.slice(1)) {
+      // Never evict a sibling that is still fetching or still observed:
+      // an in-flight first fetch carries `dataUpdatedAt: 0`, sorts last,
+      // and `removeQueries` mid-flight orphans its mounted observer —
+      // the fetch resolves into a removed query, no notify fires, and
+      // the observer stays pending on its skeleton for that mount.
+      // Protected siblings do not consume the survivor slot either; the
+      // bound is re-applied by the next landing fetch once they settle.
+      const evictable = siblings.filter(
+        (cached) => cached.state.fetchStatus === 'idle' && cached.getObserversCount() === 0
+      );
+      for (const cached of evictable.slice(1)) {
         client.removeQueries({ queryKey: cached.queryKey });
       }
       return content;
@@ -1331,6 +1532,8 @@ export function useApiKeys(tier: CredentialTier | null, enabled = true) {
   const epoch = useCredentialEpoch();
   const focused = useTabFocused();
   const appActive = useIsAppActive();
+  const windowFocused = useWindowFocused();
+  const isOnline = useIsOnline();
   const keysEnabled = enabled && tier === 'management';
   const query = useQuery<ApiKeyRecord[], ApiError>({
     queryKey: queryKeys.apiKeys(tier, epoch),
@@ -1348,7 +1551,13 @@ export function useApiKeys(tier: CredentialTier | null, enabled = true) {
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
-  useRefetchOnTabReturn(query, 30_000, keysEnabled);
+  useRefetchWhenFocusedCore(
+    query,
+    30_000,
+    keysEnabled,
+    { focused, appActive, windowFocused, isOnline },
+    { refetchDelayMs: KEYS_RETURN_STAGGER_MS.list }
+  );
   return query;
 }
 
@@ -1369,15 +1578,24 @@ export function useApiKey(hash: string | null, tier: CredentialTier | null, enab
   const epoch = useCredentialEpoch();
   const focused = useTabFocused();
   const appActive = useIsAppActive();
+  const windowFocused = useWindowFocused();
+  const isOnline = useIsOnline();
   // Defense in depth (#10): the key-detail screen already gates on the
   // same charset/length check and keeps its list-matched bypass at the
   // call site (`listed`), but folding it into `enabled` here means a
   // future caller cannot fire a Management-credential request — or key
-  // a cache entry — with a dot/slash/control/multi-MB hash param.
+  // a cache entry — with a dot/slash/control/multi-MB hash param. The
+  // query key is sanitised the same way (`cacheHash`, '' for any hash the
+  // charset rejects), not just `enabled`/`queryFn`: TanStack JSON-stringifies
+  // the raw route param on every render, so a multi-megabyte deep-link hash
+  // would cost a megabyte stringify per render and be retained as a cache
+  // key for any caller who skipped the screen's own gate. The hook must
+  // not trust callers to have sanitised first.
+  const cacheHash = hash && API_KEY_HASH_RE.test(hash) ? hash : '';
   const apiKeyEnabled =
     enabled && tier === 'management' && Boolean(hash) && API_KEY_HASH_RE.test(hash ?? '');
   const query = useQuery<ApiKeyRecord, ApiError>({
-    queryKey: queryKeys.apiKey(hash ?? '', tier, epoch),
+    queryKey: queryKeys.apiKey(cacheHash, tier, epoch),
     enabled: apiKeyEnabled,
     // Belt-and-braces re-check inside `queryFn`: `enabled` alone does not
     // stop an explicit `observer.refetch()` (or a future record-level
@@ -1407,7 +1625,13 @@ export function useApiKey(hash: string | null, tier: CredentialTier | null, enab
     // the screen's whole foreground lifetime.
     refetchInterval: gatedPollInterval(focused && appActive, REFETCH_INTERVALS.keyList),
   });
-  useRefetchOnTabReturn(query, 30_000, apiKeyEnabled);
+  useRefetchWhenFocusedCore(
+    query,
+    30_000,
+    apiKeyEnabled,
+    { focused, appActive, windowFocused, isOnline },
+    { refetchDelayMs: KEYS_RETURN_STAGGER_MS.detail }
+  );
   return query;
 }
 
@@ -1635,7 +1859,23 @@ export function useDeleteApiKey(tier: CredentialTier | null) {
     void client.invalidateQueries({ queryKey: oneKey, refetchType: 'none' });
   };
   return useMutation({
-    mutationFn: (hash: string) => withCredentialGuard((signal) => deleteApiKey(hash, signal)),
+    mutationFn: (hash: string) =>
+      withCredentialGuard((signal) => {
+        // Resolve the row's tri-state class from the epoch-scoped caches
+        // before deleting, so an unconfirmed delete's remedy names the page
+        // that actually lists this key class (see `DeleteApiKeyOptions`).
+        // The list lookup is the prescribed source; the per-hash detail
+        // cache is the fallback for the key-detail screen reached via
+        // `useApiKey`'s fallback fetch with no list row held. `null` (no
+        // cached row, or the flag unreported) yields the both-pages remedy
+        // with `remedyUrl: null` from `deleteApiKey`.
+        const row =
+          client
+            .getQueryData<ApiKeyRecord[]>(queryKeys.apiKeys(tier, epoch))
+            ?.find((record) => record.hash === hash) ??
+          client.getQueryData<ApiKeyRecord>(queryKeys.apiKey(hash, tier, epoch));
+        return deleteApiKey(hash, signal, { isManagementKey: row?.is_management_key ?? null });
+      }),
     onMutate: () => ({ wipeGeneration: currentWipeGeneration(), epoch }),
     onSuccess: (_data, hash, context) => {
       if (
@@ -1844,14 +2084,30 @@ export function useUpdateByokCredential(tier: CredentialTier | null) {
       }
       return { previous, listKey, wipeGeneration, epoch: capturedEpoch };
     },
-    onError: (_error, _variables, context) => {
+    onError: (_error, variables, context) => {
       if (
         !context ||
         !isWipeGenerationCurrent(context.wipeGeneration) ||
         !isEpochCurrent(context.epoch)
       )
         return;
-      if (context.previous) client.setQueryData(context.listKey, context.previous);
+      // Surgical row restore, not a whole-list restore: put only the
+      // toggled row's previous `disabled` back into the *current* list, so
+      // a credential deleted mid-toggle (whose refetch already removed it)
+      // is never resurrected by rolling the whole snapshot back. The
+      // mutate-caller only ever sends `{disabled}` here.
+      const previousRow = context.previous?.data.find((r) => r.id === variables.id);
+      if (!previousRow) return;
+      client.setQueryData<ByokList>(context.listKey, (list) =>
+        list
+          ? {
+              ...list,
+              data: list.data.map((row) =>
+                row.id === variables.id ? { ...row, disabled: previousRow.disabled } : row
+              ),
+            }
+          : list
+      );
     },
     onSuccess: (updated, { id }, context) => {
       if (
@@ -2066,16 +2322,23 @@ export function simpleHash(value: string): number {
   return Math.abs(hash);
 }
 
-/** Budgets read with a screen-hoisted epoch, so each card does not subscribe to the credential store itself. */
-export function useWorkspaceBudgetsWithEpoch(
+/**
+ * Budgets read with a screen-hoisted epoch, so each card does not subscribe
+ * to the credential store itself — and with caller-supplied foreground
+ * signals, so an ever-opened card holds no per-card external-store
+ * subscriptions either: the screen root subscribes to the four foreground
+ * stores once (`useForegroundSignals`) and passes the bag down through the
+ * card. Cards re-render once per root signal flip (vs. the staggered
+ * per-card store firings this replaces); acceptable, and far fewer
+ * subscriptions than one set per opened workspace.
+ */
+export function useWorkspaceBudgetsWithEpochSignals(
   tier: CredentialTier | null,
   workspaceId: string | null,
-  epoch: number
+  epoch: number,
+  signals: ForegroundSignals
 ) {
   const budgetsEnabled = Boolean(workspaceId) && tier === 'management';
-  // The one focus subscription this card holds: the tab-return effect
-  // below consumes it directly instead of subscribing again.
-  const focused = useTabFocused();
   const query = useQuery<WorkspaceBudget[], ApiError>({
     queryKey: ['workspaces', 'budgets', workspaceId ?? '', epoch],
     enabled: budgetsEnabled,
@@ -2095,13 +2358,29 @@ export function useWorkspaceBudgetsWithEpoch(
   // The rising edge is additionally staggered deterministically per
   // workspace — `(simpleHash(id) % 8) * 250ms`, so up to 2s — so N stale
   // opened cards do not fire in the same frame on tab return and contend
-  // for the low-end phone's radio/main thread at once. The focus
-  // subscription is the one hoisted above; cards mount this hook only
-  // after first expand, so it stays bounded to opened cards.
-  useRefetchWhenFocused(query, WORKSPACE_BUDGETS_STALE_TIME, budgetsEnabled, focused, {
+  // for the low-end phone's radio/main thread at once. No subscriptions are
+  // held here: the four signals arrive from the caller (see the doc comment
+  // above), so ever-opened cards hold none; cards mount this hook only
+  // after first expand, so the query itself stays bounded to opened cards.
+  useRefetchWithForegroundSignals(query, WORKSPACE_BUDGETS_STALE_TIME, budgetsEnabled, signals, {
     refetchDelayMs: (simpleHash(workspaceId ?? '') % 8) * 250,
   });
   return query;
+}
+
+/**
+ * Public budgets hook: subscribes to the four foreground stores once and
+ * delegates to {@link useWorkspaceBudgetsWithEpochSignals}. Existing
+ * callers/tests are unchanged; a screen root that already holds the signals
+ * should call the `…Signals` variant directly instead.
+ */
+export function useWorkspaceBudgetsWithEpoch(
+  tier: CredentialTier | null,
+  workspaceId: string | null,
+  epoch: number
+) {
+  const signals = useForegroundSignals();
+  return useWorkspaceBudgetsWithEpochSignals(tier, workspaceId, epoch, signals);
 }
 
 /**
@@ -2693,7 +2972,11 @@ export function useDeleteGuardrail(tier: CredentialTier | null) {
  * invalidated on settle — its optimistic rows carry null server fields —
  * and an error invalidates the counts: the optimistic list rolls back, but
  * the write may have committed server-side with its response lost, and only
- * the server's totals can correct the cache then. Every one of them is idempotent
+ * the server's totals can correct the cache then. A success whose delta
+ * disagrees with the rows the optimistic apply actually added/removed
+ * (the retry-after-commit zero, where attempt 1 landed and attempt 2
+ * changed nothing) invalidates the counts too, instead of folding the
+ * zero and leaving the pre-assignment totals cached. Every one of them is idempotent
  * server-side (see `assignKeysToGuardrail`), so an unretried transient
  * failure would leave the user unable to tell whether a containment
  * policy is actually in force.
@@ -2729,8 +3012,17 @@ function useAssignmentMutation(
           : queryKeys.guardrailAssignments(tier, input.guardrailId, capturedEpoch);
       await client.cancelQueries({ queryKey: key });
       const previous = client.getQueryData<AssignmentList>(key);
-      if (previous) client.setQueryData<AssignmentList>(key, optimistic.apply(previous, input.ids));
-      return { key, previous, wipeGeneration, epoch: capturedEpoch };
+      // Rows the optimistic apply actually adds/removes, captured before
+      // the write (not raw `ids.length`: the input may include ids the
+      // cached list already holds, which the server rightly no-ops).
+      // `null` when no list is cached to measure against.
+      let expectedCount: number | null = null;
+      if (previous) {
+        const applied = optimistic.apply(previous, input.ids);
+        expectedCount = Math.abs(applied.data.length - previous.data.length);
+        client.setQueryData<AssignmentList>(key, applied);
+      }
+      return { key, previous, wipeGeneration, epoch: capturedEpoch, expectedCount };
     },
     onError: (_error, _input, context) => {
       if (
@@ -2767,6 +3059,25 @@ function useAssignmentMutation(
       // anything but `Number.isInteger(data) && data >= 0` takes the
       // refetch fallback instead of folding.
       if (typeof data !== 'number' || !Number.isInteger(data) || data < 0) {
+        void client.invalidateQueries({ queryKey: countsKey });
+        return;
+      }
+      // Retry-after-commit guard: these POSTs are idempotent and the
+      // client replays them transparently, so attempt 1 can commit while
+      // its response is lost and attempt 2 then succeeds changing zero
+      // rows. Folding that zero would leave the pre-assignment counts
+      // cached (the card understating what the guardrail governs) — so a
+      // server delta that disagrees with the rows actually added/removed
+      // takes the refetch instead of the fold, the safe direction. With
+      // no cached list to measure against, a zero over non-empty ids is
+      // ambiguous the same way (already-assigned vs retry-after-commit)
+      // and also refetches; a genuine already-assigned zero beside a
+      // cached list matches `expectedCount` and still folds as zero.
+      if (
+        context.expectedCount !== null
+          ? data !== context.expectedCount
+          : data === 0 && input.ids.length > 0
+      ) {
         void client.invalidateQueries({ queryKey: countsKey });
         return;
       }

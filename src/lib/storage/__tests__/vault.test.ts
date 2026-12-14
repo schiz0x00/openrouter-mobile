@@ -535,6 +535,60 @@ describe('stored profile validation', () => {
     expect(await vault.loadProfile()).toMatchObject({ label: 'abcd' });
   });
 
+  it('masks a legacy raw-hash label on load, so the optimistic install never renders it', async () => {
+    // A pre-fix build persisted the server's raw key hash as the label. The
+    // connect/verify-time masking cannot reach it: `hydrate()` installs the
+    // stored profile as connected before any probe, and offline that raw
+    // 64-hex sat in the a11y tree indefinitely. The read boundary masks it
+    // run-only (no secret needed), in every disguise `maskApiKeyLabel`
+    // catches, and re-persists the masked form so the scrub reaches disk.
+    const rawHash = '0123456789abcdef'.repeat(4); // 64 hex chars, ends `cdef`
+    for (const legacyLabel of [
+      rawHash,
+      rawHash.toUpperCase(),
+      `${rawHash} prod`,
+      rawHash.match(/.{8}/g)!.join('-'),
+      `sk-or-v1-${rawHash}`,
+    ]) {
+      const { vault, storage } = freshVault();
+      storage.__store.set(
+        PROFILE_STORAGE_KEY,
+        JSON.stringify({ label: legacyLabel, tier: 'regular', userId: 'u' })
+      );
+
+      const profile = await vault.loadProfile();
+      // The mask suffix keeps the run's own casing (upper-case hash \u2192 CDEF).
+      expect(profile?.label).toBe(
+        legacyLabel === rawHash.toUpperCase()
+          ? 'Key \u2022\u2022\u2022\u2022CDEF'
+          : 'Key \u2022\u2022\u2022\u2022cdef'
+      );
+      expect(profile?.label).not.toContain(rawHash);
+      // The scrub is queued behind the read through `persistProfile`, so it
+      // lands a tick later \u2014 after which only the masked form is at rest.
+      await settle();
+      const rested = JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}') as {
+        label?: string;
+      };
+      expect(rested.label).toBe(
+        legacyLabel === rawHash.toUpperCase()
+          ? 'Key \u2022\u2022\u2022\u2022CDEF'
+          : 'Key \u2022\u2022\u2022\u2022cdef'
+      );
+    }
+  });
+
+  it('masks a raw-hash label on persist, so direct callers cannot store it either', async () => {
+    const { vault, storage } = freshVault();
+    const rawHash = '0123456789abcdef'.repeat(4);
+    await vault.persistProfile({ ...PROFILE_A, label: rawHash });
+
+    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe(
+      'Key \u2022\u2022\u2022\u2022cdef'
+    );
+    expect(await vault.loadProfile()).toMatchObject({ label: 'Key \u2022\u2022\u2022\u2022cdef' });
+  });
+
   it('keeps a valid profile and degrades malformed metadata to absent', async () => {
     const { vault, storage } = freshVault();
     storage.__store.set(

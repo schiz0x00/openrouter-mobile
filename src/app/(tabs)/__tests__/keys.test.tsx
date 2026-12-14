@@ -22,7 +22,7 @@ import * as Clipboard from 'expo-clipboard';
 import * as ScreenCapture from 'expo-screen-capture';
 import React from 'react';
 import { onlineManager } from '@tanstack/react-query';
-import { AccessibilityInfo, Platform, RefreshControl, StyleSheet } from 'react-native';
+import { AccessibilityInfo, Dimensions, Platform, RefreshControl, StyleSheet } from 'react-native';
 
 import KeysScreen, {
   KEY_NAME_MAX_LENGTH,
@@ -45,6 +45,7 @@ import {
 import { summarizeKeyUsage } from '../../../lib/analytics/summary';
 import { ApiError } from '../../../lib/api/errors';
 import { useCredentialStore } from '../../../state/credential';
+import * as vaultModule from '../../../lib/storage/vault';
 import {
   givenApi,
   givenApiFailure,
@@ -54,10 +55,42 @@ import {
   waitFor,
 } from '../../../testing/screen';
 
+/** Fires every registered external-clear listener (see the vault mock). */
+function fireExternalClear(): void {
+  (
+    vaultModule as unknown as { __fireExternalClearForTests: () => void }
+  ).__fireExternalClearForTests();
+}
+
 jest.mock('expo-clipboard', () => ({
   setStringAsync: jest.fn(async () => true),
   getStringAsync: jest.fn(async () => ''),
 }));
+
+// External-clear seam (the create sheet's sibling-wipe reaction has no
+// production-reachable trigger in this non-web harness: the vault's
+// listener registry is module-private and its BroadcastChannel/storage
+// dispatch is already pinned in vault.test.ts). The mock preserves every
+// real vault implementation and only exposes a fire function for the
+// registered listeners — the credential store's, the clipboard
+// registry's, and the create sheet's — so firing it exercises the real
+// production handlers end to end.
+jest.mock('../../../lib/storage/vault', () => {
+  const actual = jest.requireActual('../../../lib/storage/vault') as Record<string, unknown>;
+  const listeners = new Set<() => void>();
+  return {
+    ...actual,
+    onCredentialClearedExternally: (listener: () => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    __fireExternalClearForTests: () => {
+      for (const listener of [...listeners]) listener();
+    },
+  };
+});
 
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
@@ -122,6 +155,23 @@ function countHostType(root: unknown, type: string): number {
   };
   walk(root);
   return count;
+}
+
+/** Flattened styles of every host node in a subtree (RNTL host tree). */
+function allHostStyles(root: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    const rec = node as { props?: { style?: unknown }; children?: unknown };
+    if (rec.props?.style !== undefined && rec.props?.style !== null && rec.props?.style !== false) {
+      const flat = StyleSheet.flatten(rec.props.style as never) as
+        Record<string, unknown> | undefined;
+      if (flat) out.push(flat);
+    }
+    if (Array.isArray(rec.children)) rec.children.forEach(walk);
+  };
+  walk(root);
+  return out;
 }
 
 let capturedColors: Record<string, string> | null = null;
@@ -1306,9 +1356,13 @@ describe('list read failures', () => {
       expect(result.queryByTestId('create-key-button')).toBeNull();
       expect(result.getByText('Keys did not load')).toBeTruthy();
       expect(result.queryByText('Loading keys…')).toBeNull();
-      // Paused offline: the retry paints busy (the settle latch resolves
-      // immediately when paused, so `isFetching` alone would read idle).
-      expect(result.getByLabelText('Try again').props.accessibilityState?.busy).toBe(true);
+      // Paused offline: the retry is honestly disabled WITHOUT the busy
+      // spinner — folding `paused` into busy left a perpetual spinner
+      // and `busy=true` announced forever over a read that cannot run.
+      const retryState = result.getByLabelText('Try again').props.accessibilityState as
+        { disabled?: boolean; busy?: boolean } | undefined;
+      expect(retryState?.disabled).toBe(true);
+      expect(retryState?.busy).not.toBe(true);
     } finally {
       onlineManager.setOnline(true);
     }
@@ -1390,7 +1444,26 @@ describe('row navigation guard', () => {
 });
 
 describe('create sheet return focus', () => {
-  it('returns focus to the Create invoker by name when the sheet dismisses (Android)', async () => {
+  // End-to-end dismissal, never the Modal props: the production chain is
+  // Cancel / "I've saved it" press -> `handleClose` (pending guard,
+  // `resetForm`, `createKey.reset()`) -> `onClose` flips the parent's
+  // `visible` false -> the Sheet's Android visible-edge synthesis settles
+  // (`SHEET_SLIDE_DISMISS_SETTLE_MS`, or 0 ms at `animationType: 'none'`
+  // once the reveal's secure epoch engaged) -> `performDismiss` ->
+  // `restoreReturnFocus` announces the invoker label. The previous version
+  // of the Cancel test walked the tree and invoked the Modal host's
+  // `onDismiss` prop directly while `visible` was still true, so it passed
+  // even with `handleClose` wedged behind its pending guard, the buttons
+  // unwired, or `onClose` never flipping `visible` — the round-8 workspaces
+  // budget-editor failure pattern (sheet remounts on close, return-focus
+  // never fires, tests fake the dismissal). Pressing the real controls and
+  // awaiting the announcement after the sheet hides pins every link: a
+  // break anywhere upstream means the announcement never arrives.
+  // On Android the invoker is named by announcement (`setAccessibilityFocus`
+  // is an iOS-only stub there), so hearing "Create key" also proves the
+  // invoker ref was mounted and labelled.
+
+  it('returns focus to the Create invoker when Cancel dismisses the form (Android)', async () => {
     const originalOS = Platform.OS;
     Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
     const announceSpy = jest
@@ -1401,36 +1474,51 @@ describe('create sheet return focus', () => {
       const result = await renderScreen(<KeysScreen />);
       await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
       await fireEvent.press(result.getByTestId('create-key-button'));
-      await result.findByTestId('create-key-name');
+      await userEvent.type(await result.findByTestId('create-key-name'), 'Discard me');
 
-      // The Modal host's onDismiss is the Sheet's dismiss wrapper, which
-      // restores return-focus before chaining a caller onDismiss. On
-      // Android the invoker is named by announcement (setAccessibilityFocus
-      // is an iOS-only stub there) — hearing "Create key" proves the
-      // invoker ref was mounted and labelled.
-      type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
-      const findDismiss = (node: unknown): (() => void) | null => {
-        if (!node || typeof node !== 'object') return null;
-        const current = node as TreeNode;
-        if (
-          current.props?.visible === true &&
-          typeof current.props?.onDismiss === 'function' &&
-          'animationType' in (current.props ?? {})
-        ) {
-          return current.props.onDismiss as () => void;
-        }
-        for (const child of Array.isArray(current.children) ? current.children : []) {
-          const found = findDismiss(child);
-          if (found) return found;
-        }
-        return null;
-      };
-      const onDismiss = findDismiss(result.root);
-      expect(onDismiss).not.toBeNull();
-      await act(async () => {
-        onDismiss?.();
-      });
-      expect(announceSpy).toHaveBeenCalledWith('Create key');
+      await fireEvent.press(result.getByText('Cancel'));
+      await waitFor(() => expect(announceSpy).toHaveBeenCalledWith('Create key'));
+      expect(result.getByTestId('create-key-button')).toBeTruthy();
+
+      // `handleClose` ran `resetForm` on the way out: reopening the sheet
+      // starts from an empty name, not the discarded one.
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      const reopenedName = await result.findByTestId('create-key-name');
+      expect(reopenedName.props.value).toBe('');
+    } finally {
+      announceSpy.mockRestore();
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('returns focus to the Create invoker when "I\'ve saved it" dismisses the secured reveal (Android)', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+      await fireEvent.press(result.getByTestId('create-key-submit'));
+      // The reveal engaged the Sheet's secure epoch and flipped `resetKey`
+      // form -> revealed; dismissal must unwind both (secure epoch reset in
+      // `performDismiss`) and still land focus on the invoker.
+      await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+
+      await fireEvent.press(result.getByText("I've saved it"));
+      await waitFor(() => expect(announceSpy).toHaveBeenCalledWith('Create key'));
+      expect(result.getByTestId('create-key-button')).toBeTruthy();
+
+      // `resetForm` killed the reveal with the sheet: no masked secret
+      // survives, and a reopened sheet is a fresh form.
+      expect(result.queryByTestId('created-key-masked')).toBeNull();
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      const reopenedName = await result.findByTestId('create-key-name');
+      expect(reopenedName.props.value).toBe('');
     } finally {
       announceSpy.mockRestore();
       Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
@@ -1832,7 +1920,7 @@ describe('unnamed key rows', () => {
 });
 
 describe('row trailing column, disabled tone and static meters', () => {
-  it('stacks the chip under the spend value with no fixed slot, and de-emphasises disabled spend', async () => {
+  it('rides ListRow trailingBelow (45% cap, top-pinned) and de-emphasises disabled spend', async () => {
     givenApi({
       fetchApiKeys: [
         keyFixture({ hash: 'hash-capped', name: 'Capped key', usage: 10, limit: 50 }),
@@ -1860,16 +1948,18 @@ describe('row trailing column, disabled tone and static meters', () => {
     );
     await waitFor(() => expect(result.getByText('Capped key')).toBeTruthy());
 
-    const trailingColumns = result.getAllByTestId('key-row-trailing');
-    expect(trailingColumns).toHaveLength(3);
-    // No fixed chip slot: the column shrink-wraps its real content, so a
-    // capped row reserves only the spend value's width (the round-7 slot
-    // reserved 104dp — 208dp at 2x — on rows that never render a chip).
-    for (const column of trailingColumns) {
-      const flat = StyleSheet.flatten(column.props.style as never) as Record<string, unknown>;
-      expect(flat.width).toBeUndefined();
-      expect(flat.alignItems).toBe('flex-end');
-    }
+    // No hand-built trailing column: value/detail/chip ride `ListRow`'s
+    // shared trailing-value column (45% cap), and the row body pins to
+    // the top (`alignItems: 'flex-start'` merged last) so the spend
+    // value never zigzags vertically with the trailing height.
+    expect(result.queryAllByTestId('key-row-trailing')).toHaveLength(0);
+    const hostStyles = allHostStyles(result.root);
+    const cappedColumns = hostStyles.filter((s) => s.maxWidth === '45%');
+    expect(cappedColumns).toHaveLength(3);
+    const topPinnedRows = hostStyles.filter(
+      (s) => s.flexDirection === 'row' && s.alignItems === 'flex-start' && s.minHeight === 56
+    );
+    expect(topPinnedRows).toHaveLength(3);
     // Chip precedence in the stack: uncapped and disabled rows carry
     // their chip under the value; the capped row carries none.
     expect(result.getByText('No spend cap')).toBeTruthy();
@@ -1959,8 +2049,11 @@ describe('uncapped warning row affordance', () => {
         : rawStyle;
     const flat = StyleSheet.flatten(resolvedStyle as never) as Record<string, unknown>;
     expect(flat.paddingHorizontal).toBe(Spacing.lg);
-    // Warning glyph plus the trailing chevron glyph, both rendered.
-    expect(countHostType(warningRow, 'ViewManagerAdapter_SymbolModule')).toBe(2);
+    // Warning glyph (a SymbolView) plus the trailing chevron glyph (the
+    // static SVG stroke `Icon` dispatches unlabelled chevrons to), both
+    // rendered.
+    expect(countHostType(warningRow, 'ViewManagerAdapter_SymbolModule')).toBe(1);
+    expect(countHostType(warningRow, 'RNSVGPath')).toBe(1);
 
     // Pressing the warning row applies the Uncapped filter.
     await fireEvent.press(warningRow);
@@ -1968,6 +2061,7 @@ describe('uncapped warning row affordance', () => {
     expect(result.queryByText('Alpha key')).toBeNull();
     expect(result.getByLabelText(/Uncapped, 1 key/).props.accessibilityState).toMatchObject({
       selected: true,
+      checked: true,
     });
   });
 });
@@ -2038,6 +2132,9 @@ describe('list expiry surface', () => {
     // expired-uncapped row loses its visual Uncapped chip to it.
     expect(result.getAllByText('Expired')).toHaveLength(2);
     expect(result.getByText('Disabled')).toBeTruthy();
+    // Expiring-soon is visual here too, not spoken-only (the detail
+    // screen chips the identical state).
+    expect(result.getAllByText('Expiring soon')).toHaveLength(1);
     expect(result.queryByText('No spend cap')).toBeNull();
 
     // The spoken label always carries the expiry fact, soon included.
@@ -2254,5 +2351,473 @@ describe('pull-to-refresh gate and title on the list control', () => {
     });
 
     await waitFor(() => expect(nativeRefreshControlProps(result)?.enabled).toBe(false));
+  });
+});
+
+describe('round-9 keys regressions', () => {
+  it('reserves the revealed height scaled by fontScale (2x: 6 lines x 18dp x 2)', async () => {
+    const originalWindow = Dimensions.get('window');
+    const originalScreen = Dimensions.get('screen');
+    const LONG_KEY = `sk-or-v1-${'a1b2c3d4'.repeat(9)}`;
+    try {
+      const win = { width: 360, height: 800, scale: 2, fontScale: 2 };
+      Dimensions.set({ window: win, screen: win } as never);
+      givenApi({
+        fetchApiKeys: [keyFixture({})],
+        createApiKey: { ...CREATED_KEY, key: LONG_KEY },
+      });
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+      await fireEvent.press(result.getByTestId('create-key-submit'));
+      await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+
+      const reservedHeight = (testID: string) =>
+        (
+          StyleSheet.flatten(result.getByTestId(testID).parent?.props.style as never) as Record<
+            string,
+            unknown
+          >
+        ).minHeight;
+      // 81-char key at chunkSize 15 (360dp/2x) = 6 lines; 6 x 18 x 2 = 216.
+      // An unscaled reserve would read 108 and jump ~108dp on Show.
+      expect(reservedHeight('created-key-masked')).toBe(216);
+      await fireEvent.press(result.getByLabelText('Show the key'));
+      expect(reservedHeight('created-key-value')).toBe(216);
+    } finally {
+      Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
+    }
+  });
+
+  it('stretches the sheet action rows so wrapped partners share one height', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await result.findByTestId('create-key-name');
+    const styles = allHostStyles(result.root);
+    expect(styles.some((s) => s.flexWrap === 'wrap' && s.alignItems === 'stretch')).toBe(true);
+    expect(styles.some((s) => s.flexWrap === 'wrap' && s.alignItems === 'center')).toBe(false);
+  });
+
+  it('reserves the pinned block in the credential-pending skeleton, then lands the real one', async () => {
+    let releaseList: (value: unknown) => void = () => {};
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    // Hold the first read open so the loaded-but-pending state is
+    // observable: the pinned title/Create mount there, but the search row
+    // keys off loaded keys — the skeleton bars must reserve its place or
+    // the cards teleport twice (credential → loaded, loaded → data).
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseList = resolve;
+        })
+    );
+    const result = await renderScreen(<KeysScreen />, { hydrated: false });
+    await waitFor(() => expect(result.getByTestId('keys-pending-pinned')).toBeTruthy());
+    expect(result.getByTestId('keys-search-skeleton')).toBeTruthy();
+    expect(result.queryByTestId('create-key-button')).toBeNull();
+
+    await act(async () => {
+      useCredentialStore.setState({ hydrated: true });
+    });
+    expect(result.queryByTestId('keys-pending-pinned')).toBeNull();
+    expect(result.getByTestId('keys-pinned-create')).toBeTruthy();
+    expect(result.getByTestId('create-key-button')).toBeTruthy();
+    expect(result.getByTestId('keys-search-skeleton')).toBeTruthy();
+    expect(result.queryByTestId('keys-search')).toBeNull();
+
+    await act(async () => {
+      releaseList([keyFixture({})]);
+    });
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    expect(result.queryByTestId('keys-search-skeleton')).toBeNull();
+    expect(result.getByTestId('keys-search')).toBeTruthy();
+  });
+
+  it('pluralises truncated "1+" counts in the pill label and the uncapped warning row', async () => {
+    givenApi({
+      fetchApiKeys: Array.from({ length: 100 }, (_, i) =>
+        keyFixture({
+          hash: `hash-${i}`,
+          name: `Key ${i}`,
+          usage: 1,
+          limit: i === 0 ? null : 50,
+          limit_remaining: i === 0 ? null : 40,
+        })
+      ),
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText(/100\+ keys/)).toBeTruthy());
+    // Exactly 1 uncapped in the loaded (truncated) page: never "1+ key".
+    expect(result.getByLabelText(/Uncapped, 1\+ keys/)).toBeTruthy();
+    expect(result.getByText(/1\+ keys uncapped — set a cap/)).toBeTruthy();
+    expect(
+      result.getByLabelText(/1\+ keys uncapped — set a cap\. Show uncapped keys/)
+    ).toBeTruthy();
+  });
+
+  it('does not match the "Unnamed key" fallback title when searching', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({ hash: 'hash-unnamed', name: null, label: null, usage: 10 }),
+        keyFixture({
+          hash: 'hash-labelled',
+          name: null,
+          label: 'sk-or-v1-rotsecret…cret',
+          usage: 5,
+        }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Unnamed key')).toBeTruthy());
+
+    await userEvent.type(result.getByTestId('keys-search'), 'unnamed');
+    await waitFor(() => expect(result.getByText(/No keys match “unnamed”/)).toBeTruthy());
+    expect(result.queryByText('Unnamed key')).toBeNull();
+
+    await fireEvent.press(result.getByLabelText('Clear search'));
+    await userEvent.type(result.getByTestId('keys-search'), 'rotsecret');
+    await waitFor(() => expect(result.getByText('sk-or-v1-rotsecret…cret')).toBeTruthy());
+  });
+
+  it('qualifies the footer sort claim when spend is unreported', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({ hash: 'hash-a', name: 'Alpha key', usage: 10 }),
+        keyFixture({ hash: 'hash-b', name: 'Beta key', usage: null }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await waitFor(() =>
+      expect(result.getByText(/Keys whose spend was not reported are listed last/)).toBeTruthy()
+    );
+  });
+
+  it('mints once on a synchronous double activation before the pending commit (single-flight latch)', async () => {
+    let releaseCreate: (value: typeof CREATED_KEY) => void = () => {};
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    (mockedOpenrouter.createApiKey as jest.Mock).mockImplementationOnce(
+      () =>
+        new Promise<typeof CREATED_KEY>((resolve) => {
+          releaseCreate = resolve;
+        })
+    );
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+
+    // Capture the press handler as rendered enabled, then fire it twice
+    // in one tick — the second activation lands before any disabled
+    // commit could disarm the Button, so only the synchronous latch in
+    // `handleCreate` can stop the duplicate mint. (The host node's
+    // props carry no handler in RNTL 14, so walk its fiber to the
+    // composite Pressable's memoized onPress — the same technique the
+    // refresh-control suite below uses.)
+    type FiberLike = {
+      type?: unknown;
+      return?: FiberLike | null;
+      memoizedProps?: Record<string, unknown> | null;
+    };
+    let hostFiber: FiberLike | undefined;
+    const walkHosts = (node: unknown): void => {
+      if (!node || typeof node !== 'object' || hostFiber) return;
+      const current = node as {
+        props?: { testID?: unknown };
+        children?: unknown;
+        unstable_fiber?: FiberLike;
+      };
+      if (current.props?.testID === 'create-key-submit') {
+        hostFiber = current.unstable_fiber;
+        return;
+      }
+      if (Array.isArray(current.children)) current.children.forEach(walkHosts);
+    };
+    walkHosts(result.root);
+    // The composite Pressable fiber is identified by its own props
+    // (testID + onPress), not type identity — RN's forwardRef type
+    // object is not `===` the imported `Pressable` under Jest.
+    let onPress: (() => void) | undefined;
+    for (let fiber: FiberLike | null | undefined = hostFiber; fiber; fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (props?.testID === 'create-key-submit' && typeof props.onPress === 'function') {
+        onPress = props.onPress as () => void;
+        break;
+      }
+    }
+    expect(typeof onPress).toBe('function');
+    await act(async () => {
+      onPress?.();
+      onPress?.();
+    });
+    // The mutation executes on a microtask after `mutate()` returns;
+    // both activations already happened in the tick above, so by the
+    // time the mock runs, a missing latch would show two calls here.
+    await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1));
+
+    releaseCreate(CREATED_KEY);
+    await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+    expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1);
+  });
+
+  it('omits the header spend segment when two huge usages overflow the total', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({ hash: 'hash-a', name: 'Alpha key', usage: 1e308 }),
+        keyFixture({ hash: 'hash-b', name: 'Beta key', usage: 1e308 }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    const summary = result.getByText(/2 keys/);
+    const text = String(summary.props.children);
+    expect(text).toContain('2 keys');
+    // Never the bare dash of formatMoney(Infinity): "— spent" / "—+ spent".
+    expect(text).not.toContain('spent');
+    expect(text).not.toContain('—');
+    expect(result.queryByText(/—\+? spent/)).toBeNull();
+  });
+
+  it('announces "Key created" only after the capture gates pass, not during the engage', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    let releaseCapture: () => void = () => {};
+    screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseCapture = () => resolve();
+        })
+    );
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+      await fireEvent.press(result.getByTestId('create-key-submit'));
+      await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1));
+      // Reveal not landed yet (capture engage in flight): silence.
+      expect(announceSpy).not.toHaveBeenCalledWith(
+        'Key created. It is shown once — it cannot be retrieved again.'
+      );
+      releaseCapture();
+      await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+      await waitFor(() =>
+        expect(announceSpy).toHaveBeenCalledWith(
+          'Key created. It is shown once — it cannot be retrieved again.'
+        )
+      );
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('announces the load error on the skeleton→error transition (announceOnMount)', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})] });
+      givenApiFailure('fetchApiKeys', new ApiError({ kind: 'server', message: 'Keys exploded.' }));
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Keys exploded.')).toBeTruthy());
+      expect(announceSpy).toHaveBeenCalledWith('Keys exploded.');
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('announces a rejected create and clears the latch so a retry can mint', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+      (mockedOpenrouter.createApiKey as jest.Mock).mockRejectedValueOnce(
+        new ApiError({ kind: 'forbidden', message: 'Create was forbidden.' })
+      );
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+      await fireEvent.press(result.getByTestId('create-key-submit'));
+      await waitFor(() => expect(result.getByText('Create was forbidden.')).toBeTruthy());
+      expect(announceSpy).toHaveBeenCalledWith('Create was forbidden.');
+
+      // Latch cleared on error: a second submit mints for real.
+      await fireEvent.press(result.getByTestId('create-key-submit'));
+      await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+      expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(2);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('mirrors checked in the filter pills’ accessibilityState (TalkBack radio)', async () => {
+    givenApi({
+      fetchApiKeys: [
+        keyFixture({ hash: 'hash-a', name: 'Alpha key', usage: 10 }),
+        keyFixture({ hash: 'hash-b', name: 'Beta key', usage: 5 }),
+      ],
+    });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    expect(result.getByLabelText(/All, 2 keys/).props.accessibilityState).toMatchObject({
+      selected: true,
+      checked: true,
+    });
+    expect(result.getByLabelText(/Uncapped, 0 keys/).props.accessibilityState).toMatchObject({
+      selected: false,
+      checked: false,
+    });
+  });
+
+  it('caps the search field at 512 and the cap field at 32, slice-enforced', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})] });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    const cap = await result.findByTestId('create-key-cap');
+    expect(cap.props.maxLength).toBe(32);
+    await fireEvent.changeText(cap, '9'.repeat(50));
+    expect(result.getByTestId('create-key-cap').props.value).toHaveLength(32);
+    await fireEvent.press(result.getByText('Cancel'));
+
+    const search = result.getByTestId('keys-search');
+    expect(search.props.maxLength).toBe(512);
+    await fireEvent.changeText(search, 'x'.repeat(600));
+    expect(result.getByTestId('keys-search').props.value).toHaveLength(512);
+  });
+
+  it('makes the web reveal heading programmatically focusable for the latched focus move', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+      await fireEvent.press(result.getByTestId('create-key-submit'));
+      await waitFor(() => expect(result.getByTestId('created-key-masked')).toBeTruthy());
+      // tabIndex -1 is what lets `deliverRevealFocus` DOM-focus the
+      // heading (the harness has no DOM, so the focus() call itself is
+      // not observable here; the iOS twin pins the a11y-focus half).
+      expect(result.getByText('New key').props.tabIndex).toBe(-1);
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+
+  it('restores the list on web filtered-empty clear (focus lands on the search input)', async () => {
+    const originalOS = Platform.OS;
+    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})] });
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      await userEvent.type(result.getByTestId('keys-search'), 'zzz-no-match');
+      await waitFor(() => expect(result.getByText(/No keys match/)).toBeTruthy());
+      await fireEvent.press(result.getByText('Clear search and filters'));
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      expect(result.getByTestId('keys-search').props.value).toBe('');
+      expect(result.queryByText(/No keys match/)).toBeNull();
+    } finally {
+      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+    }
+  });
+});
+
+describe('sibling-wipe external clear (create sheet)', () => {
+  it('kills the reveal and releases capture when a sibling tab wipes while it shows', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(result.getByTestId('created-key-masked')).toBeTruthy());
+
+    await act(async () => {
+      fireExternalClear();
+    });
+
+    await waitFor(() => expect(result.queryByText('Your new key')).toBeNull());
+    expect(result.queryByTestId('created-key-masked')).toBeNull();
+    expect(result.queryByText('Copy key')).toBeNull();
+    await waitFor(() => expect(screenCapture.allowScreenCaptureAsync).toHaveBeenCalled());
+  });
+
+  it('does not resurrect the reveal when the wipe lands during the capture engage', async () => {
+    const announceSpy = jest
+      .spyOn(AccessibilityInfo, 'announceForAccessibility')
+      .mockImplementation(() => {});
+    let releaseCapture: () => void = () => {};
+    screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseCapture = () => resolve();
+        })
+    );
+    try {
+      givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+      const result = await renderScreen(<KeysScreen />);
+      await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+      await fireEvent.press(result.getByTestId('create-key-button'));
+      await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+      await fireEvent.press(result.getByTestId('create-key-submit'));
+      await waitFor(() => expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1));
+
+      await act(async () => {
+        fireExternalClear();
+      });
+      releaseCapture();
+      await waitFor(() => expect(screenCapture.allowScreenCaptureAsync).toHaveBeenCalled());
+
+      // The gated continuation released the hold and showed nothing —
+      // and never announced a reveal that the wipe suppressed.
+      expect(result.queryByText('Your new key')).toBeNull();
+      expect(result.queryByTestId('created-key-value')).toBeNull();
+      expect(announceSpy).not.toHaveBeenCalledWith(
+        'Key created. It is shown once — it cannot be retrieved again.'
+      );
+      expect(mockedOpenrouter.createApiKey).toHaveBeenCalledTimes(1);
+    } finally {
+      announceSpy.mockRestore();
+    }
+  });
+
+  it('compare-clears a copy whose write lands after a sibling wipe', async () => {
+    givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    await fireEvent.press(result.getByTestId('create-key-button'));
+    await userEvent.type(await result.findByTestId('create-key-name'), 'Fresh key');
+    await fireEvent.press(result.getByTestId('create-key-submit'));
+    await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
+
+    clipboard.getStringAsync.mockResolvedValue('sk-or-v1-created-secret');
+    let resolveCopy: (value: boolean) => void = () => {};
+    clipboard.setStringAsync.mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveCopy = resolve;
+        })
+    );
+    await fireEvent.press(result.getByText('Copy key'));
+
+    await act(async () => {
+      fireExternalClear();
+    });
+    resolveCopy(true);
+
+    // The late registration is immediately compare-cleared: the wipe's
+    // "deleted when all local data deleted" survives this copy.
+    await waitFor(() => expect(clipboard.setStringAsync).toHaveBeenCalledWith(''));
   });
 });

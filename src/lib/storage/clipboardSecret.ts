@@ -503,6 +503,51 @@ function persistSecondaryComparator(
 }
 
 /**
+ * The single armed stored-comparator sweep timer (or null). Armed when a
+ * sweep finds stored comparators whose deadlines are all still in the
+ * future — without it, a comparator left over from a previous page load
+ * (web reload: the in-memory registry died, the comparator survived in
+ * sessionStorage) would only ever be swept if some later foreground event
+ * happened to call `clearIfExpired()`; a page that simply stays open past
+ * the deadline would never clear. Arming re-runs the sweep at the earliest
+ * deadline. One timer only: a new arm replaces the old, and any sweep
+ * start cancels it. Unref'd (see `unrefTimer`) so it cannot pin a Node host.
+ */
+let storedComparatorSweepTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** `setTimeout` delay ceiling (2^31 − 1 ms): a stored deadline further out
+ * than this (only reachable via a hand-edited/corrupt comparator) clamps to
+ * one long sleep; the sweep it eventually runs re-arms if still future. */
+const MAX_STORED_SWEEP_DELAY_MS = 2_147_483_647;
+
+function cancelStoredComparatorSweepTimer(): void {
+  if (storedComparatorSweepTimer !== null) {
+    clearTimeout(storedComparatorSweepTimer);
+    storedComparatorSweepTimer = null;
+  }
+}
+
+function armStoredComparatorSweep(earliestDeadline: number): void {
+  cancelStoredComparatorSweepTimer();
+  const delay = Math.min(Math.max(0, earliestDeadline - Date.now()), MAX_STORED_SWEEP_DELAY_MS);
+  storedComparatorSweepTimer = setTimeout(() => {
+    storedComparatorSweepTimer = null;
+    void clearFromStoredComparatorDetailed(true);
+  }, delay);
+  unrefTimer(storedComparatorSweepTimer);
+}
+
+/** Deadlines of both stored comparators (either may be absent). */
+function readStoredComparatorDeadlines(): number[] {
+  const deadlines: number[] = [];
+  const primaryStored = readStoredComparator();
+  if (primaryStored) deadlines.push(primaryStored.deadline);
+  const secondaryStored = readStoredSecondaryComparator();
+  if (secondaryStored) deadlines.push(secondaryStored.deadline);
+  return deadlines;
+}
+
+/**
  * Reload path: with no in-memory registration, clear the clipboard only when
  * its content hashes exactly to either stored comparator (primary or
  * secondary — a pasted BYOK key must still be wipable after a reload).
@@ -523,6 +568,9 @@ async function clearFromStoredComparatorDetailed(
   requireExpired: boolean
 ): Promise<ClearCopiedSecretNowOutcome> {
   const capturedGeneration = generation;
+  // This sweep supersedes any armed deadline timer (it re-arms below for
+  // whatever comparators remain unexpired).
+  cancelStoredComparatorSweepTimer();
   const stored: { kind: SlotKind; hash: string; deadline: number }[] = [];
   const primaryStored = readStoredComparator();
   if (primaryStored) stored.push({ kind: 'primary', ...primaryStored });
@@ -531,7 +579,13 @@ async function clearFromStoredComparatorDetailed(
   if (stored.length === 0) return 'none';
   const now = Date.now();
   const eligible = requireExpired ? stored.filter((entry) => now >= entry.deadline) : stored;
-  if (eligible.length === 0) return 'none';
+  if (eligible.length === 0) {
+    // Comparators exist but none is due yet: arm the single deadline timer
+    // at the earliest stored deadline so the sweep re-runs when it comes
+    // due, instead of depending on a later foreground event to revisit it.
+    armStoredComparatorSweep(Math.min(...stored.map((entry) => entry.deadline)));
+    return 'none';
+  }
   const subtle = getSubtle();
   if (!subtle || !getSessionStorage()) return 'none';
   try {
@@ -560,6 +614,10 @@ async function clearFromStoredComparatorDetailed(
     // those stale comparators. An unexpired comparator (matched or not) is
     // kept: its deadline has not arrived, and its sweep may still need it.
     for (const entry of eligible) deleteStoredComparatorForKind(entry.kind);
+    // An unexpired comparator may remain (the other slot's): arm its
+    // deadline sweep so it is revisited when due without a foreground event.
+    const remaining = readStoredComparatorDeadlines();
+    if (remaining.length > 0) armStoredComparatorSweep(Math.min(...remaining));
     return 'mismatch';
   } catch {
     return 'failed';
@@ -747,6 +805,26 @@ export async function clearIfExpired(): Promise<boolean> {
 }
 
 /**
+ * Startup scheduling pass for the persisted comparators (the reload path):
+ * run once on mount so a comparator surviving from a previous page load is
+ * not stranded. If the earliest stored deadline has already passed, the
+ * expired sweep runs now; if it is still in the future, the single
+ * deadline timer is armed to run the sweep when it comes due — a fresh
+ * page load runs no other sweep, so without this nothing would ever arm (or
+ * fire) the deadline. No stored comparator: no-op. Fire-and-forget.
+ */
+export function scheduleStoredComparatorSweep(): void {
+  const deadlines = readStoredComparatorDeadlines();
+  if (deadlines.length === 0) return;
+  const earliest = Math.min(...deadlines);
+  if (earliest <= Date.now()) {
+    void clearFromStoredComparatorDetailed(true);
+    return;
+  }
+  armStoredComparatorSweep(earliest);
+}
+
+/**
  * Drop every registration without touching the clipboard: cancel all
  * pending copy-clear timers (`detach` clears each entry's timer), detach
  * both slots, and delete both stored comparators. Besides the test seam,
@@ -754,6 +832,7 @@ export async function clearIfExpired(): Promise<boolean> {
  */
 export function resetClipboardSecretRegistry(): void {
   generation += 1;
+  cancelStoredComparatorSweepTimer();
   if (primary) detach(primary);
   if (secondary) detach(secondary);
   // Copy first: `detach` splices each entry out of the retained list.

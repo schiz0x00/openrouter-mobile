@@ -30,14 +30,28 @@ import type { RankedItem } from './series';
  * keeps the magnitude renderable (exponentially) instead of erasing it;
  * saturation preserves every single-field rendering exactly.
  */
-function saturate(value: number): number {
+export function saturate(value: number): number {
   return Number.isNaN(value)
     ? value
     : Math.min(Number.MAX_VALUE, Math.max(-Number.MAX_VALUE, value));
 }
 
-function saturatedAdd(a: number, b: number): number {
+export function saturatedAdd(a: number, b: number): number {
   return saturate(a + b);
+}
+
+/**
+ * Floors a *final accumulated* request/token count at 0. Spend legitimately
+ * goes negative (a refund is real money back), but a request or token count
+ * cannot be negative in any state a server can mean — a negative accumulated
+ * total is an impossible quantity that must never render as a measured fact
+ * ("−5 requests"). The floor is applied to the final sum, never per row, so
+ * legitimate offsetting corrections still net correctly (`+10` then `−3` is
+ * `7`, not `10`); only a total that lands below zero reads as `0`. Callers
+ * floor counts only — costs stay signed.
+ */
+function floorCount(value: number): number {
+  return Math.max(0, saturate(value));
 }
 
 /* ------------------------------------------------- label/day cleaning -- */
@@ -52,7 +66,12 @@ function saturatedAdd(a: number, b: number): number {
  * marks, `U+180B`-`U+180F` Mongolian free variation selectors and
  * vowel separator, `U+2800` BRAILLE PATTERN BLANK), the bidi
  * marks/overrides/isolates (`U+200E/U+200F`, `U+202A`-`U+202E`,
- * `U+2066`-`U+2069`), variation selectors `U+FE00`-`U+FE0E` and the
+ * `U+2066`-`U+2069`), the line/paragraph separators `U+2028`/`U+2029`
+ * (LINE SEPARATOR / PARAGRAPH SEPARATOR — the only Unicode separator
+ * code points the explicit ranges below would otherwise miss: they
+ * render as a line break inside a label and a segment break for screen
+ * readers, forging an extra apparent entry), variation selectors
+ * `U+FE00`-`U+FE0E` and the
  * supplementary-plane `U+E0100`-`U+E01EF`, combining enclosing marks
  * (`U+20D0`-`U+20FF`), `U+FEFF`, the interlinear anchors and format
  * specials (`U+FFF0`-`U+FFFB`, incl. `U+FFF9`-`U+FFFB`), the format
@@ -67,7 +86,7 @@ function saturatedAdd(a: number, b: number): number {
  * exactly as it does there.
  */
 const CONTROL_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B\u200E\u200F\u2028\u2029\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 /**
  * The identifier-class superset `readIdentifierString` (`lib/analytics/rows`)
@@ -87,7 +106,7 @@ const CONTROL_RE =
  * `buildRanked` splits its identifier key from its dimension label.
  */
 const IDENTIFIER_CONTROL_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 
 /** Caps a string at `max` code points without splitting a surrogate pair. */
 function capCodePoints(value: string, max: number): string {
@@ -300,6 +319,43 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
   let promptReported = false;
   let completionReported = false;
 
+  // Per-call clean caches. The rollup is day × model × provider, so the same
+  // ≤30 date strings and bounded model/provider spellings repeat on
+  // overwhelmingly most rows, while each clean is a trim + global-regex
+  // replace (+trim), and the day clean adds a `Date.UTC` round-trip — paid
+  // three times per row, synchronously, on every fetch's new rows identity.
+  // Keyed by the raw value and discarded when this call returns (no
+  // cross-fetch retention), `Map.has` so a cached `null` (garbage date,
+  // blank/control-only label) hits too. Restricted to the string/number
+  // inputs the cleans accept — anything else goes straight through
+  // uncached, exactly as before. Semantics-preserving by construction: a
+  // hit returns precisely what the uncached clean would have computed for
+  // that identical input.
+  const dayCache = new Map<string | number, string | null>();
+  const cachedValidCalendarDay = (value: unknown): string | null => {
+    if (typeof value !== 'string' && typeof value !== 'number') return validCalendarDay(value);
+    if (dayCache.has(value)) return dayCache.get(value) ?? null;
+    const cleaned = validCalendarDay(value);
+    dayCache.set(value, cleaned);
+    return cleaned;
+  };
+  const identifierCache = new Map<string | number, string | null>();
+  const cachedCleanIdentifierKey = (value: unknown): string | null => {
+    if (typeof value !== 'string' && typeof value !== 'number') return cleanIdentifierKey(value);
+    if (identifierCache.has(value)) return identifierCache.get(value) ?? null;
+    const cleaned = cleanIdentifierKey(value);
+    identifierCache.set(value, cleaned);
+    return cleaned;
+  };
+  const labelCache = new Map<string | number, string | null>();
+  const cachedCleanLabel = (value: unknown): string | null => {
+    if (typeof value !== 'string' && typeof value !== 'number') return cleanLabel(value);
+    if (labelCache.has(value)) return labelCache.get(value) ?? null;
+    const cleaned = cleanLabel(value);
+    labelCache.set(value, cleaned);
+    return cleaned;
+  };
+
   for (const row of rows) {
     // Defence in depth for direct callers bypassing the schema (which now
     // isolates null rows): a null/non-object row is skipped, never a
@@ -322,7 +378,7 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     // Only a real calendar day counts as an active day: a raw trimmed
     // string let '2026-09-28garbage' mint a second "same-label" day and
     // '2026-02-30' count as a day that never existed.
-    const day = validCalendarDay(row.date);
+    const day = cachedValidCalendarDay(row.date);
     if (day !== null && (row.requests ?? 0) > 0) days.add(day);
 
     const rowTokens = saturatedAdd(row.prompt_tokens ?? 0, row.completion_tokens ?? 0);
@@ -339,14 +395,14 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     // while the *label* stays prose-cleaned so a legitimate joiner in a
     // provider name survives display. `Activity` routes `item.key`
     // verbatim (trim-only), so the key is the load-bearing string.
-    const modelKey = cleanIdentifierKey(row.model) ?? 'unknown';
+    const modelKey = cachedCleanIdentifierKey(row.model) ?? 'unknown';
     const mg = modelTotals.get(modelKey) ?? {
       cost: 0,
       requests: 0,
       tokens: 0,
       promptReported: false,
       completionReported: false,
-      label: cleanLabel(row.model) ?? modelKey,
+      label: cachedCleanLabel(row.model) ?? modelKey,
     };
     mg.cost = saturatedAdd(mg.cost, cost);
     mg.requests = saturatedAdd(mg.requests, rowRequests);
@@ -355,14 +411,14 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     mg.completionReported = mg.completionReported || rowCompletionReported;
     modelTotals.set(modelKey, mg);
 
-    const providerKey = cleanIdentifierKey(row.provider_name) ?? 'unknown';
+    const providerKey = cachedCleanIdentifierKey(row.provider_name) ?? 'unknown';
     const pg = providerTotals.get(providerKey) ?? {
       cost: 0,
       requests: 0,
       tokens: 0,
       promptReported: false,
       completionReported: false,
-      label: cleanLabel(row.provider_name) ?? providerKey,
+      label: cachedCleanLabel(row.provider_name) ?? providerKey,
     };
     pg.cost = saturatedAdd(pg.cost, cost);
     pg.requests = saturatedAdd(pg.requests, rowRequests);
@@ -401,8 +457,11 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
     // `reportableTokens` and `summarizeRows`' `hasTokens`), else 0 — the
     // same value the item exposes below, so the sort never orders a
     // half-reported group by a hidden half-measurement its row disowns.
+    // Floored at the group's final accumulated count (never per row, so
+    // offsetting corrections inside the group still net) — a negative
+    // token/request total is impossible to read as a measurement.
     const reportableTokens = (g: GroupTotal): number =>
-      g.promptReported && g.completionReported ? g.tokens : 0;
+      g.promptReported && g.completionReported ? floorCount(g.tokens) : 0;
     // Sort value desc -> tokens desc -> requests desc -> key asc (mirrors
     // buildRanked), so a zero-spend ranking orders by real activity.
     const sorted = [...totals.entries()].sort((a, b) => {
@@ -410,7 +469,9 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       if (reportableTokens(b[1]) !== reportableTokens(a[1])) {
         return reportableTokens(b[1]) - reportableTokens(a[1]);
       }
-      if (b[1].requests !== a[1].requests) return b[1].requests - a[1].requests;
+      if (floorCount(b[1].requests) !== floorCount(a[1].requests)) {
+        return floorCount(b[1].requests) - floorCount(a[1].requests);
+      }
       return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0;
     });
     const head = sorted.slice(0, limit);
@@ -442,9 +503,10 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       // values themselves are never clamped (bars still show -$5.00).
       share: g.cost > 0 && positiveTotal > 0 ? saturate(g.cost / positiveTotal) : 0,
       hasShare: g.cost < 0 ? false : hasShare,
-      requestCount: g.requests,
+      requestCount: floorCount(g.requests),
       tokens: reportableTokens(g),
       hasTokens: g.promptReported && g.completionReported,
+      totalTokens: g.promptReported && g.completionReported ? reportableTokens(g) : null,
     }));
     // Shares are computed against the *grand* total, so dropping the tail
     // without accounting for it renders bars whose shares sum to less than
@@ -459,9 +521,9 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
       // total.
       const restHasTokens = tail.every(([, g]) => g.promptReported && g.completionReported);
       const restTokens = restHasTokens
-        ? tail.reduce((s, [, g]) => saturatedAdd(s, g.tokens), 0)
+        ? floorCount(tail.reduce((s, [, g]) => saturatedAdd(s, g.tokens), 0))
         : 0;
-      const restRequests = tail.reduce((s, [, g]) => saturatedAdd(s, g.requests), 0);
+      const restRequests = floorCount(tail.reduce((s, [, g]) => saturatedAdd(s, g.requests), 0));
       items.push({
         key: '__other__',
         label: `Other · ${tail.length} more`,
@@ -471,46 +533,64 @@ export function summarizeActivity(rows: readonly ActivityItem[]): ActivitySummar
         requestCount: restRequests,
         tokens: restTokens,
         hasTokens: restHasTokens,
+        totalTokens: restHasTokens ? restTokens : null,
       });
     }
     return items;
   };
 
+  // Final-total count floors (see `floorCount`): negative request/token
+  // accumulations are impossible quantities and must not render as facts,
+  // while spend (`totalCost`/`byokCost`) stays signed — a refund is real.
+  // Every derived figure below reads the floored counts, so deltas and
+  // per-request maths inherit the same floor.
+  const flooredRequests = floorCount(requests);
+  const flooredPromptTokens = floorCount(promptTokens);
+  const flooredCompletionTokens = floorCount(completionTokens);
+  const flooredReasoningTokens = floorCount(reasoningTokens);
+
   const hasActivityFlag =
-    requests > 0 ||
+    flooredRequests > 0 ||
     totalCost !== 0 ||
-    saturatedAdd(saturatedAdd(promptTokens, completionTokens), reasoningTokens) > 0;
+    saturatedAdd(
+      saturatedAdd(flooredPromptTokens, flooredCompletionTokens),
+      flooredReasoningTokens
+    ) > 0;
 
   return {
     totalCost,
     byokCost,
-    requests,
-    promptTokens,
-    completionTokens,
-    reasoningTokens,
+    requests: flooredRequests,
+    promptTokens: flooredPromptTokens,
+    completionTokens: flooredCompletionTokens,
+    reasoningTokens: flooredReasoningTokens,
     reasoningShare:
-      hasReasoning && completionTokens > 0 ? saturate(reasoningTokens / completionTokens) : null,
+      hasReasoning && flooredCompletionTokens > 0
+        ? saturate(flooredReasoningTokens / flooredCompletionTokens)
+        : null,
     activeDays: days.size,
     distinctModels: [...modelTotals.keys()].filter((k) => k !== 'unknown' && k.trim() !== '')
       .length,
     distinctProviders: [...providerTotals.keys()].filter((k) => k !== 'unknown' && k.trim() !== '')
       .length,
-    costPerRequest: hasSpend && requests > 0 ? saturate(totalCost / requests) : null,
+    costPerRequest: hasSpend && flooredRequests > 0 ? saturate(totalCost / flooredRequests) : null,
     tokensPerRequest:
-      hasTokens && requests > 0
-        ? saturate(saturatedAdd(promptTokens, completionTokens) / requests)
+      hasTokens && flooredRequests > 0
+        ? saturate(saturatedAdd(flooredPromptTokens, flooredCompletionTokens) / flooredRequests)
         : null,
     topModels: toRanked(modelTotals, 8, 'Model not reported'),
     topProviders: toRanked(providerTotals, 8, 'Provider not reported'),
     isEmpty: !hasActivityFlag,
-    spendFree: requests > 0 && everyUsageReportedZero && everyByokReportedZero,
+    spendFree: flooredRequests > 0 && everyUsageReportedZero && everyByokReportedZero,
     hasActivity: hasActivityFlag,
     hasReasoning,
     hasSpend,
     spendReported: hasSpend,
     hasTokens,
     tokensReported: hasTokens,
-    totalTokens: hasTokens ? saturatedAdd(promptTokens, completionTokens) : null,
+    totalTokens: hasTokens
+      ? floorCount(saturatedAdd(flooredPromptTokens, flooredCompletionTokens))
+      : null,
     totalTokensReported: hasTokens,
     spendIsZero: hasSpend && totalCost === 0,
   };
@@ -571,7 +651,16 @@ export interface RowSummary {
    * Tokens chart that plots the same total.
    */
   totalTokens: number | null;
-  /** Any row reported a `tokens_total` / `total_tokens` column (measured 0 counts). */
+  /**
+   * `totalTokens !== null` — a token total exists to show, whether it came
+   * from the complete prompt+completion pair or from any row's server-reported
+   * `tokens_total` / `total_tokens` column (a measured 0 counts). Mirrors
+   * `ActivitySummary.totalTokensReported`'s identically named field exactly:
+   * the twin types must not attach opposite meanings to one name, or a
+   * consumer migrating an Activity gate (`reported ? show : dash`) to
+   * `RowSummary` would silently dash a real total (e.g. a halves-reported set
+   * with no server-total column anywhere).
+   */
   totalTokensReported: boolean;
   /**
    * Any row reported a completion-token column (`tokens_completion` /
@@ -704,33 +793,50 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
   }
 
   const hasTokens = promptReported && completionReported;
+  // Final-total count floors (see `floorCount`): the `analytics row schema`
+  // is an open record, so an impossible negative `request_count` /
+  // `tokens_prompt` accumulated verbatim and rendered as a measured fact.
+  // Floored here, at the accumulated total (never per row — offsetting
+  // corrections within the set still net), and every derived figure below
+  // reads the floored counts. Spend stays signed: a refund is real money.
+  const flooredRequests = floorCount(requests);
+  const flooredPromptTokens = floorCount(promptTokens);
+  const flooredCompletionTokens = floorCount(completionTokens);
+  const flooredReasoningTokens = floorCount(reasoningTokens);
   // The reportable total (see the interface): the complete halves sum when
   // both halves were reported, else the server-reported total sum when any
-  // row carried one, else no total exists to report.
+  // row carried one, else no total exists to report. Either source is a
+  // count, so the total is floored too — a negative server total reads 0,
+  // never a negative token figure beside the chart.
   const reportableTotalTokens = hasTokens
-    ? saturatedAdd(promptTokens, completionTokens)
+    ? floorCount(saturatedAdd(flooredPromptTokens, flooredCompletionTokens))
     : totalReported
-      ? reportedTotalTokens
+      ? floorCount(reportedTotalTokens)
       : null;
 
   const hasActivityFlag =
-    requests > 0 ||
+    flooredRequests > 0 ||
     totalCost !== 0 ||
-    saturatedAdd(saturatedAdd(promptTokens, completionTokens), reasoningTokens) > 0 ||
+    saturatedAdd(
+      saturatedAdd(flooredPromptTokens, flooredCompletionTokens),
+      flooredReasoningTokens
+    ) > 0 ||
     (reportableTotalTokens !== null && reportableTotalTokens !== 0);
 
   return {
     totalCost,
-    requests,
-    promptTokens,
-    completionTokens,
-    reasoningTokens,
+    requests: flooredRequests,
+    promptTokens: flooredPromptTokens,
+    completionTokens: flooredCompletionTokens,
+    reasoningTokens: flooredReasoningTokens,
     reasoningShare:
-      hasReasoning && completionTokens > 0 ? saturate(reasoningTokens / completionTokens) : null,
-    costPerRequest: hasSpend && requests > 0 ? saturate(totalCost / requests) : null,
+      hasReasoning && flooredCompletionTokens > 0
+        ? saturate(flooredReasoningTokens / flooredCompletionTokens)
+        : null,
+    costPerRequest: hasSpend && flooredRequests > 0 ? saturate(totalCost / flooredRequests) : null,
     tokensPerRequest:
-      reportableTotalTokens !== null && requests > 0
-        ? saturate(reportableTotalTokens / requests)
+      reportableTotalTokens !== null && flooredRequests > 0
+        ? saturate(reportableTotalTokens / flooredRequests)
         : null,
     isEmpty: !hasActivityFlag,
     // Per-row gate, deliberately *not* `hasSpend && totalCost === 0`: a
@@ -740,7 +846,7 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     // interface doc for why requiring it unconditionally would make this
     // permanently false under the current queries.
     spendFree:
-      requests > 0 && everySpendReportedZero && (!byokReportedAny || everyByokReportedZero),
+      flooredRequests > 0 && everySpendReportedZero && (!byokReportedAny || everyByokReportedZero),
     hasActivity: hasActivityFlag,
     hasReasoning,
     requestsReported,
@@ -749,7 +855,10 @@ export function summarizeRows(rows: readonly AnalyticsRow[]): RowSummary {
     hasTokens,
     tokensReported: hasTokens,
     totalTokens: reportableTotalTokens,
-    totalTokensReported: totalReported,
+    // Aligned with `ActivitySummary.totalTokensReported`: `totalTokens !==
+    // null`, not "any row carried a server-total column" — a halves-reported
+    // set with no server total anywhere still has a real total to show.
+    totalTokensReported: reportableTotalTokens !== null,
     completionReported,
     spendIsZero: hasSpend && totalCost === 0,
   };
@@ -1008,6 +1117,21 @@ export function summarizeKeyUsage(
     // negative server limit and NaN are all uncapped, matching isKeyCapped.
     isUncapped: !(limit !== null && limit > 0),
   };
+}
+
+/**
+ * Total lifetime spend across a key list, saturating at
+ * `Number.MAX_VALUE` instead of overflowing to `Infinity` (see
+ * {@link saturatedAdd}): two max-magnitude finite `usage` figures must
+ * stay renderable (exponentially) rather than dash as unreported. An
+ * absent `usage` folds to 0, as the keys screen's subtotal always has;
+ * callers that need to distinguish "never reported" keep their own
+ * presence guard (the keys header omits the figure when no key reported
+ * spend, and when the saturated total is not finite — e.g. a `NaN`
+ * usage, which saturation preserves).
+ */
+export function sumKeyUsage(keys: readonly { usage?: number | null }[]): number {
+  return keys.reduce((sum, key) => saturatedAdd(sum, key.usage ?? 0), 0);
 }
 
 /**

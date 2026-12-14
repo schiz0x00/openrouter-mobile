@@ -83,7 +83,11 @@ export function firstReported(
 /**
  * Invisible/format characters stripped from every label: C0/C1 controls,
  * bidi marks and overrides/isolates (U+200E/U+200F, U+202A\u2013U+202E,
- * U+2066\u2013U+2069), U+FEFF, and the zero-display spoofers a label-length cap
+ * U+2066\u2013U+2069), the line/paragraph separators U+2028/U+2029 (the only
+ * Unicode separator code points the explicit ranges below would otherwise
+ * miss: they render as a line break inside a label and a segment break for
+ * screen readers, forging an extra apparent entry), U+FEFF, and the
+ * zero-display spoofers a label-length cap
  * alone does not neutralise \u2014 U+200B ZWSP, U+2060 WORD JOINER (with the
  * invisible operators U+2061\u2013U+206F),
  * U+00AD SOFT HYPHEN, U+034F COMBINING GRAPHEME JOINER, U+061C ALM, U+070F,
@@ -102,7 +106,7 @@ export function firstReported(
  * decorated label is stripped at read time, not only when masked centrally.
  */
 const PROSE_STRIP_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B\u200E\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B\u200E\u200F\u2028\u2029\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0E\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 /**
  * Extra stripping for the identifier/key path only: U+200C ZWNJ, U+200D ZWJ
  * and U+FE0F (completing the variation selectors to U+FE00\u2013U+FE0F).
@@ -112,7 +116,7 @@ const PROSE_STRIP_RE =
  * and there they only defeat grouping and hash masking.
  */
 const IDENTIFIER_STRIP_RE =
-  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
+  /[\u0000-\u001F\u007F-\u009F\u00AD\u034F\u061C\u070F\u08E2\u115F\u1160\u17B4-\u17B5\u180B-\u180F\u200B-\u200F\u2028\u2029\u202A-\u202E\u2060-\u206F\u20D0-\u20FF\u2800\u3164\uFE00-\uFE0F\uFEFF\uFFA0\uFFF0-\uFFFB\u{1BCA0}-\u{1BCA3}\u{1D173}-\u{1D182}\u{E0001}\u{E0020}-\u{E007F}\u{E0100}-\u{E01EF}]/gu;
 const WHITESPACE_CP_RE = /^\s$/u;
 
 /** Mirrors the strip regexes above for one code point (the bounded scan). */
@@ -132,6 +136,7 @@ function isStrippedCodePoint(cp: number, identifier: boolean): boolean {
     cp === 0x200b ||
     cp === 0x200e ||
     cp === 0x200f ||
+    (cp >= 0x2028 && cp <= 0x2029) ||
     (cp >= 0x202a && cp <= 0x202e) ||
     (cp >= 0x2060 && cp <= 0x206f) ||
     (cp >= 0x20d0 && cp <= 0x20ff) ||
