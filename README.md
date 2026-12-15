@@ -9,6 +9,7 @@ full model catalog. A native iOS and Android app with no backend of its own.**
 ![Expo SDK 57](https://img.shields.io/badge/Expo_SDK-57-000020?logo=expo)
 ![React Native 0.86](https://img.shields.io/badge/React_Native-0.86-61DAFB?logo=react)
 ![TypeScript strict](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
 <img src="docs/screenshots/overview.png" width="200" alt="Overview: credits left, spend over the last 7 days" />&nbsp;
 <img src="docs/screenshots/usage-breakdown.png" width="200" alt="Usage: spend by model and by API key" />&nbsp;
@@ -340,3 +341,7 @@ can leave openrouter.ai. The table, the proxy and the fallback are in `lib/catal
 - [`docs/RELEASE-CHECKLIST.md`](docs/RELEASE-CHECKLIST.md): everything left to do before a store
   submission. The store listing, privacy answers and legal documents are in
   [`app-store/`](app-store/).
+
+## License
+
+[MIT](LICENSE)

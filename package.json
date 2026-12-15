@@ -2,6 +2,7 @@
   "name": "openrouter-mobile",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
   "main": "expo-router/entry",
   "packageManager": "pnpm@11.21.0",
   "scripts": {
