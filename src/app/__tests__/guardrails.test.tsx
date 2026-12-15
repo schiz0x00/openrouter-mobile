@@ -1678,7 +1678,8 @@ describe('card facts: cap period, split counts, unset BYOK', () => {
     });
     const result = await renderScreen(<GuardrailsScreen />);
     await waitFor(() => expect(result.getByLabelText(/daily cap/)).toBeTruthy());
-    expect(result.getByLabelText(/1 key · 1 member/)).toBeTruthy();
+    // The counts come from separate assignment reads that can land later.
+    await waitFor(() => expect(result.getByLabelText(/1 key · 1 member/)).toBeTruthy());
     expect(result.queryByLabelText(/subjects/)).toBeNull();
   });
 
