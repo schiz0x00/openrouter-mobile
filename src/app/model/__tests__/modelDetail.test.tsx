@@ -2073,7 +2073,7 @@ describe('external-link copy matches the link', () => {
   });
 });
 
-describe('Retry-After gates refresh paths (#3, #11)', () => {
+describe('Retry-After gates refresh paths', () => {
   it('refuses a second pull while the endpoints wait still runs', async () => {
     const result = await renderModel();
     await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());

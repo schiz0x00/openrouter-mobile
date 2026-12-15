@@ -1127,7 +1127,7 @@ function CreateByokSheet({
     (slug: string) => {
       if (create.isPending) return;
       // A secret typed for one provider must never submit under another: picking a different
-      // provider drops the typed secret (and its clipboard copy, #30); re-picking the same.
+      // provider drops the typed secret (and its clipboard copy); re-picking the same.
       if (slug !== form.provider && form.secret !== '') {
         void clearPastedSecretFromClipboard(form.secret, firstPastedSecretRef.current);
         firstPastedSecretRef.current = '';

@@ -204,7 +204,7 @@ function treeHasActivityIndicator(node: unknown): boolean {
 }
 
 describe('Button loading state', () => {
-  it('retains the label alongside the spinner instead of a spinner-only box (#11)', async () => {
+  it('retains the label alongside the spinner instead of a spinner-only box', async () => {
     const { root } = await renderInTheme(<Button label="Re-verify key" loading testID="btn" />);
     // The retained label reserves its width across the loading flip.
     expect(screen.getByText('Re-verify key')).toBeTruthy();

@@ -1836,7 +1836,7 @@ describe('load-more announcement', () => {
   });
 });
 
-/* ----------------------- production-pass regressions (gauntlet round 7) -- */
+/* -------------------------------------- detail body and cap wording -- */
 
 describe('expanded identifier rows', () => {
   it('shows the full slug and workspace id in the body, not only in the header line', async () => {
@@ -2329,7 +2329,7 @@ describe('editor dismissal return focus', () => {
   });
 });
 
-/* -------- gauntlet round 8: expanded order, labels, shortfalls, failures -- */
+/* ------------------- expanded order, labels, shortfalls, failures -- */
 
 describe('expanded card order and description (Spend caps first)', () => {
   it('leads with Spend caps, then defaults and flags, identifiers trailing', async () => {

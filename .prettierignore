@@ -5,6 +5,3 @@ coverage/
 pnpm-lock.yaml
 docs/
 *.md
-
-# Local workflow-harness scripts, not app code.
-.gauntlet*.js

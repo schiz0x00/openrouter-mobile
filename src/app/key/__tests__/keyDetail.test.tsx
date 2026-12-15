@@ -2366,8 +2366,17 @@ describe('credential swap settles mutation and form state', () => {
       );
     });
 
+    // React Query notifies on a timer: let the rejection and the deferred
+    // reset both land before asserting, or a loaded runner checks "no error"
+    // before the error has even rendered.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
     await waitFor(() => expect(result.getByLabelText('Name')).toBeTruthy());
     await waitFor(() => expect(result.queryByText('The old credential was rejected.')).toBeNull());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
     expect(result.queryByText('The old credential was rejected.')).toBeNull();
   });
 

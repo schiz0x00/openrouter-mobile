@@ -1216,7 +1216,7 @@ describe('trimmed current week (90D)', () => {
 });
 
 /**
- * Spillover pins: net-negative rankings keep their spend figures, the
+ * Net-negative rankings keep their spend figures, the
  * disconnected/checking branches surface the credential error, paused
  * first-load sections say "offline" instead of pulsing forever, and the
  * initial skeleton keeps its headings reachable under one loading label.

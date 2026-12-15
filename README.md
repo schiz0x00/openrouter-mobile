@@ -1,18 +1,65 @@
+<div align="center">
+
 # OpenRouter Mobile
 
-A native-feeling Expo client for [OpenRouter](https://openrouter.ai) — credits, spend, per-model
-analytics, key management and the model catalog, built to talk to OpenRouter's public API directly
-with no backend of its own.
+**Your OpenRouter account in your pocket: balance, spend, per-model analytics, API keys and the
+full model catalog. A native iOS and Android app with no backend of its own.**
 
-Built on **Expo SDK 57 / React Native 0.86.3 / React 19.2**, expo-router with native iOS 26 tabs,
-TanStack Query, Zustand, zod, Reanimated 4 and react-native-svg.
+[![CI](https://github.com/schiz0x00/openrouter-mobile/actions/workflows/ci.yml/badge.svg)](https://github.com/schiz0x00/openrouter-mobile/actions/workflows/ci.yml)
+![Expo SDK 57](https://img.shields.io/badge/Expo_SDK-57-000020?logo=expo)
+![React Native 0.86](https://img.shields.io/badge/React_Native-0.86-61DAFB?logo=react)
+![TypeScript strict](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
+
+<img src="docs/screenshots/overview.png" width="200" alt="Overview: credits left, spend over the last 7 days" />&nbsp;
+<img src="docs/screenshots/usage-breakdown.png" width="200" alt="Usage: spend by model and by API key" />&nbsp;
+<img src="docs/screenshots/keys.png" width="200" alt="API keys with spend caps and usage" />&nbsp;
+<img src="docs/screenshots/model-detail.png" width="200" alt="A model's pricing, capabilities and providers" />
+
+<sub>Screenshots are from the app's demo mode on an Android phone; every account figure is made up.</sub>
+
+</div>
+
+> An independent client built on OpenRouter's public API. It is not made by or affiliated with
+> OpenRouter.
+
+## What it does
+
+- **Overview.** Credits left, spend over 24 hours, 7, 30 or 90 days, this period against the last,
+  top models, and per-key limits with their reset windows.
+- **Usage.** Interactive spend, request, token and latency charts (drag to inspect), broken down by
+  model, provider and API key.
+- **Models.** The whole catalog (~760 models) with search, sorting, a free-only filter, lab logos,
+  and per-provider pricing, uptime and capabilities for each model. Works with no key at all.
+- **API keys.** Create, edit, disable and delete keys, set spend caps and reset intervals; the new
+  secret is shown once, with screenshots blocked while it is on screen.
+- **Activity.** The 30-day rollup by day and model, plus a lookup for any single generation: cost,
+  tokens, latency, routing and the provider waterfall.
+- **Organization.** BYOK provider credentials, workspaces and their budgets, members, and
+  guardrails (model, provider and region restrictions, zero data retention, content filters).
+
+Built to feel native on both platforms: real native tabs, Dynamic Type and font scaling throughout,
+VoiceOver and TalkBack labels on every figure and chart, light and dark themes, and reduced motion.
+
+<p align="center">
+<img src="docs/screenshots/usage.png" width="200" alt="Usage: 30-day spend chart" />&nbsp;
+<img src="docs/screenshots/models.png" width="200" alt="Model catalog with search and sort" />
+</p>
+
+## Getting started
 
 ```bash
 pnpm install
-pnpm start          # Expo dev server
-pnpm ios            # or: pnpm android / pnpm web
-pnpm validate       # typecheck + lint + test + format check
+pnpm demo           # explore with a made-up account, no key needed
+pnpm start          # the real thing: connect your own OpenRouter key in the app
+pnpm android        # or: pnpm ios / pnpm web
+pnpm validate       # typecheck, lint, the coverage-gated test suite, format check
 ```
+
+**Demo mode** (`EXPO_PUBLIC_DEMO=1`, which `pnpm demo` sets) answers every account request from
+fixtures in [`src/lib/demo/demoApi.ts`](src/lib/demo/demoApi.ts) and connects itself on launch. The
+model catalog is still the live public one. An account route the demo does not model returns a 404
+rather than reaching the network, and a test runs every fixture through the same schemas as the
+real API.
 
 ---
 
@@ -41,7 +88,7 @@ supply your own, on your own device.
 
 ### Where your key lives
 
-- **iOS** — Keychain, under `ai.openrouter.mobile.credential`, readable only while the device is
+- **iOS** — Keychain, under `github.schiz0x00.openrouter.credential`, readable only while the device is
   unlocked, and **not** carried to a new device by a backup restore.
 - **Android** — Keystore / EncryptedSharedPreferences. Uninstalling removes it.
 - **iOS caveat** — the Keychain survives reinstall of the same bundle id, so **deleting the app
@@ -113,13 +160,14 @@ src/
 │   └── guardrails.tsx        policy: model/provider/region restrictions, ZDR, assignments
 ├── components/
 │   ├── ui/                   Screen (safe-area ownership), Sheet, Text, Surface, Button,
-│   │                         ListRow, Segmented, Stat, ProgressMeter, Chip, Skeletons, states
+│   │                         controls, grouped lists, loading/empty/error states
 │   ├── VendorLogo.tsx        a lab's logo, initials behind it
 │   └── charts/               TimeSeriesChart, RankedBars, DonutChart
 ├── lib/
 │   ├── api/                  client, errors, zod schemas, endpoint fns, capabilities
 │   ├── analytics/            pure: series, ranking, summaries (all unit-tested)
 │   ├── catalog/              where a lab's logo comes from
+│   ├── demo/                 the demo account (EXPO_PUBLIC_DEMO=1 only)
 │   ├── format/               money, tokens, durations, dates
 │   └── storage/              vault.ts (the only place a key is ever read), queryCache.ts
 ├── hooks/                    react-query bindings, query keys, useTabWarm
@@ -141,9 +189,6 @@ tests are where the interesting decisions are pinned — sub-cent costs that mus
   never happened.
 - **Gap and zero are different facts.** Sparse time series are zero-filled, because "no traffic" is
   not "no data".
-- **Glass is confined to the tab bar.** Apple's HIG treats Liquid Glass as floating chrome, not as a
-  card fill; blurring every statistic makes a dense screen unreadable. `expo-glass-effect` gives the
-  real `UIGlassEffect` on iOS 26, `expo-blur` covers Android and web.
 - **Cache keys lead with the credential tier.** A regular key and a Management key return different
   shapes for the same screen, and a shared key would serve one credential's response to the other
   after a swap.
@@ -250,8 +295,7 @@ pnpm validate    # all of the above, plus a format check
 pnpm build:web   # static export, the closest thing to a build check on a headless box
 ```
 
-`npx expo install --check` reports **"Dependencies are up to date"**; every dependency is pinned to
-the version SDK 57 expects.
+CI runs `pnpm validate` and the web export on every push.
 
 `src/testing/toolchain.smoke.test.tsx` pins the three toolchain behaviours the rest of the suite
 depends on — RNTL 14's async `render`, expo-router's `renderRouter`, and react-native-svg
@@ -286,3 +330,13 @@ openrouter.ai's own `image-proxy` route, so the app still talks to one host; onl
 refuses does the image fall back to Google's favicon service directly, which is the one request that
 can leave openrouter.ai. The table, the proxy and the fallback are in `lib/catalog/vendorLogos.ts`.
 
+---
+
+## Docs
+
+- [`docs/RESEARCH-SPEC.md`](docs/RESEARCH-SPEC.md): the endpoint table, analytics data model and
+  credential model the app was built against, with the per-topic research in
+  [`docs/research/`](docs/research/).
+- [`docs/RELEASE-CHECKLIST.md`](docs/RELEASE-CHECKLIST.md): everything left to do before a store
+  submission. The store listing, privacy answers and legal documents are in
+  [`app-store/`](app-store/).

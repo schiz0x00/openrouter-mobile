@@ -857,7 +857,7 @@ describe('EmptyState (compact)', () => {
       />
     );
     const title = screen.getByText('Nothing billed here');
-    // Compact form uses headline (18pt); full-screen uses title3 (20pt) (#463).
+    // Compact form uses headline (18pt); full-screen uses title3 (20pt).
     expect(flatStyleOf(title).fontSize).toBe(18);
     expect(flatStyleOf(title).color).toBe(capturedTheme?.colors.text);
     // Three lines for long filtered titles: at 1.6–2x Dynamic Type a

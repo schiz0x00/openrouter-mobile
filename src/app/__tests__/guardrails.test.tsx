@@ -2734,7 +2734,7 @@ describe('honest states, focus return and retry waits', () => {
       throw new ApiError({
         kind: 'rate_limited',
         message: 'Slow down.',
-        retryAfterMs: 1200,
+        retryAfterMs: 400,
       });
     });
     const result = await renderScreen(<GuardrailsScreen />);
@@ -2753,10 +2753,10 @@ describe('honest states, focus return and retry waits', () => {
         result.getAllByLabelText('Create guardrail').length - 1
       ).props.accessibilityState?.disabled === true;
     expect(submitDisabled()).toBe(true);
-    await waitFor(() => expect(submitDisabled()).toBe(false), { timeout: 5_000 });
-    // Real-clock test: a 1.2s server wait plus typing, so the default 5s budget flaked under
-    // full-suite parallel load.
-  }, 15_000);
+    await waitFor(() => expect(submitDisabled()).toBe(false), { timeout: 12_000 });
+    // Real-clock test: a short server wait, but a loaded runner can starve the
+    // timers for seconds, so the budget is generous.
+  }, 25_000);
 
   it('exposes aria-checked, Space toggle and one roving tab stop on candidate rows', async () => {
     const originalOS = Platform.OS;

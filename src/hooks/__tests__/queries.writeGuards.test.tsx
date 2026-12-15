@@ -178,7 +178,7 @@ describe('polling gates on app-active', () => {
 
 /* ------------------------------------- create-post guard exemption -- */
 
-describe('create POSTs exempt from the credential-write guard (#1, #7)', () => {
+describe('create POSTs exempt from the credential-write guard', () => {
   it('BYOK and guardrail creates thread no guard signal', async () => {
     mockedOpenrouter.createByokCredential.mockResolvedValue({ id: 'byok_1' } as never);
     mockedOpenrouter.createGuardrail.mockResolvedValue({ id: 'gr_1' } as never);

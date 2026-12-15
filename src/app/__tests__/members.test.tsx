@@ -1143,7 +1143,7 @@ describe('retained personal-account notices', () => {
         expect(result.getByText(/You're offline — showing the last member list/)).toBeTruthy()
       );
       expect(result.getByText('Personal account')).toBeTruthy();
-      // The paused retry is disabled, not a live tap that would no-op (#19).
+      // The paused retry is disabled, not a live tap that would no-op.
       const retry = result.getByLabelText('Retry member list');
       expect(retry.props.accessibilityState?.disabled).toBe(true);
       const checkAgain = result.getByText('Check again');
@@ -1737,7 +1737,7 @@ describe('zero-match Clear search', () => {
   });
 });
 
-describe('spillover fixes: list tuning, offline pause, load-more announce/clear, stall remedy', () => {
+describe('list tuning, offline pause, load-more announce/clear, stall remedy', () => {
   it('tunes the roster FlatList like Keys/workspaces', async () => {
     givenRoster([ALICE, BOB], 2);
     const result = await renderScreen(<MembersScreen />);

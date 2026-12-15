@@ -2334,7 +2334,7 @@ describe('list envelopes require data', () => {
   });
 });
 
-/* --------------------------------- generation id (shared rule, spillover) -- */
+/* ---------------------------------------- generation id (shared rule) -- */
 
 describe('validGenerationId / GENERATION_ID_MAX_LENGTH (shared)', () => {
   it('is the bound the Activity lookup re-exports, so the two cannot drift', () => {

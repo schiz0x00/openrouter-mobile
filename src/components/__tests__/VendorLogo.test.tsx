@@ -170,7 +170,7 @@ afterEach(() => {
 });
 
 describe('VendorLogo with a hoisted icons map', () => {
-  it('never subscribes when `icons` is provided (performance#6)', async () => {
+  it('never subscribes when `icons` is provided', async () => {
     // The mocked hook throws if called; assert the call count too.
     const result = await renderScreen(<VendorLogo vendor="zzz-unknown" icons={{}} />);
 
@@ -178,7 +178,7 @@ describe('VendorLogo with a hoisted icons map', () => {
     expect(result.getByText('ZU', { includeHiddenElements: true })).toBeTruthy();
   });
 
-  it('resolves the mark from the provided map and stamps recyclingKey (performance#8)', async () => {
+  it('resolves the mark from the provided map and stamps recyclingKey', async () => {
     // `new-lab` exists only in the supplied map, so this URL proves the
     // map was consulted (pin the literal, not the unit under test).
     const result = await renderScreen(

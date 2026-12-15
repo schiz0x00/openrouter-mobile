@@ -5,21 +5,13 @@ const prettierConfig = require('eslint-config-prettier');
 module.exports = [
   ...expoConfig,
   {
-    // `.gauntlet-compliance.js` is a local workflow-harness artefact: it is
-    // gitignored (see `.gitignore`) and is not app code. ESLint does not read
-    // `.gitignore`, so it is ignored here explicitly — otherwise `pnpm lint`
-    // fails on a file nobody committed, and a red lint trains people to
-    // ignore a red lint.
-    ignores: ['dist/*', 'node_modules/*', '.expo/*', 'coverage/*', '.gauntlet*.js'],
+    ignores: ['dist/*', 'node_modules/*', '.expo/*', 'coverage/*', 'android/*', 'ios/*'],
   },
   prettierConfig,
   {
     rules: {
-      // Error-grade, and the repo keeps it that way. The docs claim
-      // `pnpm lint` is clean *with no warnings* (RELEASE-CHECKLIST §0,
-      // PERFORMANCE.md, AUTONOMOUS_STATUS.md's baseline row), and a rule that
-      // only warns cannot back a claim like that — it is a rule that fails to
-      // fail, which is how a console.log ships. `warn`/`error` stay allowed
+      // Error-grade: `pnpm lint` is kept clean with no warnings, and a rule
+      // that only warns fails to fail, which is how a console.log ships. `warn`/`error` stay allowed
       // because the spec builds a `console.error` contrast gate into
       // tokens.ts and a generator script's job is to say what it wrote.
       'no-console': ['error', { allow: ['warn', 'error'] }],

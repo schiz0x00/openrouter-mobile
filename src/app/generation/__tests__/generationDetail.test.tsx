@@ -2343,7 +2343,7 @@ describe('extreme magnitudes saturate instead of rendering as absent', () => {
   });
 });
 
-describe('paused-waiting live regions are pre-mounted (web only, #3)', () => {
+describe('paused-waiting live regions are pre-mounted (web only)', () => {
   it('mounts empty polite regions for both queries on web and fills neither while a verdict owns the wait', async () => {
     // The regions render on web only — native speaks through
     // `useAnnouncePausedWaiting`, so mounting them natively too would

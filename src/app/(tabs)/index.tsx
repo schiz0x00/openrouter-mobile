@@ -1330,7 +1330,7 @@ export default function OverviewScreen() {
     series?.granularity === 'week' ? 'week' : series?.granularity === 'hour' ? 'hour' : 'period';
 
   // Chart+stats collapse on empty alone; models keeps its own pending/error
-  // state below (#59). Top models section gates itself further down.
+  // state below. Top models section gates itself further down.
   const chartStatsEmpty =
     canAnalytics &&
     displayedOverviewData !== undefined &&

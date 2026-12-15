@@ -801,7 +801,7 @@ describe('pagination state after a mutation', () => {
     expect(result.queryByText(/of 2 credentials/)).toBeNull();
   });
 
-  it('does not claim exhaustion on an empty page while the total says more exist (#6)', async () => {
+  it('does not claim exhaustion on an empty page while the total says more exist', async () => {
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       async (params?: { offset?: number }) =>
         params?.offset ? { data: [], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
@@ -952,7 +952,7 @@ describe('capture protection unavailable', () => {
     await waitFor(() => expect(enable).toHaveBeenCalled());
   });
 
-  it('restores focus to the secret field after the reveal toggle (#0)', async () => {
+  it('restores focus to the secret field after the reveal toggle', async () => {
     // The Sheet's secure gate blanks the body and remounts the Modal on reveal, recreating the
     // secret TextInput — without a restore, a user who tapped Show mid-typing loses.
     const focusSpy = jest
@@ -975,7 +975,7 @@ describe('capture protection unavailable', () => {
   });
 });
 
-describe('the workspace-scope error waits for a submit attempt (#4)', () => {
+describe('the workspace-scope error waits for a submit attempt', () => {
   it('stays quiet on scope selection, then appears as an alert by the heading and is announced', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -1017,7 +1017,7 @@ describe('the workspace-scope error waits for a submit attempt (#4)', () => {
   });
 });
 
-describe('the delete sheet restates the credential scope (#38)', () => {
+describe('the delete sheet restates the credential scope', () => {
   it('states the global blast radius in the sheet body', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
     const result = await renderScreen(<ByokScreen />);
@@ -1172,7 +1172,7 @@ describe('row memoization', () => {
   });
 });
 
-describe('a required credential delete warns about failures (#4/#8)', () => {
+describe('a required credential delete warns about failures', () => {
   it('keeps the failing warning for a Required credential', async () => {
     givenApi({
       fetchByokCredentials: {
@@ -1208,7 +1208,7 @@ describe('a required credential delete warns about failures (#4/#8)', () => {
   });
 });
 
-describe('provider change drops the typed secret (#19)', () => {
+describe('provider change drops the typed secret', () => {
   it('clears the secret when a different provider is picked', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
@@ -1226,7 +1226,7 @@ describe('provider change drops the typed secret (#19)', () => {
   });
 });
 
-describe('a pasted secret leaves the clipboard on submit (#30)', () => {
+describe('a pasted secret leaves the clipboard on submit', () => {
   it('clears the clipboard copy when it still equals the submitted secret', async () => {
     clipboardMock.getStringAsync.mockImplementation(async () => 'sk-proj-test');
     givenApi({
@@ -1243,7 +1243,7 @@ describe('a pasted secret leaves the clipboard on submit (#30)', () => {
   });
 });
 
-describe('epoch remount isolation (#31)', () => {
+describe('epoch remount isolation', () => {
   it('drops loaded-extra pages when the credential epoch changes', async () => {
     // Ported from the guardrails twin: pages appended by Load more live in screen state, which the
     // in-flight epoch guard cannot reach — only the epoch-keyed remount drops them.
@@ -1300,7 +1300,7 @@ describe('epoch remount isolation (#31)', () => {
   });
 });
 
-describe('a fully-duplicate Load-more page stalls honestly (#7)', () => {
+describe('a fully-duplicate Load-more page stalls honestly', () => {
   it('does not claim "no further" rows while the total says more exist', async () => {
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       async (params?: { offset?: number }) =>
@@ -1319,7 +1319,7 @@ describe('a fully-duplicate Load-more page stalls honestly (#7)', () => {
   });
 });
 
-describe('a failed pull-to-refresh keeps loaded pages (#23)', () => {
+describe('a failed pull-to-refresh keeps loaded pages', () => {
   it('restores Load-more extras when the refetch does not land', async () => {
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       async (params?: { offset?: number }) =>
@@ -1349,7 +1349,7 @@ describe('a failed pull-to-refresh keeps loaded pages (#23)', () => {
   });
 });
 
-describe('an extra-page toggle failure reconciles instead of asserting (#6)', () => {
+describe('an extra-page toggle failure reconciles instead of asserting', () => {
   it('drops the extras and softens the copy when the row cannot be reconciled locally', async () => {
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       async (params?: { offset?: number }) =>
@@ -1376,7 +1376,7 @@ describe('an extra-page toggle failure reconciles instead of asserting (#6)', ()
     expect(result.getByLabelText('Retry')).toBeTruthy();
   });
 
-  it('restores the row on Retry and only then applies the toggle (#10)', async () => {
+  it('restores the row on Retry and only then applies the toggle', async () => {
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       async (params?: { offset?: number }) =>
         params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
@@ -1410,7 +1410,7 @@ describe('production-pass pins', () => {
   const STRONG_BORDERS = ['#2A3336', '#C9C9CE'];
   const SELECTED_FILLS = ['#1C2A0B', '#EEF3DB'];
 
-  it('keeps sheet action bases at the Keys widths so 360dp stays one line (#0)', async () => {
+  it('keeps sheet action bases at the Keys widths so 360dp stays one line', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -1440,7 +1440,7 @@ describe('production-pass pins', () => {
     expect(flexBasisOf('Add credential')).toBe(168);
   });
 
-  it('replaces the form with the discard confirmation instead of stacking (#1)', async () => {
+  it('replaces the form with the discard confirmation instead of stacking', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -1467,7 +1467,7 @@ describe('production-pass pins', () => {
     );
   });
 
-  it('drops the Select word from provider rows and borders the picker well (#2/#5)', async () => {
+  it('drops the Select word from provider rows and borders the picker well', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -1495,7 +1495,7 @@ describe('production-pass pins', () => {
     ).toBe(true);
   });
 
-  it('shows card-shaped skeletons while the first page loads (#3)', async () => {
+  it('shows card-shaped skeletons while the first page loads', async () => {
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       () => new Promise(() => {})
     );
@@ -1510,7 +1510,7 @@ describe('production-pass pins', () => {
     expect(Number(style.minHeight)).toBeGreaterThanOrEqual(200);
   });
 
-  it('expands the full allowed-models list sighted (#6)', async () => {
+  it('expands the full allowed-models list sighted', async () => {
     givenApi({
       fetchByokCredentials: {
         data: [
@@ -1532,7 +1532,7 @@ describe('production-pass pins', () => {
     ).toBeTruthy();
   });
 
-  it('does not assert a zero count when the first load fails uncached (#7)', async () => {
+  it('does not assert a zero count when the first load fails uncached', async () => {
     givenApiFailure(
       'fetchByokCredentials',
       new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
@@ -1547,7 +1547,7 @@ describe('production-pass pins', () => {
     ).toBeTruthy();
   });
 
-  it('disables the Workspace scope on a loaded-empty roster (#8)', async () => {
+  it('disables the Workspace scope on a loaded-empty roster', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -1562,7 +1562,7 @@ describe('production-pass pins', () => {
     expect(workspaceOption.props.accessibilityHint).toBe('This account has no workspaces');
   });
 
-  it('blocks submit when the picked workspace is deleted from the roster (#8)', async () => {
+  it('blocks submit when the picked workspace is deleted from the roster', async () => {
     const beta = { id: 'ws_2', name: 'Beta workspace', slug: 'beta' };
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
@@ -1597,7 +1597,7 @@ describe('production-pass pins', () => {
     await waitFor(() => expect(result.queryByText(/Choose the workspace/)).toBeNull());
   });
 
-  it('submits a workspace-scoped create with workspace_id (#27)', async () => {
+  it('submits a workspace-scoped create with workspace_id', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -1641,7 +1641,7 @@ describe('production-pass pins', () => {
     });
   });
 
-  it('tones workspace picker rows disabled while the create is in flight (#20)', async () => {
+  it('tones workspace picker rows disabled while the create is in flight', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -1698,7 +1698,7 @@ describe('production-pass pins', () => {
     await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
   });
 
-  it('states disabled scope and no-routing consequence in the delete sheet (#9)', async () => {
+  it('states disabled scope and no-routing consequence in the delete sheet', async () => {
     givenApi({
       fetchByokCredentials: { data: [{ ...OPENAI, disabled: true }], totalCount: 1 },
     });
@@ -1712,7 +1712,7 @@ describe('production-pass pins', () => {
     expect(result.queryByText('Requests will route via OpenRouter credit')).toBeNull();
   });
 
-  it('uses singular grammar in the qualified unrestricted title (#11)', async () => {
+  it('uses singular grammar in the qualified unrestricted title', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 40 } });
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() =>
@@ -1720,7 +1720,7 @@ describe('production-pass pins', () => {
     );
   });
 
-  it('latches secondary reads behind the credentials settle (#12)', async () => {
+  it('latches secondary reads behind the credentials settle', async () => {
     let resolveCredentials: (value: unknown) => void = () => {};
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       () =>
@@ -1744,7 +1744,7 @@ describe('production-pass pins', () => {
     await waitFor(() => expect(mockedOpenrouter.fetchProviders).toHaveBeenCalled());
   });
 
-  it('stamps merged freshness from the older extras fetch (#13)', async () => {
+  it('stamps merged freshness from the older extras fetch', async () => {
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       async (params?: { offset?: number }) =>
         params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
@@ -1768,7 +1768,7 @@ describe('production-pass pins', () => {
     expect(result.getByText('CI runner')).toBeTruthy();
   });
 
-  it('clears pinned toggle failure when the credential is deleted (#14)', async () => {
+  it('clears pinned toggle failure when the credential is deleted', async () => {
     const serverRows = [{ ...OPENAI }];
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(async () => ({
       data: serverRows.map((row) => ({ ...row })),
@@ -1794,7 +1794,7 @@ describe('production-pass pins', () => {
     expect(result.queryByText("Couldn't change this credential")).toBeNull();
   });
 
-  it('resets the provider picker cap on close (#15)', async () => {
+  it('resets the provider picker cap on close', async () => {
     const catalogue = Array.from({ length: 25 }, (_, index) => ({
       slug: `p${index}`,
       name: `Provider ${index}`,
@@ -1818,7 +1818,7 @@ describe('production-pass pins', () => {
     expect(result.getByText('Show more providers (5 more)')).toBeTruthy();
   });
 
-  it('caps the workspace picker at the provider page size until Show more (#14)', async () => {
+  it('caps the workspace picker at the provider page size until Show more', async () => {
     const roster = Array.from({ length: 25 }, (_, index) => ({
       id: `ws_${index + 1}`,
       name: `Workspace ${index + 1}`,
@@ -1845,7 +1845,7 @@ describe('production-pass pins', () => {
     expect(result.queryByText(/Show more workspaces/)).toBeNull();
   });
 
-  it('caps the workspace picker at 100 mounted rows and names the remainder (#9)', async () => {
+  it('caps the workspace picker at 100 mounted rows and names the remainder', async () => {
     const roster = Array.from({ length: 130 }, (_, index) => ({
       id: `ws_${index + 1}`,
       name: `Workspace ${index + 1}`,
@@ -1884,7 +1884,7 @@ describe('production-pass pins', () => {
     );
   });
 
-  it('renders the checking-error retry instead of the Management gate (#16)', async () => {
+  it('renders the checking-error retry instead of the Management gate', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
@@ -1901,7 +1901,7 @@ describe('production-pass pins', () => {
     expect(result.queryByText(/needs a Management key/)).toBeNull();
   });
 
-  it('shows a cached providers refetch failure as a PartialNotice (#18)', async () => {
+  it('shows a cached providers refetch failure as a PartialNotice', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -1923,7 +1923,7 @@ describe('production-pass pins', () => {
     expect(result.getByText(/OpenAI · sk-/)).toBeTruthy();
   });
 
-  it('distinguishes three simultaneous PartialNotice retries by name (#15)', async () => {
+  it('distinguishes three simultaneous PartialNotice retries by name', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -1973,7 +1973,7 @@ describe('production-pass pins', () => {
     }
   });
 
-  it('blocks Add and warns after an ambiguous create failure (#19)', async () => {
+  it('blocks Add and warns after an ambiguous create failure', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2001,7 +2001,7 @@ describe('production-pass pins', () => {
     }
   });
 
-  it('gates Add on the server-named Retry-After wait (#20)', async () => {
+  it('gates Add on the server-named Retry-After wait', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -2023,7 +2023,7 @@ describe('production-pass pins', () => {
     await waitFor(() => expect(submitDisabled(result)).toBe(false), { timeout: 5000 });
   });
 
-  it('bounded the secret at the state layer with a too-long error (#26)', async () => {
+  it('bounded the secret at the state layer with a too-long error', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -2040,7 +2040,7 @@ describe('production-pass pins', () => {
     expect(submitDisabled(result)).toBe(true);
   });
 
-  it('clears a pasted secret from the clipboard across an epoch remount (#25)', async () => {
+  it('clears a pasted secret from the clipboard across an epoch remount', async () => {
     clipboardMock.getStringAsync.mockImplementation(async () => 'sk-proj-test');
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
@@ -2064,7 +2064,7 @@ describe('production-pass pins', () => {
     await expect(clearCopiedSecretNow()).resolves.toBe(true);
   });
 
-  it('disables Cancel while a create is in flight and announces blocked back (#23)', async () => {
+  it('disables Cancel while a create is in flight and announces blocked back', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2101,7 +2101,7 @@ describe('production-pass pins', () => {
     }
   });
 
-  it('moves focus into the form step after picking a provider (#24)', async () => {
+  it('moves focus into the form step after picking a provider', async () => {
     const focusSpy = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
       .mockImplementation(() => {});
@@ -2133,7 +2133,7 @@ describe('web announcements and paused retries', () => {
     onlineManager.setOnline(true);
   });
 
-  it('exposes aria-checked and one roving tab stop on filter pills (#21)', async () => {
+  it('exposes aria-checked and one roving tab stop on filter pills', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     givenApi({
       fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 },
@@ -2182,7 +2182,7 @@ describe('web announcements and paused retries', () => {
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
   });
 
-  it('routes confirmations through the shared web announcer only (#17)', async () => {
+  it('routes confirmations through the shared web announcer only', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     // Pin: no local live region is mounted, and the native announcer is not called for the
     // confirmation on web.
@@ -2212,7 +2212,7 @@ describe('web announcements and paused retries', () => {
     }
   });
 
-  it('disables (but does not spin) the offline retry while paused (#16)', async () => {
+  it('disables (but does not spin) the offline retry while paused', async () => {
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       () => new Promise(() => {})
     );
@@ -2232,7 +2232,7 @@ describe('web announcements and paused retries', () => {
   });
 });
 
-describe('gauntlet round 7 pins (fix-3)', () => {
+describe('picker, identity node and workspace slot details', () => {
   const STRONG_BORDERS = ['#2A3336', '#C9C9CE'];
   const GOOGLE = {
     ...OPENAI,
@@ -2243,7 +2243,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     sort_order: 3,
   };
 
-  it('keeps the allowed-models expander outside the accessible identity node at 44pt (#0)', async () => {
+  it('keeps the allowed-models expander outside the accessible identity node at 44pt', async () => {
     givenApi({
       fetchByokCredentials: {
         data: [{ ...RESTRICTED, allowed_models: ['m/one', 'm/two', 'm/three', 'm/four'] }],
@@ -2279,7 +2279,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     await waitFor(() => expect(result.getByText('Show less')).toBeTruthy());
   });
 
-  it('uses borderStrong on the provider button, clips picker washes, and words BYOK-only per credential (#1/#3/#9)', async () => {
+  it('uses borderStrong on the provider button, clips picker washes, and words BYOK-only per credential', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -2315,7 +2315,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     expect(walkStyles(result.root).some((style) => style.overflow === 'hidden')).toBe(true);
   });
 
-  it('reserves the workspace trailing slot and mounts no duplicate inner stop (#4/#18)', async () => {
+  it('reserves the workspace trailing slot and mounts no duplicate inner stop', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -2353,7 +2353,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     expect(radioNames).toContain('Beta workspace, beta');
   });
 
-  it('claims only reported order in the header and states the runtime fallback rule in the footer (#5)', async () => {
+  it('claims only reported order in the header and states the runtime fallback rule in the footer', async () => {
     givenApi({
       fetchByokCredentials: {
         data: [{ ...OPENAI, sort_order: null }, ANTHROPIC],
@@ -2372,7 +2372,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     expect(result.queryByText(/the order OpenRouter tries credentials in, with/)).toBeNull();
   });
 
-  it('hedges the delete-sheet routing prediction when required flags are unreported (#7)', async () => {
+  it('hedges the delete-sheet routing prediction when required flags are unreported', async () => {
     givenApi({
       fetchByokCredentials: {
         data: [{ ...OPENAI, is_required: null, is_byok_only: null }],
@@ -2389,7 +2389,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     expect(result.queryByText('Requests will start failing, not switching')).toBeNull();
   });
 
-  it('patches an extra-page row with the server record on toggle success (#14)', async () => {
+  it('patches an extra-page row with the server record on toggle success', async () => {
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       async (params?: { offset?: number }) =>
         params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
@@ -2412,7 +2412,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     expect(result.getAllByText('Enable')).toHaveLength(1);
   });
 
-  it('registers a same-length replacement paste for clipboard wipe coverage (#20)', async () => {
+  it('registers a same-length replacement paste for clipboard wipe coverage', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -2437,7 +2437,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     expect(clipboardMock.setStringAsync).toHaveBeenCalledWith('');
   });
 
-  it('restores refresh extras when a mutation writes the cache during a failing refresh (#13)', async () => {
+  it('restores refresh extras when a mutation writes the cache during a failing refresh', async () => {
     let refreshPhase = false;
     let rejectRefreshFetch: (error: unknown) => void = () => {};
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
@@ -2487,7 +2487,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     expect(result.getByText('Work laptop')).toBeTruthy();
   });
 
-  it('keeps Retry pinned (disabled while walking) when the restore walk fails (#15)', async () => {
+  it('keeps Retry pinned (disabled while walking) when the restore walk fails', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2550,7 +2550,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     }
   });
 
-  it('announces the count and focuses the restored toggle after a successful row-gone retry (#19)', async () => {
+  it('announces the count and focuses the restored toggle after a successful row-gone retry', async () => {
     const announceSpy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2590,7 +2590,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     }
   });
 
-  it('auto-clears an orphaned filter, announces the count and lands focus on the All pill (#10/#19)', async () => {
+  it('auto-clears an orphaned filter, announces the count and lands focus on the All pill', async () => {
     const announceSpy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2630,7 +2630,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     }
   });
 
-  it('auto-clears the orphaned filter silently when the rail unmounts (#8/#10)', async () => {
+  it('auto-clears the orphaned filter silently when the rail unmounts', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2664,7 +2664,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     }
   });
 
-  it('announces when no browser can open the BYOK settings link (#21)', async () => {
+  it('announces when no browser can open the BYOK settings link', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockRejectedValue(new Error('no browser'));
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -2686,8 +2686,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
   });
 });
 
-describe('gauntlet round 8 pins (fix-1)', () => {
-  it('suppresses the intro notice when the loaded list is empty (#0)', async () => {
+describe('disabled credentials, intro notice and scope wording', () => {
+  it('suppresses the intro notice when the loaded list is empty', async () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('No provider credentials')).toBeTruthy());
     // The educational block sits above the FlatList empty slot; with nothing visible it burying the
@@ -2696,7 +2696,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     expect(result.queryByText(/Providers include OpenAI, Anthropic and Google/)).toBeNull();
   });
 
-  it('does not describe a disabled unrestricted credential as currently usable (#4)', async () => {
+  it('does not describe a disabled unrestricted credential as currently usable', async () => {
     givenApi({
       fetchByokCredentials: { data: [{ ...OPENAI, disabled: true }], totalCount: 1 },
     });
@@ -2712,7 +2712,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     expect(result.getByText(/currently disabled, so no key can spend/)).toBeTruthy();
   });
 
-  it('keeps allowlist sizes for a disabled restricted credential, prefixed (#4)', async () => {
+  it('keeps allowlist sizes for a disabled restricted credential, prefixed', async () => {
     givenApi({
       fetchByokCredentials: { data: [{ ...RESTRICTED, disabled: true }], totalCount: 1 },
     });
@@ -2726,7 +2726,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     );
   });
 
-  it('de-emphasizes a disabled credential title like the Keys screen (#2)', async () => {
+  it('de-emphasizes a disabled credential title like the Keys screen', async () => {
     givenApi({
       fetchByokCredentials: {
         data: [OPENAI, { ...ANTHROPIC, disabled: true }],
@@ -2741,7 +2741,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     expect(result.getByText('Disabled')).toBeTruthy();
   });
 
-  it('announces reported order, never try position, in the row label (#20)', async () => {
+  it('announces reported order, never try position, in the row label', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
@@ -2750,7 +2750,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     expect(result.queryByLabelText(/try order/)).toBeNull();
   });
 
-  it('moves the scope consequence below the Segmented, selection-aware (#1)', async () => {
+  it('moves the scope consequence below the Segmented, selection-aware', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -2778,7 +2778,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     ).toBeNull();
   });
 
-  it('blanks the first-pasted secret on submit after a one-character correction (#17)', async () => {
+  it('blanks the first-pasted secret on submit after a one-character correction', async () => {
     clipboardMock.getStringAsync.mockImplementation(async () => 'sk-firstpaste');
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
@@ -2803,7 +2803,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     await waitFor(() => expect(clipboardMock.setStringAsync).toHaveBeenCalledWith(''));
   });
 
-  it('announces shown/hidden on reveal even without field focus (#13)', async () => {
+  it('announces shown/hidden on reveal even without field focus', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2823,7 +2823,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     }
   });
 
-  it('does not flip reveal when a rejecting capture await was superseded by typing (#18)', async () => {
+  it('does not flip reveal when a rejecting capture await was superseded by typing', async () => {
     const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
     let rejectPrevent: (error: unknown) => void = () => {};
     prevent.mockImplementationOnce(
@@ -2850,7 +2850,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     prevent.mockImplementation(async () => undefined);
   });
 
-  it('announces the choices when hardware back hits the discard confirmation (#16)', async () => {
+  it('announces the choices when hardware back hits the discard confirmation', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2879,7 +2879,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     }
   });
 
-  it('leaves the secret field without a truncating maxLength (#21)', async () => {
+  it('leaves the secret field without a truncating maxLength', async () => {
     givenApi({ fetchProviders: PROVIDER_CATALOGUE });
     const result = await renderScreen(<ByokScreen />);
     await openCreateForm(result);
@@ -2888,7 +2888,7 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     ).toBeUndefined();
   });
 
-  it('disables Load more while the toggle-restore walk runs (#7)', async () => {
+  it('disables Load more while the toggle-restore walk runs', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2940,13 +2940,13 @@ describe('gauntlet round 8 pins (fix-1)', () => {
   });
 });
 
-describe('gauntlet round 8 web pins (fix-1)', () => {
+describe('web: capture warning and roving focus', () => {
   const originalOS = Platform.OS;
   afterEach(() => {
     Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
   });
 
-  it('warns on web where a capture-protection resolve is a noop (#18/#24)', async () => {
+  it('warns on web where a capture-protection resolve is a noop', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     givenApi({ fetchProviders: PROVIDER_CATALOGUE });
     const result = await renderScreen(<ByokScreen />);
@@ -2962,7 +2962,7 @@ describe('gauntlet round 8 web pins (fix-1)', () => {
     );
   });
 
-  it('gives provider rows one roving tab stop; arrows move focus only (#15)', async () => {
+  it('gives provider rows one roving tab stop; arrows move focus only', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     givenApi({ fetchProviders: PROVIDER_CATALOGUE });
     const result = await renderScreen(<ByokScreen />);
@@ -2990,11 +2990,11 @@ describe('gauntlet round 8 web pins (fix-1)', () => {
   });
 });
 
-describe('gauntlet round 9 pins (fix-0)', () => {
+describe('ordering chrome, shortfall wording and picker cap', () => {
   const flat = (style: unknown): Record<string, unknown> =>
     (StyleSheet.flatten(style as never) ?? {}) as Record<string, unknown>;
 
-  it('gates the ordering heading and footnote on a list existing (#1)', async () => {
+  it('gates the ordering heading and footnote on a list existing', async () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('No provider credentials')).toBeTruthy());
     expect(result.queryByText('Credentials by reported order')).toBeNull();
@@ -3003,7 +3003,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(result.getByText('Open BYOK settings')).toBeTruthy();
   });
 
-  it('keeps the ordering chrome off the no-cache error state (#1)', async () => {
+  it('keeps the ordering chrome off the no-cache error state', async () => {
     givenApiFailure(
       'fetchByokCredentials',
       new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
@@ -3016,7 +3016,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(result.queryByText(/Sorted by reported sort order/)).toBeNull();
   });
 
-  it('drops the phantom flags gap and separates the Added line (#2)', async () => {
+  it('drops the phantom flags gap and separates the Added line', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
@@ -3034,7 +3034,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(Number(addedStyle.marginTop)).toBeGreaterThan(2);
   });
 
-  it('words the shortfall qualifier grammatically in summary and pill labels (#4)', async () => {
+  it('words the shortfall qualifier grammatically in summary and pill labels', async () => {
     givenApi({
       fetchByokCredentials: {
         data: [{ ...OPENAI, disabled: true }, ANTHROPIC],
@@ -3061,7 +3061,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(all.props.accessibilityState).toMatchObject({ selected: true, checked: true });
   });
 
-  it('caps the provider picker at 100 rows and names the remainder (#7)', async () => {
+  it('caps the provider picker at 100 rows and names the remainder', async () => {
     // Zero-padded names: the picker sorts by display name, so unpadded numbers would interleave
     // ("Provider 101" beside "Provider 10").
     const catalogue = Array.from({ length: 130 }, (_, index) => ({
@@ -3089,7 +3089,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(result.queryByText('Provider 100')).toBeNull();
   });
 
-  it('stale-gates secondary refetches on pull-to-refresh (#8)', async () => {
+  it('stale-gates secondary refetches on pull-to-refresh', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -3109,7 +3109,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(mockedOpenrouter.fetchWorkspaces).not.toHaveBeenCalled();
   });
 
-  it('refuses Load more while a pull-to-refresh is in flight (#10)', async () => {
+  it('refuses Load more while a pull-to-refresh is in flight', async () => {
     let refreshPhase = false;
     let resolveRefresh: (value: unknown) => void = () => {};
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
@@ -3145,7 +3145,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(result.getByText('Load more credentials')).toBeTruthy();
   });
 
-  it('disables Delete on other rows while a toggle is in flight (#11)', async () => {
+  it('disables Delete on other rows while a toggle is in flight', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
     (mockedOpenrouter.updateByokCredential as jest.Mock).mockImplementation(
       () => new Promise(() => {})
@@ -3160,7 +3160,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     );
   });
 
-  it('terminates the restore walk on a fully-duplicate page (#12)', async () => {
+  it('terminates the restore walk on a fully-duplicate page', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -3200,7 +3200,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     }
   });
 
-  it('expands a truncated two-long-id allowlist from the rendered line count (#0)', async () => {
+  it('expands a truncated two-long-id allowlist from the rendered line count', async () => {
     const longA = 'google/gemini-2.5-flash-lite-preview-06-17';
     const longB = 'google/gemini-2.5-flash-preview-06-17-extra-long';
     givenApi({
@@ -3223,7 +3223,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     await waitFor(() => expect(result.getByText('Show less')).toBeTruthy());
   });
 
-  it('focuses the workspace radiogroup on a workspace-required submit (#16)', async () => {
+  it('focuses the workspace radiogroup on a workspace-required submit', async () => {
     const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
     try {
       givenApi({
@@ -3251,7 +3251,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     }
   });
 
-  it('announces the Keep-editing return from the discard confirmation (#17)', async () => {
+  it('announces the Keep-editing return from the discard confirmation', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -3281,7 +3281,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     }
   });
 
-  it('hints why Add is disabled when the secret is simply empty (#18)', async () => {
+  it('hints why Add is disabled when the secret is simply empty', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -3294,7 +3294,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     );
   });
 
-  it('gives the iOS clipboard hint a subject for the sync clause (#5)', async () => {
+  it('gives the iOS clipboard hint a subject for the sync clause', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -3314,7 +3314,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     ).toBeNull();
   });
 
-  it('registers the actual clipboard content for a segment paste (#20)', async () => {
+  it('registers the actual clipboard content for a segment paste', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -3341,7 +3341,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(clipboardMock.setStringAsync).toHaveBeenCalledWith('');
   });
 
-  it('registers the actual clipboard content for a truncated oversized paste (#20)', async () => {
+  it('registers the actual clipboard content for a truncated oversized paste', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -3365,7 +3365,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(clipboardMock.setStringAsync).toHaveBeenCalledWith('');
   });
 
-  it('mounts provider rows with the static chevron, not a font-loaded glyph (#22)', async () => {
+  it('mounts provider rows with the static chevron, not a font-loaded glyph', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -3383,7 +3383,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     expect(chevrons).toBeGreaterThan(0);
   });
 
-  it('keeps provider selection correct after a search narrows the slice (#6)', async () => {
+  it('keeps provider selection correct after a search narrows the slice', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
       fetchProviders: PROVIDER_CATALOGUE,
@@ -3398,7 +3398,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
   });
 
-  it('gates pull-to-refresh inside the server Retry-After wait (#13)', async () => {
+  it('gates pull-to-refresh inside the server Retry-After wait', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
@@ -3425,13 +3425,13 @@ describe('gauntlet round 9 pins (fix-0)', () => {
   });
 });
 
-describe('gauntlet round 9 web pins (fix-0)', () => {
+describe('web: focus host, secret hint and expander state', () => {
   const originalOS = Platform.OS;
   afterEach(() => {
     Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
   });
 
-  it('puts tabIndex -1 on the screen-title focus host (#15)', async () => {
+  it('puts tabIndex -1 on the screen-title focus host', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
     const result = await renderScreen(<ByokScreen />);
@@ -3445,7 +3445,7 @@ describe('gauntlet round 9 web pins (fix-0)', () => {
     expect(found).toBe(true);
   });
 
-  it('discloses the web sessionStorage hash in the secret hint (#21)', async () => {
+  it('discloses the web sessionStorage hash in the secret hint', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
@@ -3461,7 +3461,7 @@ describe('gauntlet round 9 web pins (fix-0)', () => {
     ).toBeTruthy();
   });
 
-  it('spreads aria-expanded on the allowed-models expander (#19)', async () => {
+  it('spreads aria-expanded on the allowed-models expander', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     givenApi({
       fetchByokCredentials: {

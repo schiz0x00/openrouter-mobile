@@ -1581,7 +1581,7 @@ describe('column header', () => {
     );
     // The label's right edge aligns over the figures, not the gutter:
     // it compensates for the chevron lane (16dp chevron + `md` row gap)
-    // the rows' figures stop short of the gutter by (#2).
+    // between the rows' figures and the gutter.
     expect(flatStyleOf(priceHeader).marginEnd).toBe(Spacing.lg + Spacing.md);
   });
 });
