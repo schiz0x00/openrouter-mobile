@@ -1,9 +1,10 @@
 /** @type {import('jest').Config} */
 module.exports = {
   preset: 'jest-expo',
-  // Cap parallelism: the default (cores - 1 = 23 workers here) exhausted RAM+swap
-  // and got earlyoom killing unrelated processes. Override per run with -w if needed.
-  maxWorkers: '25%',
+  // Locally, cap parallelism: the default (cores - 1) on a 24-core machine
+  // exhausted RAM and swap. CI runners have 4 cores and room for all of them;
+  // 25% there would be one worker and a 30-minute run.
+  maxWorkers: process.env.CI ? '100%' : '25%',
   setupFilesAfterEnv: ['<rootDir>/jest.setup.ts'],
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/src/$1',
@@ -34,7 +35,7 @@ module.exports = {
     '!src/**/index.ts',
     '!src/testing/**',
   ],
-  // Coverage ratchet (gauntlet round 3): measured baseline at introduction was
+  // Coverage ratchet: measured baseline at introduction was
   // 86.6 statements / 76.9 branches / 83.5 functions / 89.3 lines, and a
   // re-measurement before wiring enforcement into `validate`
   // (`jest --coverage`, full suite) still read 86.57 / 76.95 / 83.51 / 89.27,
@@ -47,8 +48,8 @@ module.exports = {
   // enforcement lives in the `test:coverage` script, which `validate` runs
   // *instead of* plain `pnpm test` (once, instrumented — the suite is not
   // run twice). `collectCoverage` is deliberately not set here: that would
-  // instrument every watch/dev run. If CI is added later, it must run the
-  // same `test:coverage` command or the ratchet stays decorative there too.
+  // instrument every watch/dev run. CI runs `validate`, so the ratchet holds
+  // there too.
   //
   // The test scripts also pin `TZ=Pacific/Midway` (see `package.json`): the
   // UTC-vs-local date tests require a negative-offset zone to be meaningful,
