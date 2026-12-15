@@ -146,7 +146,7 @@ interface SecureStoreLike {
  * The Keychain service this app writes under. It must be identical on every
  * call: iOS will not return an entry written under a different service.
  */
-const KEYCHAIN_SERVICE = 'ai.openrouter.mobile.credential';
+const KEYCHAIN_SERVICE = 'github.schiz0x00.openrouter.credential';
 
 /**
  * On web there is no secure store, so the credential is held in memory for

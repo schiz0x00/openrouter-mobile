@@ -22,10 +22,8 @@ Three facts put the name at risk:
    cosmetic one: it is the name every legal document in `app-store/` already refers to, so the
    store listing, the privacy policy and the terms all identify the same product. It does **not**
    make the app authorised — only an explicit right to the name does that.
-2. **The package id is `ai.openrouter.mobile`** — reverse-DNS under a domain the publisher does not
-   own. Play ties app identity to that namespace, and a reviewer comparing it to the real brand
-   will notice. Changing it means a new package id, so it can only be done before the first
-   publication.
+2. **The package id is `github.schiz0x00.openrouter`** — reverse-DNS under the publisher's own
+   GitHub namespace, not under `openrouter.ai`, so the app does not claim the brand's domain.
 3. **The app sends `HTTP-Referer: https://openrouter.ai/settings/keys`** as an attribution header
    (`src/lib/api/client.ts`). That is OpenRouter's own public ranking surface, populated by clients
    OpenRouter has not authorised.

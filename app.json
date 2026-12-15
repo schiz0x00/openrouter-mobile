@@ -2,7 +2,7 @@
   "expo": {
     "name": "OpenRouter Mobile",
     "slug": "openrouter-mobile",
-    "scheme": "ai.openrouter.mobile",
+    "scheme": "github.schiz0x00.openrouter",
     "version": "1.0.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
@@ -15,13 +15,13 @@
     },
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "ai.openrouter.mobile",
+      "bundleIdentifier": "github.schiz0x00.openrouter",
       "config": {
         "usesNonExemptEncryption": false
       }
     },
     "android": {
-      "package": "ai.openrouter.mobile",
+      "package": "github.schiz0x00.openrouter",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#03080A"

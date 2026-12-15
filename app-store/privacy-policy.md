@@ -1,7 +1,7 @@
 # Privacy Policy — OpenRouter Mobile
 
 **Last updated:** 15 December 2026
-**Applies to:** OpenRouter Mobile for iOS and Android (bundle id / package `ai.openrouter.mobile`)
+**Applies to:** OpenRouter Mobile for iOS and Android (bundle id / package `github.schiz0x00.openrouter`)
 **Contact:** makan.midyaty@gmail.com
 
 ---

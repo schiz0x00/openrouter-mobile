@@ -13,7 +13,6 @@ Read this alongside:
 - `app-store/play-store-listing.md` — the literal Play listing copy
 - `app-store/play-content-rating.md` — the IARC answers and target audience
 - `app-store/privacy-policy.md`, `app-store/terms-of-service.md` — the documents to publish
-- `docs/PERFORMANCE.md` — the performance pass
 
 **The four compliance documents now tell one story.** They did not during the release pass:
 the Apple label answered "No data collected" while the Play Data safety form answered
@@ -67,9 +66,9 @@ not printed: green is the property, and the command says so itself.)
   Information → General Information. It is *not* the bundle id. `APPLE_TEAM_ID` is on
   developer.apple.com → Membership. These are shell-variable references in `eas.json`, not
   literals, and `.env*` / `*.xcconfig` are gitignored, so nothing secret is in the repo.
-- [ ] **App Store Connect record** for `ai.openrouter.mobile`, created before the first
+- [ ] **App Store Connect record** for `github.schiz0x00.openrouter`, created before the first
       build so `eas submit` has an `ascAppId` to point at.
-- [ ] **Google Play app record** for `ai.openrouter.mobile`, created before the first
+- [ ] **Google Play app record** for `github.schiz0x00.openrouter`, created before the first
       `app-bundle` upload.
 
 ## 2. The domain — the top blocker
@@ -267,16 +266,12 @@ unzip -l <archive>/Products/Applications/OpenRouter.app | grep PrivacyInfo
 
 ### The bundle identifier — decide this *before* the first upload
 
-`app.json` sets `ai.openrouter.mobile` for both platforms. That is reverse-DNS under a
-domain (`openrouter.ai`) the publisher does not own. It is not a violation, and
-third-party clients are legitimate and common — but Play ties app identity to that
-namespace and a reviewer comparing it to the real brand will notice.
+`app.json` sets `github.schiz0x00.openrouter` for both platforms (and as the URL
+scheme): reverse-DNS under the publisher's own GitHub namespace rather than the
+`openrouter.ai` domain the publisher does not own.
 
-**Changing it before the first publication is free. After publication it is impossible**
-without publishing a new app under a new id, with a new listing and a new install
-experience for every existing user. If you do not control `openrouter.ai`, choose an
-identifier you do control now, and change both `ios.bundleIdentifier` and
-`android.package` in `app.json` in the same commit.
+**It cannot change after publication** without publishing a new app under a new id,
+with a new listing and a new install experience for every existing user.
 
 ## 7. Verification that cannot be done from this repository
 
@@ -284,9 +279,8 @@ These are not risks to accept; they are checks that require something this repo 
 have. Do every one of them.
 
 - [ ] **A real iOS device.** VoiceOver, Dynamic Type at the largest size, Reduce Motion on
-      and off, dark and light, and the real Keychain. The automated suite cannot mount a
-      single chart component — `docs/PERFORMANCE.md` §5 explains why, and the charts are
-      the highest-risk render code in the app.
+      and off, dark and light, and the real Keychain. The charts are the highest-risk
+      render code in the app, and gestures on them only prove out on a device.
 - [ ] **A real Android device.** Same list, plus the Keystore-backed
       `WHEN_UNLOCKED_THIS_DEVICE_ONLY` behaviour, and confirmation that the entry really is
       excluded from backup (restore onto a second device and confirm the key is absent).

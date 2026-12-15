@@ -343,7 +343,7 @@ Never prefill it, never ship one, never put it in `expo.extra`.
 
 | Data | Store | Never |
 |---|---|---|
-| API key / Management key (73 bytes) | **`expo-secure-store`**, key `or.credential.v1`, options `{ keychainService: 'ai.openrouter.mobile.v1', keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY }` | Never AsyncStorage, never zustand-persist, never a URL, never `expo.extra`, never `EXPO_PUBLIC_*`, never a log |
+| API key / Management key (73 bytes) | **`expo-secure-store`**, key `or.credential.v1`, options `{ keychainService: 'github.schiz0x00.openrouter.v1', keychainAccessible: WHEN_UNLOCKED_THIS_DEVICE_ONLY }` | Never AsyncStorage, never zustand-persist, never a URL, never `expo.extra`, never `EXPO_PUBLIC_*`, never a log |
 | Key **hash** (`sha256hex`, lowercase), label, tier, `user_id`, `verifiedAt` | AsyncStorage | — |
 | `isSignedIn` boolean | AsyncStorage (zustand persist) | Persist the **boolean**, never the token |
 | Model catalog (458 rows, ~750 KB) | MMKV / AsyncStorage, strip `benchmarks` | — |
@@ -946,7 +946,7 @@ path at once — shipping it is what makes sub-3:1 palette slots legal.
 | **R4** | **No authenticated payload for `/activity`, `/analytics/*`, `/keys` was ever captured.** All examples are from the spec and the cookbook. | **secondary** | Re-validate `/analytics/query` against a real Management key before building the analytics screen. The `date__` vs `created_at__` prefix and the string-counts behaviour both come from prose. |
 | **R5** | **`react-native-svg` `links.details` points at `canonical_slug`, but `fetchModel` in this repo uses the plural route and `id`.** | live-verified conflict | Fix the route to singular `/model/` (§5.5). For endpoints, follow `links.details` verbatim. `[model-catalog §2.6]` |
 | **R6** | **`EndpointStatus` semantics are unpublished.** Enum `[0,-1,-2,-3,-5,-10]`, no legend. | **unverified** | Treat `0` as healthy, render any negative as "degraded". **No user-facing label per code.** `[model-catalog §7.2]` |
-| **R7** | **`/organization/members` auth class conflicts between docs.** `02-auth-keys-oauth §5` and `credits-billing §1` list it as Management-only; `user-statistics §3.11` labels it INFER. | **conflict** | Assume **Management** (the authoritative management-keys route table is the newer, more specific source) and handle 403 as "not available". |
+| **R7** | **`/organization/members` auth class conflicts between docs.** `auth-keys-oauth §5` and `credits-billing §1` list it as Management-only; `user-statistics §3.11` labels it INFER. | **conflict** | Assume **Management** (the authoritative management-keys route table is the newer, more specific source) and handle 403 as "not available". |
 | **R8** | **`/api/v1/keys` page size is undocumented** (guide says "most recent 100", no `limit` param). | **unverified** | Treat 100 as the page size; do not build infinite scroll on it. |
 | **R9** | **OAuth-minted keys have no documented `limit` or `expires_at` default.** The MCP flow shows 7 days / $10; the PKCE guide says nothing. | **unverified** | **Pass `limit`, `usage_limit_type`, and `expires_at` on the `/auth` URL** — they are documented optional params and are the only server-enforced cap available without a Management key. |
 | **R10** | **"Connect" may be OpenRouter's first-party partner-key mechanism and would change the credential design.** Referenced exactly once; `/docs/connect` and four variants all 404. | **unverified** | **Ask OpenRouter.** This is the single highest-value open question for the product. `[credential-security §1.3, §12]` |

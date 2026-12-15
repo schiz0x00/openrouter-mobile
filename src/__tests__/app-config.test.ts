@@ -30,7 +30,7 @@ test('blockedPermissions has no duplicates', () => {
 
 // Bundle-scoped scheme (not bare `openrouter://`, which any app could claim).
 test('deep-link scheme is the bundle-scoped id, not the bare brand name', () => {
-  expect(appConfig.expo.scheme).toBe('ai.openrouter.mobile');
+  expect(appConfig.expo.scheme).toBe('github.schiz0x00.openrouter');
   expect(appConfig.expo.scheme).toBe(appConfig.expo.ios.bundleIdentifier);
   expect(appConfig.expo.scheme).toBe(appConfig.expo.android.package);
 });

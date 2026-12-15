@@ -1,6 +1,6 @@
 # App Privacy (Privacy Nutrition Label) — exact App Store Connect answers
 
-**App:** OpenRouter Mobile · **Bundle id:** `ai.openrouter.mobile` · **Date prepared:** 28 September 2026 (network and Android-manifest evidence re-verified 13 December 2026)
+**App:** OpenRouter Mobile · **Bundle id:** `github.schiz0x00.openrouter` · **Date prepared:** 28 September 2026 (network and Android-manifest evidence re-verified 13 December 2026)
 
 This file is the literal set of answers to enter in **App Store Connect → App Privacy**.
 It is a legal declaration. Every answer below is traceable to a specific fact in the
