@@ -538,51 +538,27 @@ describe('auth-failure credential probe', () => {
 });
 
 describe('web foreground sweep, capture protection and deferred restore', () => {
-  it('classifies every route showing account money for native capture protection', () => {
-    const layout = require('../_layout') as typeof import('../_layout');
-    // Every route rendering a money figure or third-party emails (Members).
-    expect(layout.isScreenCaptureProtectedPath('/')).toBe(true);
-    expect(layout.isScreenCaptureProtectedPath('/usage')).toBe(true);
-    expect(layout.isScreenCaptureProtectedPath('/activity')).toBe(true);
-    expect(layout.isScreenCaptureProtectedPath('/keys')).toBe(true);
-    expect(layout.isScreenCaptureProtectedPath('/key/abc123')).toBe(true);
-    expect(layout.isScreenCaptureProtectedPath('/members')).toBe(true);
-    expect(layout.isScreenCaptureProtectedPath('/workspaces')).toBe(true);
-    // Dollar caps, masked credential snippets, and per-request cost.
-    expect(layout.isScreenCaptureProtectedPath('/guardrails')).toBe(true);
-    expect(layout.isScreenCaptureProtectedPath('/byok')).toBe(true);
-    expect(layout.isScreenCaptureProtectedPath('/generation/abc')).toBe(true);
-    // Public catalog, reveal-only surfaces, Settings, near-miss prefixes.
-    expect(layout.isScreenCaptureProtectedPath('/settings')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath('/guardrails-export')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath('/models')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath('/model/openai/gpt-5')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath('/keys-export')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath('/key')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath('/connect')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath('/generation')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath('/generation-export')).toBe(false);
-    expect(layout.isScreenCaptureProtectedPath(null)).toBe(false);
-  });
-
-  it('engages FLAG_SECURE on a protected route and not on an unprotected one', async () => {
+  it('never blocks screenshots at the root, on money routes or anywhere else', async () => {
+    // Account figures are the user's own; only raw-secret surfaces (key
+    // reveal, connect, BYOK) and generation content take a capture hold.
     const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
     const enable = ScreenCapture.enableAppSwitcherProtectionAsync as jest.Mock;
-    prevent.mockClear();
-    enable.mockClear();
-    setRootPathname('/usage');
-    await renderRoot();
-    expect(prevent).toHaveBeenCalledTimes(1);
-    // The iOS recents blur rides the same first hold.
-    expect(enable).toHaveBeenCalledTimes(1);
-
-    prevent.mockClear();
-    enable.mockClear();
-    setRootPathname('/models');
-    await renderRoot();
-    expect(prevent).not.toHaveBeenCalled();
-    expect(enable).not.toHaveBeenCalled();
-    setRootPathname('/');
+    try {
+      for (const path of ['/', '/usage', '/keys', '/members', '/byok', '/key/abc123']) {
+        prevent.mockClear();
+        enable.mockClear();
+        setRootPathname(path);
+        await renderRoot();
+        await act(async () => {
+          await Promise.resolve();
+        });
+        expect(prevent).not.toHaveBeenCalled();
+        expect(enable).not.toHaveBeenCalled();
+        expect(testIdCount('capture-protection-unavailable')).toBe(0);
+      }
+    } finally {
+      setRootPathname('/');
+    }
   });
 
   it('starts the catalog restore on mount with no outer InteractionManager deferral', async () => {
@@ -674,131 +650,6 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
       platform.OS = originalOS;
       verifySpy.mockRestore();
       // Stubs stay installed: effect cleanups reach them at unmount.
-    }
-  });
-
-  it('announces capture failure in neutral screen wording, never as a balance or figure claim', async () => {
-    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
-    const announceSpy = spyOnAnnounce();
-    prevent.mockClear();
-    prevent.mockImplementationOnce(async () => {
-      throw new Error('capture unavailable');
-    });
-    setRootPathname('/usage');
-    try {
-      await renderRoot();
-      await waitFor(() =>
-        expect(announceSpy).toHaveBeenCalledWith(
-          'Screen-capture protection is unavailable, so this screen can be captured.'
-        )
-      );
-      // The sentence is also rendered for sighted users.
-      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBeGreaterThan(0));
-      expect(
-        screen.getAllByText(
-          'Screen-capture protection is unavailable, so this screen can be captured.'
-        ).length
-      ).toBeGreaterThan(0);
-      // Neither "balances" nor "figures" fits every protected screen.
-      expect(announceSpy).not.toHaveBeenCalledWith(
-        'Screen-capture protection is unavailable, so balances on this screen can be captured.'
-      );
-      expect(announceSpy).not.toHaveBeenCalledWith(
-        'Screen-capture protection is unavailable, so figures on this screen can be captured.'
-      );
-    } finally {
-      announceSpy.mockRestore();
-      prevent.mockImplementation(async () => undefined);
-      setRootPathname('/');
-    }
-  });
-
-  it('warns when iOS blocks screenshots but the app-switcher thumbnail is uncovered', async () => {
-    const enable = ScreenCapture.enableAppSwitcherProtectionAsync as jest.Mock;
-    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
-    const announceSpy = spyOnAnnounce();
-    prevent.mockClear();
-    enable.mockClear();
-    enable.mockImplementationOnce(async () => {
-      throw new Error('app-switcher protection unavailable');
-    });
-    // Members: the recents thumbnail is a roster of third-party emails.
-    setRootPathname('/members');
-    try {
-      await renderRoot();
-      await waitFor(() =>
-        expect(announceSpy).toHaveBeenCalledWith(
-          'Screen-capture protection is unavailable, so this screen can be captured.'
-        )
-      );
-      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBeGreaterThan(0));
-      // Stack route: banner below the native header, not over its title.
-      const banner = screen.getAllByTestId('capture-protection-unavailable')[0];
-      expect(banner?.props.style.top).toBe(44 + themes.light.spacing.sm);
-    } finally {
-      announceSpy.mockRestore();
-      enable.mockImplementation(async () => undefined);
-      prevent.mockImplementation(async () => undefined);
-      setRootPathname('/');
-    }
-  });
-
-  it('retries a failed engage once per protected entry and clears only on success', async () => {
-    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
-    const announceSpy = spyOnAnnounce();
-    prevent.mockClear();
-    prevent
-      .mockImplementationOnce(async () => {
-        throw new Error('capture unavailable');
-      })
-      .mockImplementation(async () => undefined);
-    const RootLayout = require('../_layout') as typeof import('../_layout');
-    function Harness() {
-      return <RootLayout.default />;
-    }
-    setRootPathname('/');
-    const view = await render(<Harness />);
-    try {
-      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBeGreaterThan(0));
-      // Tab route: banner below the inset plus the small gap.
-      const banner = screen.getAllByTestId('capture-protection-unavailable')[0];
-      expect(banner?.props.style.top).toBe(themes.light.spacing.sm);
-      expect(prevent.mock.calls.length).toBe(1);
-
-      // A protected→protected move is a new entry: the engage retries there.
-      setRootPathname('/usage');
-      await view.rerender(<Harness />);
-      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBe(0));
-      expect(prevent.mock.calls.length).toBe(2);
-    } finally {
-      announceSpy.mockRestore();
-      prevent.mockImplementation(async () => undefined);
-      setRootPathname('/');
-    }
-  });
-
-  it('retries a failed engage once after a bounded backoff while still protected', async () => {
-    const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
-    const announceSpy = spyOnAnnounce();
-    prevent.mockClear();
-    prevent
-      .mockImplementationOnce(async () => {
-        throw new Error('capture unavailable');
-      })
-      .mockImplementation(async () => undefined);
-    setRootPathname('/usage');
-    try {
-      await renderRoot();
-      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBeGreaterThan(0));
-      // No navigation: the backoff retry clears the warning on success.
-      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBe(0), {
-        timeout: 4000,
-      });
-      expect(prevent.mock.calls.length).toBeGreaterThanOrEqual(2);
-    } finally {
-      announceSpy.mockRestore();
-      prevent.mockImplementation(async () => undefined);
-      setRootPathname('/');
     }
   });
 
@@ -991,9 +842,8 @@ describe('shared ref-counted screen-capture guard', () => {
     }
   });
 
-  it('keeps money-route protection when a stacked secret surface unmounts', async () => {
-    // Root hold under a reveal hold; toggled by rerender (a manual unmount
-    // mid-suite poisons later renders in this file).
+  it('lets a reveal surface on a money route hold protection alone, released when it closes', async () => {
+    // Toggled by rerender (a manual unmount mid-suite poisons later renders in this file).
     const RootLayout = require('../_layout') as typeof import('../_layout');
     function StackedHarness({ probeOn }: { probeOn: boolean }) {
       return (
@@ -1005,62 +855,18 @@ describe('shared ref-counted screen-capture guard', () => {
     }
     setRootPathname('/usage');
     const view = await render(<StackedHarness probeOn={false} />);
-    await waitFor(() => expect(prevent).toHaveBeenCalledTimes(1));
-    expect(enable).toHaveBeenCalledTimes(1);
+    await flushTicks();
+    // The money route itself takes no hold.
+    expect(prevent).not.toHaveBeenCalled();
 
     await view.rerender(<StackedHarness probeOn />);
-    await flushTicks();
-    // The stacked hold joins the flight — no second platform call.
-    expect(prevent).toHaveBeenCalledTimes(1);
-    expect(enable).toHaveBeenCalledTimes(1);
-
-    // The reveal surface leaving must not clear flags under the root hold.
-    await view.rerender(<StackedHarness probeOn={false} />);
-    await flushTicks();
-    expect(allow).not.toHaveBeenCalled();
-    expect(disable).not.toHaveBeenCalled();
-
-    // Leaving the protected set releases the last hold.
-    setRootPathname('/models');
-    await view.rerender(<StackedHarness probeOn={false} />);
-    await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
-    expect(disable).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps one hold across protected→protected switches — no release/re-acquire window', async () => {
-    // The effect keys on protected-ness, so route hops must not release.
-    const RootLayout = require('../_layout') as typeof import('../_layout');
-    function Harness() {
-      return <RootLayout.default />;
-    }
-    setRootPathname('/');
-    const view = await render(<Harness />);
     await waitFor(() => expect(prevent).toHaveBeenCalledTimes(1));
     expect(enable).toHaveBeenCalledTimes(1);
 
-    setRootPathname('/usage');
-    await view.rerender(<Harness />);
-    await flushTicks();
-    expect(prevent).toHaveBeenCalledTimes(1);
-    expect(enable).toHaveBeenCalledTimes(1);
-    expect(allow).not.toHaveBeenCalled();
-    expect(disable).not.toHaveBeenCalled();
-
-    setRootPathname('/keys');
-    await view.rerender(<Harness />);
-    await flushTicks();
-    expect(prevent).toHaveBeenCalledTimes(1);
-    expect(enable).toHaveBeenCalledTimes(1);
-    expect(allow).not.toHaveBeenCalled();
-
-    // Only leaving the protected set releases the hold.
-    setRootPathname('/models');
-    await view.rerender(<Harness />);
+    await view.rerender(<StackedHarness probeOn={false} />);
     await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
     expect(disable).toHaveBeenCalledTimes(1);
-    setRootPathname('/');
   });
-
   it('hands a joiner its release only after the in-flight engage lands', async () => {
     const gate = deferred();
     prevent.mockImplementation(() => gate.promise);

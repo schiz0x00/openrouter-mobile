@@ -985,12 +985,11 @@ export default function ModelsScreen() {
             <Text variant="overline" tone="tertiary" style={styles.columnHeaderModel}>
               Model
             </Text>
-            <View style={[styles.columnHeaderPrice, { width: priceColumnWidth }]}>
-              <Text variant="overline" tone="tertiary" tabular>
-                In · per 1M
-              </Text>
-              <Text variant="overline" tone="tertiary" tabular>
-                Out
+            {/* Rows label their own In/Out lines; the header states the unit
+                once, on one line, right-aligned over the figures. */}
+            <View style={[styles.columnHeaderPrice, { minWidth: priceColumnWidth }]}>
+              <Text variant="overline" tone="tertiary" numberOfLines={1}>
+                Per 1M tokens
               </Text>
             </View>
           </View>
@@ -1771,7 +1770,9 @@ const styles = StyleSheet.create({
     paddingBottom: Spacing.md,
     gap: Spacing.md,
   },
-  controlsRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, alignItems: 'center' },
+  // Stacked: the four sort chips get the full width (one line at default type,
+  // wrapping only at large type) and Free only sits on its own line beneath.
+  controlsRow: { gap: Spacing.sm, alignItems: 'flex-start' },
   header: {
     paddingHorizontal: Spacing.lg,
     paddingTop: Spacing.sm,
@@ -1812,7 +1813,7 @@ const styles = StyleSheet.create({
   skeletonChevron: { width: 16, height: 16, flexShrink: 0 },
   // The chevron's optical first-line offset, matching `logoOffset`.
   chevronOffset: { marginTop: Spacing.xxs },
-  sortRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, flexGrow: 1, flexShrink: 1 },
+  sortRow: { flexDirection: 'row', flexWrap: 'wrap', gap: Spacing.sm, alignSelf: 'stretch' },
   sortPill: { minHeight: 44, justifyContent: 'center', paddingHorizontal: Spacing.md },
   sortPillSelected: { fontWeight: '700' },
   footer: {

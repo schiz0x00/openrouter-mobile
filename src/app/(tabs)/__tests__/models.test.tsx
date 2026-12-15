@@ -1477,6 +1477,32 @@ describe('pill treatment and wrapping', () => {
     expect(flatStyleOf(group).flexWrap).toBe('wrap');
     expect(result.getByLabelText('Newest')).toBeTruthy();
   });
+
+  it('stacks Free only beneath a full-width sort row instead of sharing its line', async () => {
+    const result = await renderCatalog();
+
+    const group = result.getByLabelText('Sort models');
+    // Full width, so all four sort chips share one line at default type.
+    expect(flatStyleOf(group).alignSelf).toBe('stretch');
+    const controls = group.parent;
+    expect(controls).toBeTruthy();
+    // Column (no row direction), left-aligned: Free only no longer floats
+    // vertically centred against two wrapped lines of sort chips.
+    expect(flatStyleOf(controls!).flexDirection).toBeUndefined();
+    expect(flatStyleOf(controls!).alignItems).toBe('flex-start');
+  });
+
+  it('states the price unit once, on one line, in the column header', async () => {
+    const result = await renderCatalog();
+
+    const header = await result.findByTestId('models-column-header', {
+      includeHiddenElements: true,
+    });
+    const unit = result.getByText('Per 1M tokens', { includeHiddenElements: true });
+    expect(unit.props.numberOfLines).toBe(1);
+    expect(header).toBeTruthy();
+    expect(result.queryByText('In · per 1M', { includeHiddenElements: true })).toBeNull();
+  });
 });
 
 describe('web keyboard support for sort radios and the free-only checkbox', () => {
@@ -1547,9 +1573,10 @@ describe('column header', () => {
 
     const header = result.getByTestId('models-column-header', { includeHiddenElements: true });
     expect(header.props.accessibilityElementsHidden).toBe(true);
-    expect(result.getByText('In · per 1M', { includeHiddenElements: true })).toBeTruthy();
+    expect(result.getByText('Per 1M tokens', { includeHiddenElements: true })).toBeTruthy();
     const priceHeader = header.children[1] as unknown as { props: Record<string, unknown> };
-    expect(flatStyleOf(priceHeader).width).toBe(
+    // At least the figures' column width; the one-line label may run left of it.
+    expect(flatStyleOf(priceHeader).minWidth).toBe(
       priceColumnWidthForFontScale(PixelRatio.getFontScale())
     );
     // The label's right edge aligns over the figures, not the gutter:

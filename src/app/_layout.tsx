@@ -31,14 +31,10 @@ import {
   useColorScheme,
 } from 'react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { isApiError, shouldRetryQuery } from '../lib/api/errors';
-import {
-  acquireScreenCaptureProtection,
-  captureProtectionGaps,
-  useScreenCaptureProtection,
-} from '../lib/screenCapture';
+import { acquireScreenCaptureProtection, useScreenCaptureProtection } from '../lib/screenCapture';
 import { subscribeWipeGeneration } from '../lib/storage/clearAll';
 import { clearIfExpired, scheduleStoredComparatorSweep } from '../lib/storage/clipboardSecret';
 import {
@@ -307,32 +303,6 @@ export function createQueryClient(): QueryClient {
   });
 }
 
-/**
- * Routes showing account money (balances, spend, caps), masked BYOK
- * snippets, or other people's emails (Members) get native capture
- * protection, engaged at the root via `lib/screenCapture`. The public
- * catalog and Settings (masked label only, no figures) stay exempt.
- */
-const CAPTURE_PROTECTED_PATHS = new Set([
-  '/',
-  '/usage',
-  '/activity',
-  '/keys',
-  '/members',
-  '/workspaces',
-  '/guardrails',
-  '/byok',
-]);
-
-export function isScreenCaptureProtectedPath(pathname: string | null): boolean {
-  if (pathname === null) return false;
-  return (
-    CAPTURE_PROTECTED_PATHS.has(pathname) ||
-    pathname.startsWith('/key/') ||
-    pathname.startsWith('/generation/')
-  );
-}
-
 /** Tab-route titles; also the `onTabRoute` set in `RootNavigator`. */
 const TAB_TITLES = new Map([
   ['/', 'Overview'],
@@ -594,7 +564,6 @@ export function ErrorBoundary({ retry }: { error: Error; retry: () => Promise<vo
 
 function RootNavigator() {
   const theme = useTheme();
-  const insets = useSafeAreaInsets();
   // Seed from the current visibility so a tab loading hidden (or the app
   // starting backgrounded) starts covered instead of waiting for a
   // transition event that may never fire.
@@ -619,90 +588,12 @@ function RootNavigator() {
   const hydrateAppVisibility = useAppVisibilityStore((s) => s.hydrate);
   useForegroundVerification();
 
-  // Capture protection on money-bearing routes, held via the shared
-  // ref-counted guard. Keyed on protected-ness (not pathname) so a
-  // protected→protected switch never releases/re-acquires mid-transition.
+  // Screenshots stay allowed app-wide: account figures are the user's own,
+  // and blocking them broke sharing and store screenshots. Capture
+  // protection is held only by the surfaces showing a raw secret (the
+  // key reveal sheet, connect's reveal, BYOK's reveal) and generation
+  // content, each via the shared guard in `lib/screenCapture`.
   const pathname = usePathname();
-  const captureProtected = isScreenCaptureProtectedPath(pathname);
-  // Banner offset: below the inset on tab routes (no stack header); below
-  // the native header (56dp Android / 44pt iOS defaults) on stack routes.
-  const onTabRoute = pathname !== null && TAB_TITLES.has(pathname);
-  const stackHeaderContentHeight = Platform.OS === 'android' ? 56 : 44;
-  const [captureUnavailable, setCaptureUnavailable] = useState(false);
-  // Clear a stale warning during render when leaving the protected set.
-  const [prevCaptureProtected, setPrevCaptureProtected] = useState(captureProtected);
-  if (prevCaptureProtected !== captureProtected) {
-    setPrevCaptureProtected(captureProtected);
-    if (!captureProtected) setCaptureUnavailable(false);
-  }
-  // The hold survives protected→protected switches; released only when
-  // leaving the set or on unmount (never in the pathname-keyed cleanup).
-  const captureHoldRef = useRef<(() => void) | null>(null);
-  useEffect(() => {
-    if (!captureProtected) {
-      captureHoldRef.current?.();
-      captureHoldRef.current = null;
-      return;
-    }
-    // A standing hold (incl. an iOS partial-gap one) carries across.
-    if (captureHoldRef.current !== null) return;
-    let cancelled = false;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    let announced = false;
-    const markUnavailable = () => {
-      setCaptureUnavailable(true);
-      if (!announced) {
-        announced = true;
-        announce('Screen-capture protection is unavailable, so this screen can be captured.');
-      }
-    };
-    const attempt = (isBackoffRetry: boolean): void => {
-      setCaptureUnavailable(false);
-      void acquireScreenCaptureProtection()
-        .then((rel) => {
-          if (cancelled) {
-            rel();
-            return;
-          }
-          captureHoldRef.current = rel;
-          if (Platform.OS === 'web') {
-            setCaptureUnavailable(false);
-            return;
-          }
-          // A resolve isn't full protection (iOS can leave the recents
-          // thumbnail uncovered); consult the gaps before clearing.
-          const gaps = captureProtectionGaps();
-          if (!gaps.screenshotBlocked || !gaps.appSwitcherBlocked) {
-            markUnavailable();
-          } else {
-            setCaptureUnavailable(false);
-          }
-        })
-        .catch(() => {
-          if (cancelled) return;
-          markUnavailable();
-          // One bounded backoff retry for a transient cold-start rejection.
-          if (!isBackoffRetry) {
-            retryTimer = setTimeout(() => {
-              if (!cancelled) attempt(true);
-            }, 1500);
-          }
-        });
-    };
-    attempt(false);
-    return () => {
-      cancelled = true;
-      if (retryTimer !== undefined) clearTimeout(retryTimer);
-      // No release here: cleanup also runs on protected→protected switches.
-    };
-  }, [captureProtected, pathname]);
-  useEffect(
-    () => () => {
-      captureHoldRef.current?.();
-      captureHoldRef.current = null;
-    },
-    []
-  );
 
   useEffect(() => {
     void SplashScreen.hideAsync().catch(() => {});
@@ -837,38 +728,6 @@ function RootNavigator() {
         <Stack.Screen name="guardrails" options={GUARDRAILS_SCREEN_OPTIONS} />
         <Stack.Screen name="+not-found" options={{ title: '' }} />
       </Stack>
-      {/* Visible half of a capture-protection failure; pointer-transparent. */}
-      {captureProtected && captureUnavailable ? (
-        <View
-          testID="capture-protection-unavailable"
-          pointerEvents="none"
-          style={{
-            position: 'absolute',
-            top: insets.top + (onTabRoute ? 0 : stackHeaderContentHeight) + theme.spacing.sm,
-            left: theme.spacing.lg,
-            right: theme.spacing.lg,
-            backgroundColor: theme.colors.warningSubtle,
-            borderColor: theme.colors.warning,
-            borderWidth: theme.hairline,
-            borderRadius: theme.radius.md,
-            paddingHorizontal: theme.spacing.md,
-            paddingVertical: theme.spacing.sm,
-            zIndex: 10,
-          }}
-        >
-          <Text
-            style={{
-              color: theme.colors.text,
-              fontSize: theme.type.captionStrong.fontSize,
-              lineHeight: theme.type.captionStrong.lineHeight,
-              fontWeight: theme.type.captionStrong.fontWeight,
-              textAlign: 'center',
-            }}
-          >
-            Screen-capture protection is unavailable, so this screen can be captured.
-          </Text>
-        </View>
-      ) : null}
       {/* iOS focus target for the connected → invalid transition; no
           `header` role (the screens' own headline is the one heading). */}
       {Platform.OS === 'ios' && credentialStatus === 'invalid' ? (
