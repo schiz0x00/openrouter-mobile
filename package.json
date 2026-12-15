@@ -68,5 +68,12 @@
     "prettier": "^3.9.9",
     "test-renderer": "^1.3.0",
     "typescript": "~6.0.3"
+  },
+  "expo": {
+    "autolinking": {
+      "buildFromSource": [
+        "expo-clipboard"
+      ]
+    }
   }
 }
