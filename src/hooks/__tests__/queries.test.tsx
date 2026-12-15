@@ -1,11 +1,4 @@
-/**
- * Focus-gated polling, rolling now-buckets, and the single-call Overview
- * bundle (`useOverviewAnalytics`) — the query-core behaviours that keep a
- * five-mount NativeTabs session from polling every blurred tab forever.
- *
- * Focus is controllable because this file mocks `expo-router`'s
- * `useIsFocused`, the only router dependency of the hooks under test.
- */
+/** Behaviour pins for `src/hooks/queries.ts`. */
 
 import { QueryClient, QueryClientProvider, focusManager } from '@tanstack/react-query';
 import { act, renderHook } from '@testing-library/react-native';
@@ -31,8 +24,6 @@ import {
   useOverviewAnalytics,
   queryKeys,
   useGuardrailAssignmentCounts,
-  useProviderIcons,
-  useProviderIconsUpdatedAt,
   useProviderIconsWithMeta,
   useTabFocused,
   useUpdateByokCredential,
@@ -362,12 +353,14 @@ describe('useNowBucket', () => {
   });
 });
 
-describe('useProviderIconsUpdatedAt', () => {
-  it('shares the icons read with useProviderIcons and stamps an identical-payload refetch', async () => {
+describe('useProviderIconsWithMeta stamp', () => {
+  it('shares one read across observers and stamps an identical-payload refetch', async () => {
     mockedOpenrouter.fetchProviderIcons.mockResolvedValue([] as never);
     const client = makeClient();
-    const icons = await renderHook(() => useProviderIcons(), { wrapper: wrapper(client) });
-    const stamp = await renderHook(() => useProviderIconsUpdatedAt(), {
+    const first = await renderHook(() => useProviderIconsWithMeta(), {
+      wrapper: wrapper(client),
+    });
+    const second = await renderHook(() => useProviderIconsWithMeta(), {
       wrapper: wrapper(client),
     });
     await act(async () => {
@@ -375,20 +368,20 @@ describe('useProviderIconsUpdatedAt', () => {
     });
     // One deduped read for both observers.
     expect(mockedOpenrouter.fetchProviderIcons).toHaveBeenCalledTimes(1);
-    expect(icons.result.current).toEqual({});
-    const firstStamp = stamp.result.current;
+    expect(first.result.current.icons).toEqual({});
+    const firstStamp = first.result.current.dataUpdatedAt;
     expect(firstStamp).toBeGreaterThan(0);
 
-    // A refetch returning the identical payload keeps the same (empty) map
-    // under structural sharing — only the stamp can say it succeeded.
+    // Identical payload keeps the same map under structural sharing —
+    // only the stamp can say the refetch succeeded.
     await act(async () => {
       jest.advanceTimersByTime(5_000);
       await client.invalidateQueries({ queryKey: queryKeys.providerIcons() });
       await jest.advanceTimersByTimeAsync(0);
     });
     expect(mockedOpenrouter.fetchProviderIcons).toHaveBeenCalledTimes(2);
-    expect(icons.result.current).toEqual({});
-    expect(stamp.result.current).toBeGreaterThan(firstStamp);
+    expect(first.result.current.icons).toEqual({});
+    expect(second.result.current.dataUpdatedAt).toBeGreaterThan(firstStamp);
     client.clear();
   });
 });

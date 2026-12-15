@@ -1,27 +1,6 @@
-/**
- * fix-16 lane pins for `src/hooks/queries.ts`:
- *
- *  - polling intervals gate on focused *and* app-active, and pause inside
- *    a `Retry-After` window (one scheduled refetch at the deadline);
- *  - the three create POSTs are exempt from the credential-write guard
- *    (no signal threaded; a verdict flip cannot strand a committed
- *    response), a `cancelled` create classifies as ambiguous, and
- *    `useCreateApiKey` carries no dead `onCreated` option;
- *  - hash-less key records patch the per-hash entry unconditionally and
- *    settle the list with a normal refetch (never matched by hash);
- *  - the optimistic assignment transforms are Set-based and preserve the
- *    duplicate-id behaviour of the nested-scan forms;
- *  - the walk/budget queries use a shared 5-minute stale window;
- *  - the public catalog/detail/icon queries refetch on same-tab
- *    foreground/reconnect when focused (and never when blurred).
- */
+/** Behaviour pins for `src/hooks/queries.ts`. */
 
-import {
-  QueryClient,
-  QueryClientProvider,
-  focusManager,
-  onlineManager,
-} from '@tanstack/react-query';
+import { QueryClient, focusManager, onlineManager } from '@tanstack/react-query';
 import { act, renderHook } from '@testing-library/react-native';
 import { AppState } from 'react-native';
 import React from 'react';
@@ -51,59 +30,24 @@ import {
   useGuardrailAssignments,
   useModel,
   useModels,
-  useProviderIcons,
+  useProviderIconsWithMeta,
   useUpdateApiKey,
   useWorkspaceBudgetsWithEpoch,
 } from '../queries';
+import {
+  closeTrackedClients,
+  flush,
+  invalidateCallsWith,
+  makeClient,
+  optionsOf,
+  wrapper,
+} from './queriesHarness';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
 const mockedOpenrouter = openrouter as jest.Mocked<typeof openrouter>;
 
 const EPOCH = 61;
-
-function wrapper(client: QueryClient) {
-  return function Wrapper({ children }: { children: React.ReactNode }) {
-    return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-  };
-}
-
-const openClients: QueryClient[] = [];
-
-function makeClient(): QueryClient {
-  const client = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false, gcTime: 30 * 60_000 },
-      mutations: { retry: false, gcTime: 60_000 },
-    },
-  });
-  openClients.push(client);
-  return client;
-}
-
-async function flush(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-}
-
-function invalidateCallsWith(client: QueryClient, key: readonly unknown[]) {
-  const spy = client.invalidateQueries as unknown as jest.Mock;
-  return spy.mock.calls.filter((call) => JSON.stringify(call[0]?.queryKey) === JSON.stringify(key));
-}
-
-function optionsOf(client: QueryClient, key: readonly unknown[]) {
-  return client
-    .getQueryCache()
-    .getAll()
-    .find((q) => JSON.stringify(q.queryKey) === JSON.stringify(key))?.options as
-    | {
-        staleTime?: number;
-        refetchOnWindowFocus?: unknown;
-        refetchOnReconnect?: unknown;
-      }
-    | undefined;
-}
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -114,11 +58,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  while (openClients.length > 0) {
-    const client = openClients.pop();
-    client?.clear();
-    client?.unmount();
-  }
+  closeTrackedClients();
   focusManager.setFocused(true);
   onlineManager.setOnline(true);
   jest.useRealTimers();
@@ -126,7 +66,7 @@ afterEach(() => {
 
 /* ------------------------------------------- app-active polling gate -- */
 
-describe('polling gates on app-active (#0)', () => {
+describe('polling gates on app-active', () => {
   const originalState = AppState.currentState;
 
   function setNativeState(state: string | null) {
@@ -279,7 +219,7 @@ describe('create POSTs exempt from the credential-write guard (#1, #7)', () => {
 
 /* ------------------------------------------- hash-less cache writes -- */
 
-describe('hash-less key records (#2)', () => {
+describe('hash-less key records', () => {
   const listKey = queryKeys.apiKeys('management', EPOCH);
   const oneKey = queryKeys.apiKey('routehash', 'management', EPOCH);
   const hashLess = { hash: null, name: 'Old name' };
@@ -401,7 +341,7 @@ describe('hash-less key records (#2)', () => {
 
 /* ------------------------------------------ assignment transforms -- */
 
-describe('optimistic assignment transforms (#3)', () => {
+describe('optimistic assignment transforms', () => {
   it('addKeys preserves duplicate-id behaviour against the original rows', () => {
     const list = {
       data: [{ key_hash: 'a' }],
@@ -448,7 +388,7 @@ describe('optimistic assignment transforms (#3)', () => {
 
 /* ------------------------------------------- walk stale windows -- */
 
-describe('walk/budget stale windows (#4)', () => {
+describe('walk/budget stale windows', () => {
   it('counts, per-guardrail assignments and budgets all carry the shared 5-minute staleTime', async () => {
     mockedOpenrouter.fetchAllKeyAssignments.mockResolvedValue({ data: [] } as never);
     mockedOpenrouter.fetchAllMemberAssignments.mockResolvedValue({ data: [] } as never);
@@ -546,8 +486,8 @@ describe('walk/budget stale windows (#4)', () => {
 
 /* --------------------------------------------- public focus optics -- */
 
-describe('public catalog focus/reconnect (#6)', () => {
-  it('useModels/useProviderIcons/useModel gate both policies on focus', async () => {
+describe('public catalog focus/reconnect', () => {
+  it('useModels/useProviderIconsWithMeta/useModel gate both policies on focus', async () => {
     mockedOpenrouter.fetchModels.mockResolvedValue([] as never);
     mockedOpenrouter.fetchProviderIcons.mockResolvedValue([] as never);
     mockedOpenrouter.fetchModel.mockResolvedValue({ id: 'm_1' } as never);
@@ -562,7 +502,7 @@ describe('public catalog focus/reconnect (#6)', () => {
       },
       {
         key: queryKeys.providerIcons(),
-        render: (c) => renderHook(() => useProviderIcons(), { wrapper: wrapper(c) }),
+        render: (c) => renderHook(() => useProviderIconsWithMeta(), { wrapper: wrapper(c) }),
       },
       {
         key: queryKeys.model('m_1'),

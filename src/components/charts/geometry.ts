@@ -1,13 +1,6 @@
 /**
- * Chart geometry.
- *
- * Pure maths, no rendering. Kept separate from the components so the scale
- * maths — which is where chart bugs actually live — can be unit-tested without
- * mounting anything.
- *
- * Every export here is used by a chart. Axis *label* formatting deliberately
- * does not live in this file: it belongs to `src/lib/format`, and a second
- * formatter is how the same figure comes to render two ways on one screen.
+ * Chart geometry: pure maths, no rendering, unit-testable without mounting.
+ * Axis label formatting lives in `src/lib/format`, not here.
  */
 
 export interface Point {
@@ -23,14 +16,9 @@ export interface Scale {
 }
 
 /**
- * A "nice" axis: the tick step is rounded to 1/2/5 × 10^n so labels read
- * 0, 25, 50 rather than 0, 23.7, 47.3, which is what a naive
- * `max / 4` produces and why so many hand-rolled charts look amateur.
- */
-/**
- * The "nice" step for a span: 1/2/5 × 10^n nearest above the raw step.
- * Single-sourced here so `niceTicks` and `domainMaxFor` can never disagree
- * about where the axis grid falls.
+ * The "nice" step for a span: 1/2/5 × 10^n nearest above the raw step, so
+ * labels read 0, 25, 50 rather than 0, 23.7, 47.3. Single-sourced so
+ * `niceTicks` and the domain helpers agree on the grid.
  */
 function niceStep(span: number, targetCount: number): number {
   const rawStep = span / Math.max(1, targetCount);
@@ -40,26 +28,17 @@ function niceStep(span: number, targetCount: number): number {
 }
 
 /**
- * The axis ceiling for a data max: extended up to the top nice tick, so the
- * peak sits *below* the highest labelled gridline instead of above it.
- * (`niceTicks(0, 1.2)` stops at 1.0; the domain must reach 1.5 for the
- * $1.20 peak to be readable against the scale.) A non-positive or non-finite
- * max has no scale to extend and falls back to 1 — callers gate tick labels
- * on `hasData`, so the fallback never invents a labelled range.
+ * Axis ceiling: extended to the top nice tick so the peak sits below the
+ * highest gridline. Non-positive/non-finite max falls back to 1.
  */
 export function domainMaxFor(max: number, targetCount = 4): number {
   if (!Number.isFinite(max) || max <= 0) return 1;
   const step = niceStep(max, targetCount);
   if (!Number.isFinite(step) || step <= 0) return max;
   const extended = Math.ceil(max / step) * step;
-  // Near MAX_VALUE the extension itself overflows to Infinity
-  // (`ceil(1.7e308 / 5e307) * 5e307` = 2e308), which would collapse the
-  // whole series onto the baseline. The raw finite max is the honest
-  // ceiling there: the peak touches the top gridline instead of the axis
-  // vanishing.
+  // Near MAX_VALUE the extension overflows to Infinity; the raw max is the ceiling.
   if (!Number.isFinite(extended)) return max;
-  // Re-round to kill floating point dust (0.004 must stay 0.004, not
-  // 0.004000000000000001).
+  // Re-round to kill floating-point dust.
   return Number(extended.toPrecision(12));
 }
 
@@ -74,17 +53,10 @@ export function niceTicks(min: number, max: number, targetCount = 4): number[] {
   let v = first;
   let guard = 0;
   while (v <= max + step * 1e-9 && guard++ < 10000) {
-    // Near MAX_VALUE the accumulated tick — or the tolerance-extended
-    // bound itself (`max + step * 1e-9` overflows to Infinity) — goes
-    // non-finite: break rather than emit an `Infinity` tick label.
+    // Near MAX_VALUE the bound overflows to Infinity; never emit such a tick.
     if (!Number.isFinite(v)) break;
-    // Re-round to kill floating point dust like 0.30000000000000004. But when
-    // the accumulated value lands within tolerance of an endpoint, emit the
-    // endpoint itself: on an all-negative axis the zero endpoint is reached
-    // by repeated addition (-0.4 + 0.1 + …) and the residue (-2.77e-17) is
-    // *smaller than the dust*, so `toPrecision(12)` faithfully preserves the
-    // error as an exponential tick label instead of `$0`. `-0` normalises to
-    // `0` so the exact-zero tick filter downstream sees it.
+    // Re-round dust; near an endpoint emit the endpoint itself, so an
+    // all-negative axis ends in exact `0`, not a `-2.77e-17` residue.
     let tick = Number(v.toPrecision(12));
     if (Math.abs(v - min) <= step * 1e-9) {
       tick = min === 0 ? 0 : min;
@@ -102,31 +74,27 @@ export function niceTicks(min: number, max: number, targetCount = 4): number[] {
 }
 
 /**
- * How many intervals a count axis may spread a small max over: no more
- * intervals than whole units in the data. `domainMaxFor`'s 1/2/5 step from
- * the raw max turns a busiest-bucket of 1–2 requests into half-request
- * ticks (`0, 0.5, 1`) — a day-one account should never see a fractional
- * request on its axis. Clamping the target count from `floor(max)` (and
- * the step to at least 1) keeps every tick integral; money and duration
- * axes keep fractional steps via `niceTicks`/`domainMaxFor`.
+ * Intervals for a count axis: at most one per whole unit, so a max of 1–2
+ * never yields fractional-request ticks. Money/duration axes stay fractional.
  */
 function countTargetCount(max: number, targetCount: number): number {
   return Math.min(Math.max(1, targetCount), Math.max(1, Math.floor(max)));
 }
 
 /**
- * Integral domain ceiling for count axes: step at least 1, over at most
- * `countTargetCount(max, targetCount)` intervals. An integral ceiling
- * alone is not enough — `niceTicks(0, 1)` still steps by 0.5 — so count
- * axes must take their ticks from `countTicksFor`, which shares this step.
+ * Integral domain ceiling for count axes (step at least 1). Ticks must come
+ * from `countTicksFor`, which shares this step; `niceTicks(0, 1)` steps by 0.5.
  */
+function countStep(max: number, targetCount: number): number {
+  return Math.max(1, niceStep(max, countTargetCount(max, targetCount)));
+}
+
 export function countDomainMaxFor(max: number, targetCount = 4): number {
   if (!Number.isFinite(max) || max <= 0) return 1;
-  const step = Math.max(1, niceStep(max, countTargetCount(max, targetCount)));
+  const step = countStep(max, targetCount);
   if (!Number.isFinite(step) || step <= 0) return Math.ceil(max);
   const extended = Math.ceil(max / step) * step;
-  // Same MAX_VALUE overflow as `domainMaxFor`: the nice extension runs
-  // past the largest finite double. Fall back to the raw ceiling.
+  // Same MAX_VALUE overflow as `domainMaxFor`; fall back to the raw ceiling.
   if (!Number.isFinite(extended)) return Math.ceil(max);
   return Number(extended.toPrecision(12));
 }
@@ -134,14 +102,12 @@ export function countDomainMaxFor(max: number, targetCount = 4): number {
 /** Integral ticks for a count axis: `0` up to `countDomainMaxFor(max)`. */
 export function countTicksFor(max: number, targetCount = 4): number[] {
   if (!Number.isFinite(max) || max <= 0) return [0, 1];
-  const step = Math.max(1, niceStep(max, countTargetCount(max, targetCount)));
+  const step = countStep(max, targetCount);
   if (!Number.isFinite(step) || step <= 0) return [0, Math.ceil(max)];
   const extended = Math.ceil(max / step) * step;
   const domain = Number.isFinite(extended) ? Number(extended.toPrecision(12)) : NaN;
   const intervals = Math.round(domain / step);
-  // A non-finite domain/intervals here looped `i <= Infinity` until the
-  // array threw RangeError (V8) or hung (Hermes) mid-render. The honest
-  // count axis at that magnitude is just its two endpoints.
+  // Non-finite here would loop `i <= Infinity` mid-render; endpoints only.
   if (!Number.isFinite(domain) || !Number.isFinite(intervals)) {
     return [0, Math.ceil(max)];
   }
@@ -165,11 +131,7 @@ export function linearScale(domain: [number, number], range: [number, number]): 
   return scale;
 }
 
-/**
- * A time axis that always includes the domain endpoints as ticks, so the
- * chart's first and last buckets are always labelled even when the tick
- * algorithm would skip them.
- */
+/** Time axis that always includes both domain endpoints as ticks. */
 export function timeScale(
   domain: [number, number],
   range: [number, number],
@@ -184,17 +146,10 @@ export function timeScale(
   return scale;
 }
 
-/**
- * Chooses which buckets get an x-axis label.
- *
- * Labeling every bucket on a 90-day chart produces unreadable overlap, so
- * labels are thinned to what fits, and always include the first and last.
- */
+/** Buckets that get an x-axis label: thinned to fit, first and last always included. */
 export function selectTickIndices(count: number, maxLabels: number): number[] {
   if (count <= 0) return [];
-  // Coerced to at least 1 and floored. A zero or negative budget divides to a
-  // non-positive stride, and `i += stride` with a negative stride never
-  // reaches `count` — the loop below would spin forever instead of returning.
+  // Budget coerced to >= 1: a non-positive stride would never reach `count`.
   const limit = Math.max(1, Math.floor(maxLabels));
   if (count <= limit) return Array.from({ length: count }, (_, i) => i);
   const stride = Math.ceil(count / limit);
@@ -212,14 +167,9 @@ export function linearPath(points: readonly Point[]): string {
 }
 
 /**
- * Straight polyline that breaks at every gap: a `null` point (an unmeasured
- * bucket) ends the current run, and the next measured point opens a new
- * `M` sub-path — so no segment ever bridges unreported buckets, as a plain
- * `linearPath` over the non-null points would. Leading, trailing and
- * consecutive nulls contribute nothing; an all-null (or empty) input is
- * `''`. A run of one measured point is a bare `M x y`, exactly as
- * `linearPath` draws a single point (the plot layer marks isolated points
- * with dots). With no nulls this is byte-identical to `linearPath`.
+ * Straight polyline breaking at every `null` (unmeasured bucket): each run
+ * opens a new `M`, so no segment bridges a gap. With no nulls, byte-identical
+ * to `linearPath`.
  */
 export function linearPathWithGaps(points: readonly (Point | null)[]): string {
   const parts: string[] = [];
@@ -248,19 +198,8 @@ export function arcPath(
   innerRadius: number,
   startAngle: number,
   endAngle: number,
-  /**
-   * Inset in points along the arc, applied to *both* ends of the slice.
-   * Adjacent slices sharing exact boundary points show the track through
-   * the anti-aliased seam as a hairline gap; insetting each slice by
-   * `deltaAngle = inset / midRadius` (clamped to at most a *quarter* of
-   * the sweep, so at least half of any slice always draws) trades that
-   * artefact for a deliberate, even separator. The quarter cap matters:
-   * clamping at half the sweep collapsed every slice under ~0.45% of the
-   * ring to a 0.0001rad hair at its midpoint — the small slice vanished
-   * and only the grey track showed, contradicting the donut's reason for
-   * existing ("small slices stay visible as thin arcs"). Defaults to 0 —
-   * the exact shared-boundary path existing callers/tests were built on.
-   */
+  // Inset (points) at both ends, clamped to a quarter of the sweep so at
+  // least half of any slice draws. Defaults to 0 (exact shared boundaries).
   inset = 0
 ): string {
   const rawSweep = Math.max(endAngle - startAngle, 0);
@@ -272,11 +211,8 @@ export function arcPath(
     y: cy - r * Math.cos(a),
   });
 
-  // A full-turn sweep: a single arc whose start and end points coincide is
-  // omitted entirely by SVG semantics, so the "full ring" path would draw
-  // nothing. Split into two half-turn arcs per radius (split at the
-  // midpoint angle), honouring the inset at the seam ends so a caller
-  // asking for a separator keeps the seam gap.
+  // Full turn: one arc with coincident endpoints draws nothing in SVG, so
+  // split into two half-turn arcs per radius (honouring the seam inset).
   if (rawSweep >= Math.PI * 2 - 1e-6) {
     const effStart = startAngle + delta;
     const effEnd = endAngle - delta;
@@ -302,10 +238,7 @@ export function arcPath(
   let effectiveStart = startAngle + delta;
   let effectiveEnd = endAngle - delta;
   if (effectiveEnd - effectiveStart < 0.0001) {
-    // A zero-length arc renders as nothing in SVG; nudge it (centred on the
-    // slice midpoint) so a zero-sweep segment still draws *something*.
-    // Non-degenerate slices never reach here: the quarter-sweep inset cap
-    // above guarantees at least half the sweep survives the inset.
+    // Zero-length arcs draw nothing in SVG; nudge centred on the midpoint.
     const mid = (startAngle + endAngle) / 2;
     effectiveStart = mid - 0.00005;
     effectiveEnd = mid + 0.00005;
@@ -328,13 +261,8 @@ export function arcPath(
 }
 
 /**
- * Nearest point to an x position, for the scrubber.
- *
- * A worklet: the chart calls it from `useAnimatedProps` and from the pan
- * gesture's `onUpdate`, both of which run on the UI runtime. Without the
- * directive the UI runtime finds a remote JS function there and throws
- * "Tried to synchronously call a Remote Function" the moment a chart with
- * data mounts — a red box in development and a dead scrubber in release.
+ * Nearest point to an x position, for the scrubber. A worklet: the chart
+ * calls it on the UI runtime, where a remote JS function would throw.
  */
 export function nearestIndex(xs: readonly number[], target: number): number {
   'worklet';

@@ -1,8 +1,6 @@
 /**
- * The copied-secret clipboard registry: compare-then-clear, and registration
- * survival across transient/inconclusive clipboard reads (a later
- * wipe/foreground sweep must still be able to clear). The Android trap
- * pinned below: a backgrounded read returns '' rather than throwing, and ''
+ * Compare-then-clear and registration survival across inconclusive reads.
+ * Android trap: a backgrounded read returns '' rather than throwing, and ''
  * must not be mistaken for "the user replaced the clipboard".
  */
 
@@ -32,7 +30,6 @@ import {
   rememberCopiedSecretIfSlotFree,
   rememberCopiedSecretSecondary,
   rememberCopiedText,
-  resetClipboardSecretRegistries,
   resetClipboardSecretRegistry,
 } from '../clipboardSecret';
 /* eslint-enable import/first */
@@ -69,14 +66,9 @@ describe('clearCopiedSecretNow', () => {
   });
 
   it('restores the registration when a backgrounded read returns empty (Android restricted read)', async () => {
-    // Regression: on Android 10+ a backgrounded app reading the clipboard
-    // gets '' (the primary clip is restricted), not an exception — exactly
-    // what happens when the user switches to their password manager to
-    // paste the copied key before the 60s timer fires. Treating that '' as
-    // "user replaced the clipboard" finalized the registration, so a later
-    // wipe's clear reported true for an empty slot while the raw key was
-    // still pasteable. An empty read while not active is inconclusive:
-    // restore, and let the foreground sweep retry.
+    // Backgrounded Android reads return '' (restricted), not an exception:
+    // inconclusive, so restore and let the foreground sweep retry — treating
+    // it as replaced would finalize while the key is still pasteable.
     rememberCopiedSecret(SECRET);
     mockState.current = '';
     setAppState('background');
@@ -89,9 +81,7 @@ describe('clearCopiedSecretNow', () => {
   });
 
   it('treats an empty read while active as confirmed gone', async () => {
-    // The other half of the distinction: foreground + '' means the
-    // clipboard really no longer holds the secret, so the registration
-    // finalizes (reports true) instead of being restored forever.
+    // Foreground + '' means really gone: finalize instead of restoring forever.
     rememberCopiedSecret(SECRET);
     mockState.current = '';
     setAppState('active');
@@ -124,10 +114,9 @@ describe('clearCopiedSecretNow', () => {
   });
 
   it('a failed clear does not restore the old secret over a newer registration', async () => {
-    // Regression: the catch restored the captured secret unconditionally, so
-    // a copy made while the read was in flight was silently overwritten —
-    // and the wipe's follow-up compare then reported "cleared" (mismatch
-    // against the stale value) while the newer secret stayed pasteable.
+    // A copy made while the read was in flight must not be overwritten by
+    // restoring the captured secret, or the wipe compare reports a stale
+    // mismatch while the newer secret stays pasteable.
     rememberCopiedSecret(SECRET);
     mockState.current = SECRET;
     let rejectGet!: (err: Error) => void;
@@ -153,9 +142,9 @@ describe('clearCopiedSecretNow', () => {
   });
 
   it('a failed clear does not resurrect a secret superseded and reset mid-await', async () => {
-    // The generation check (not an `expected === null` check) is what covers
-    // this: the newer registration was itself reset during the await, so the
-    // slot is empty again — a null-check restore would resurrect A over it.
+    // The generation check covers this: the newer registration was itself
+    // reset during the await, so the slot is empty — a null-check restore
+    // would resurrect A over it.
     rememberCopiedSecret(SECRET);
     mockState.current = SECRET;
     let rejectGet!: (err: Error) => void;
@@ -180,12 +169,9 @@ describe('clearCopiedSecretNow', () => {
   });
 
   it('a deferred read resolving with the old value does not blank a newer copy made while it was in flight', async () => {
-    // Twin of the failed-read regression above, on the *success* path:
-    // the generation guard existed only in `restore()` (failure /
-    // inconclusive paths), so a read that resolved with the pre-copy
-    // value still blanked the clipboard after a newer secret had been
-    // copied and registered during the await — destroying the newer
-    // copy, possibly a just-revealed once-only key.
+    // Success-path twin: a read resolving with the pre-copy value must not
+    // blank a newer copy registered during the await (possibly a
+    // just-revealed once-only key).
     rememberCopiedSecret(SECRET);
     mockState.current = SECRET;
     let resolveGet!: (value: string) => void;
@@ -280,10 +266,8 @@ describe('clearCopiedSecretNowDetailed', () => {
   });
 
   it('reports failed when a newer registration lands while the read is in flight', async () => {
-    // The stale read resolves with the old value after B was copied and
-    // registered: this sweep neither blanked B nor can claim a clean
-    // clipboard, so the detailed verdict is `failed` (boolean false) —
-    // never `matched-cleared` — and B's own retry clears it for real.
+    // Stale read after B registered: this sweep neither blanked B nor can
+    // claim clean, so the verdict is `failed`, never `matched-cleared`.
     rememberCopiedSecret(SECRET);
     mockState.current = SECRET;
     let resolveGet!: (value: string) => void;
@@ -336,14 +320,10 @@ describe('secondary (pasted-secret) slot', () => {
     expect(await Clipboard.getStringAsync()).toBe('');
   });
 
-  it('secondary registration preserves primary coverage: a wipe clear still clears the primary-held clipboard (#8a)', async () => {
-    // Connect registers the pasted key via the replace API into the
-    // secondary slot; that must never displace the primary registration
-    // covering the app-copied key the clipboard actually holds — otherwise
-    // the wipe clear would compare only against the secondary, mismatch,
-    // and report "cleared" while the primary secret stayed pasteable.
-    // `clearSnapshot` compares both slots; this pins it for the
-    // `rememberCopiedSecretSecondary` registration Connect uses.
+  it('secondary registration preserves primary coverage: a wipe clear still clears the primary-held clipboard', async () => {
+    // The secondary registration must never displace the primary covering
+    // the key the clipboard actually holds, or the wipe clear would
+    // mismatch against the secondary alone and falsely report clean.
     rememberCopiedSecret(SECRET);
     rememberCopiedSecretSecondary(PASTED);
     mockState.current = SECRET;
@@ -362,9 +342,8 @@ describe('secondary (pasted-secret) slot', () => {
   });
 
   it('the replace API covers a newer paste instead of stopping at a stale secondary', async () => {
-    // Regression: the IfSlotFree registration returned false over an occupied
-    // slot, so a second paste (the value actually sitting in the clipboard)
-    // was never covered while the stale first paste stayed tracked.
+    // The replace API covers the newer paste actually in the clipboard,
+    // not the stale first paste.
     rememberCopiedSecretSecondary(PASTED);
     rememberCopiedSecretSecondary(SECRET_B);
 
@@ -385,13 +364,9 @@ describe('secondary (pasted-secret) slot', () => {
   });
 
   it('the disconnect capture registration retains a live pasted secret as a compare candidate', async () => {
-    // Regression: `disconnect()` / the wipe register the captured
-    // connected secret into this same secondary slot before sweeping.
-    // That used to evict the live pasted BYOK registration outright, so
-    // the sweep compared only against the captured secret, mismatched
-    // the pasted key as "not ours", finalized everything, and reported
-    // the clipboard clean while the BYOK key stayed pasteable with no
-    // registration/timer/comparator left to ever clear it.
+    // The disconnect/wipe capture registers into this slot before sweeping;
+    // the evicted live pasted secret must stay a compare candidate or the
+    // sweep reports clean while it remains pasteable forever.
     rememberCopiedSecretSecondary(PASTED);
     rememberCopiedSecretSecondary(SECRET);
     mockState.current = PASTED;
@@ -406,9 +381,7 @@ describe('secondary (pasted-secret) slot', () => {
   });
 
   it('the capture registration still clears a prior-process copy of the connected secret', async () => {
-    // The other clipboard content the capture exists for: retaining the
-    // evicted pasted secret must not stop the captured secret itself
-    // from matching and clearing.
+    // Retaining the evicted secret must not stop the captured one matching.
     rememberCopiedSecretSecondary(PASTED);
     rememberCopiedSecretSecondary(SECRET);
     mockState.current = SECRET;
@@ -417,9 +390,7 @@ describe('secondary (pasted-secret) slot', () => {
   });
 
   it('a failed sweep restores the retained candidate for the retry', async () => {
-    // The retained candidate is restored alongside the live slot entry
-    // (not into the occupied slot): a transient read failure must not
-    // silently drop the evicted pasted secret from coverage.
+    // A transient failure must not drop the retained candidate from coverage.
     rememberCopiedSecretSecondary(PASTED);
     rememberCopiedSecretSecondary(SECRET);
     mockState.current = PASTED;
@@ -438,9 +409,7 @@ describe('secondary (pasted-secret) slot', () => {
       rememberCopiedSecretSecondary(SECRET);
       mockState.current = PASTED;
 
-      // Both deadlines fall inside this advance (registered back to
-      // back); the retained pasted secret's own timer must fire a sweep
-      // that clears it even though it no longer owns the slot.
+      // The retained secret's own timer must still clear it past its deadline.
       await jest.advanceTimersByTimeAsync(60_000);
       expect(mockState.current).toBe('');
     } finally {
@@ -465,16 +434,12 @@ describe('past-deadline retry', () => {
       mockState.current = SECRET;
       mockState.getImpl = () => Promise.reject(new Error('clipboard busy'));
 
-      // The 60s timer fires; the read fails; the restored entry is already
-      // past its deadline, so exactly one retry is scheduled.
+      // Timer fires, read fails, restored past-deadline entry gets one retry.
       await jest.advanceTimersByTimeAsync(60_000);
 
-      // The retry also fails: no further timer is armed (bounded)…
+      // Retry also fails: no further timer (bounded), registration survives.
       await jest.advanceTimersByTimeAsync(1_000);
       expect(jest.getTimerCount()).toBe(0);
-      // …and the clipboard still holds the secret (every read failed), with
-      // the registration surviving for the explicit clear below — proven by
-      // that clear actually removing the secret rather than leaving it.
 
       mockState.getImpl = null;
       await expect(clearCopiedSecretNow()).resolves.toBe(true);
@@ -506,18 +471,14 @@ describe('rememberCopiedText (non-credential copied text)', () => {
     try {
       rememberCopiedText(BALANCE, { persistComparator: false });
       rememberCopiedSecretSecondary(SECRET_B);
-      resetClipboardSecretRegistries();
+      resetClipboardSecretRegistry();
 
-      // Both entries' 60s timers were cancelled: advancing past both
-      // deadlines fires nothing and leaves the clipboard exactly as found.
+      // Both timers cancelled: advancing past both deadlines fires nothing.
       await jest.advanceTimersByTimeAsync(60_000);
       expect(jest.getTimerCount()).toBe(0);
       mockState.current = BALANCE;
       await jest.advanceTimersByTimeAsync(60_000);
       expect(mockState.current).toBe(BALANCE);
-
-      // And no registration survives the reset: a clear reports true but
-      // touches nothing.
       await expect(clearCopiedSecretNow()).resolves.toBe(true);
       expect(mockState.current).toBe(BALANCE);
     } finally {
@@ -567,15 +528,15 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     return { key, ...JSON.parse(raw) };
   }
 
-  /**
-   * Let the fire-and-forget digest + storage write land. Polls until the
-   * store actually changes (an entry lands, or a replacement hash lands)
-   * and then stays stable, instead of assuming two macrotasks suffice:
-   * under full-suite CPU contention `crypto.subtle.digest` can take longer
-   * than that, and the fixed two-tick wait intermittently read an empty
-   * store. The bound keeps a genuinely broken persist failing (the
-   * caller's `onlyStoredEntry` assertion) rather than hanging.
-   */
+  /** Simulate a reload: memory gone, the one stored comparator survives. */
+  async function reloadWithComparator(deadline: number): Promise<void> {
+    const { key, hash } = onlyStoredEntry();
+    resetClipboardSecretRegistry();
+    backing.set(key, JSON.stringify({ hash, deadline }));
+  }
+
+  /** Let the fire-and-forget digest + write land: poll until the store
+   * changes and stays stable (a fixed few ticks flake under CPU contention). */
   async function flushComparator(): Promise<void> {
     const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
     const snapshot = () => [...backing.entries()].map(([k, v]) => `${k}=${v}`).join('|');
@@ -655,10 +616,8 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
       await flushComparator();
       expect(backing.size).toBe(1);
 
-      // The wipe path deletes the comparator directly: a credential-derived
-      // hash at rest must not survive "delete all" just because the
-      // clipboard read was inconclusive. The in-memory registration is
-      // untouched, so the in-session clear still works.
+      // The hash at rest must not survive "delete all" over an inconclusive
+      // read; the in-memory registration still clears in-session.
       deleteStoredClipboardComparator();
       expect(backing.size).toBe(0);
 
@@ -670,9 +629,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('with the comparator deleted, a reload sweep has nothing to act on', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() - 1 }));
+      await reloadWithComparator(Date.now() - 1);
       deleteStoredClipboardComparator();
       expect(backing.size).toBe(0);
 
@@ -701,20 +658,16 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('rememberCopiedText with persistComparator:false writes no comparator (and drops a superseded one) but still clears in-session', async () => {
       const BALANCE = '$12.34';
 
-      // A credential comparator exists first…
       rememberCopiedSecret(SECRET);
       await flushComparator();
       expect(backing.has('openrouter.clipboard-secret-comparator')).toBe(true);
 
-      // …then a non-persisting copied-text registration supersedes it: the
-      // superseded comparator is dropped synchronously, and no SHA-256 of
-      // the amount is ever written — an exact cent-precision balance is
-      // brute-forceable from its hash, unlike a high-entropy key.
+      // Superseding with non-persisting text drops the comparator sync and
+      // never writes a hash of the amount (brute-forceable, unlike a key).
       rememberCopiedText(BALANCE, { persistComparator: false });
       expect(backing.has('openrouter.clipboard-secret-comparator')).toBe(false);
 
-      // Give any (incorrectly started) async digest ample time to land,
-      // then re-check: still nothing stored, under any key.
+      // Any incorrectly started digest gets ample time to land: still nothing.
       const settleDeadline = Date.now() + 300;
       while (Date.now() < settleDeadline) {
         await new Promise((resolve) => setTimeout(resolve, 0));
@@ -741,13 +694,8 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('after a reload (memory gone, comparator kept), an expired sweep clears a hash-matching clipboard', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-
-      // Simulate the reload: reset drops the in-memory registry (and the
-      // comparator), then the pre-reload comparator is restored with its
-      // deadline now past — exactly what sessionStorage survives.
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() - 1 }));
+      // Reload: registry gone, comparator restored with deadline now past.
+      await reloadWithComparator(Date.now() - 1);
 
       mockState.current = SECRET;
       await expect(clearIfExpired()).resolves.toBe(true);
@@ -758,9 +706,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('after a reload, a hash mismatch leaves user clipboard content untouched', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() - 1 }));
+      await reloadWithComparator(Date.now() - 1);
 
       mockState.current = 'user copied this since';
       await expect(clearIfExpired()).resolves.toBe(true);
@@ -771,9 +717,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('after a reload, an unexpired comparator does not clear early', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+      await reloadWithComparator(Date.now() + 60_000);
 
       mockState.current = SECRET;
       await expect(clearIfExpired()).resolves.toBe(true);
@@ -799,9 +743,8 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     });
 
     it('a secondary registration does not invalidate the primary in-flight persist', async () => {
-      // The primary digest is still in flight when the secondary registers
-      // synchronously after it: the secondary bump must not drop the primary
-      // comparator (its own generation guard, not the shared one).
+      // Secondary registering during the primary digest must not drop it
+      // (per-slot generation guards, not a shared one).
       rememberCopiedSecret(SECRET);
       rememberCopiedSecretSecondary(SECRET_B);
       await flushComparator();
@@ -864,9 +807,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
         JSON.stringify({ hash: secondaryEntry!.hash, deadline: Date.now() + 60_000 })
       );
 
-      // The clipboard holds the (unexpired) pasted key: the sweep must not
-      // clear early, and must keep the secondary comparator for its deadline
-      // while dropping the expired primary one.
+      // Must not clear early; keep the unexpired secondary, drop expired primary.
       mockState.current = SECRET_B;
       await expect(clearIfExpired()).resolves.toBe(true);
       expect(await Clipboard.getStringAsync()).toBe(SECRET_B);
@@ -876,10 +817,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('after a reload, the wipe path clears on a secondary match at any time', async () => {
       rememberCopiedSecretSecondary(SECRET_B);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+      await reloadWithComparator(Date.now() + 60_000);
 
       mockState.current = SECRET_B;
       await expect(clearCopiedSecretNow()).resolves.toBe(true);
@@ -900,9 +838,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('never clears on the comparator path when crypto.subtle is unavailable', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() - 1 }));
+      await reloadWithComparator(Date.now() - 1);
 
       const saved = globals.crypto;
       globals.crypto = undefined;
@@ -924,9 +860,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('detailed: matched-cleared on a hash match after a reload (any time, not only past deadline)', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+      await reloadWithComparator(Date.now() + 60_000);
 
       mockState.current = SECRET;
       await expect(clearCopiedSecretNowDetailed()).resolves.toBe('matched-cleared');
@@ -937,9 +871,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('detailed: mismatch on a hash mismatch after a reload, dropping the comparator', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+      await reloadWithComparator(Date.now() + 60_000);
 
       mockState.current = 'user copied this since';
       await expect(clearCopiedSecretNowDetailed()).resolves.toBe('mismatch');
@@ -950,9 +882,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('detailed: failed on a backgrounded read, keeping the comparator for the next sweep', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+      await reloadWithComparator(Date.now() + 60_000);
 
       mockState.current = '';
       setAppState('background');
@@ -968,9 +898,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('detailed: failed on a read exception, keeping the comparator', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+      await reloadWithComparator(Date.now() + 60_000);
 
       mockState.current = SECRET;
       mockState.getImpl = () => Promise.reject(new Error('clipboard busy'));
@@ -981,9 +909,7 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
     it('detailed: none (boolean wrapper true) when crypto.subtle is unavailable', async () => {
       rememberCopiedSecret(SECRET);
       await flushComparator();
-      const { key, hash } = onlyStoredEntry();
-      resetClipboardSecretRegistry();
-      backing.set(key, JSON.stringify({ hash, deadline: Date.now() + 60_000 }));
+      await reloadWithComparator(Date.now() + 60_000);
 
       const saved = globals.crypto;
       globals.crypto = undefined;
@@ -1005,11 +931,8 @@ describe('persisted SHA-256 comparator (reload/bfcache)', () => {
 
 describe('sibling-tab credential wipe (web)', () => {
   it('a sibling tab clearing its credential resets this tab registry, timers included', async () => {
-    // A fresh registry+vault pair in a `web` isolate (the pattern
-    // credential.test uses): registration happens at module load, and only
-    // a web vault listens for sibling-tab clears. Without the reset, this
-    // tab's surviving registry could still act on clipboard content from
-    // the session the sibling tab just wiped.
+    // Fresh registry+vault in a `web` isolate: registration happens at
+    // module load, and only a web vault listens for sibling-tab clears.
     const channels: { name: string; onmessage: ((e: { data: unknown }) => void) | null }[] = [];
     class FakeChannel {
       onmessage: ((event: { data: unknown }) => void) | null = null;
@@ -1039,9 +962,7 @@ describe('sibling-tab credential wipe (web)', () => {
     };
     globals.addEventListener = () => undefined;
     // The platform stub must land on the isolate's own `react-native`
-    // instance (required inside the isolate, as in credential.test): the
-    // outer registry's copy is a different object, and a web vault is what
-    // listens for sibling-tab clears at all.
+    // instance (the outer copy is a different object).
     let platform: { OS: string } | null = null;
     let originalOS = '';
     let freshRegistry: typeof import('../clipboardSecret') | null = null;
@@ -1052,8 +973,7 @@ describe('sibling-tab credential wipe (web)', () => {
         jest.replaceProperty(platform, 'OS', 'web');
         freshRegistry = require('../clipboardSecret') as typeof import('../clipboardSecret');
       });
-      // Assigned inside the isolate callback, so TS cannot see the writes:
-      // read them back through an explicit cast rather than narrowing.
+      // Assigned inside the isolate callback: read back through a cast.
       const registryModule = freshRegistry as unknown as typeof import('../clipboardSecret');
 
       // Both slots armed (a copied key + a pasted secret), clipboard
@@ -1066,10 +986,8 @@ describe('sibling-tab credential wipe (web)', () => {
       const peer = new FakeChannel('or.credential.v1');
       peer.postMessage({ type: 'cleared', nonce: 'sibling-nonce', at: 1 });
 
-      // This tab's registry was reset by the external-clear listener: a
-      // wipe clear now reports true (nothing registered, no comparator)
-      // but leaves the clipboard exactly as found — had any registration
-      // or timer survived, the clear would have removed SECRET.
+      // Reset by the external-clear listener: clear reports true but leaves
+      // the clipboard as found (a surviving registration would remove SECRET).
       await expect(registryModule.clearCopiedSecretNow()).resolves.toBe(true);
       expect(mockState.current).toBe(SECRET);
     } finally {

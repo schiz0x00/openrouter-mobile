@@ -1,32 +1,9 @@
 /**
- * Overview tab — the home screen.
- *
- * The contracts pinned here:
- *
- *   - One current-window analytics read feeds both the chart and the stat
- *     row. The old split (a series-only query plus a stats query over the
- *     identical window) is gone, and with it the failure mode where one
- *     section announced an empty window measured by the other.
- *   - Every error branch is gated on `data === undefined`. A failed
- *     background refetch keeps the retained figures on screen under the
- *     stale freshness line; only a total first-load failure collapses the
- *     screen to a single ErrorState.
- *   - The exhausted-balance hero states the overage in words and lets the
- *     meter overflow instead of clamping silently; exactly-exhausted and
- *     over-limit differ in copy, not just in tone.
- *   - Volume deltas are bounded and neutral: a small previous base renders
- *     the absolute previous figure ("from 366 requests"), never a
- *     five-digit percent in danger red.
- *   - Zero spend demotes the money: tokens take the chart's display slot,
- *     the ranking re-values onto tokens, and the key card's all-zero trio
- *     collapses to one line.
- *   - A regular key renders exactly one combined ManagementGate, after the
- *     Key limits content it can actually use.
- *   - The mock is wire-faithful: fixture rows are projected onto the metrics
- *     and dimension the screen actually requested (the real engine never
- *     returns an unrequested column), and `metadata.truncated` can be staged
- *     per read — so a dropped metric or a missing capped-total note fails
- *     here instead of passing behind generous fixtures.
+ * Overview tab contracts: one current-window read feeds chart + stats;
+ * error branches gate on `data === undefined`; the exhausted hero states
+ * overage in words; volume deltas are bounded/neutral; zero spend demotes
+ * money; a regular key renders one combined ManagementGate. The mock is
+ * wire-faithful (rows projected onto requested metrics/dimension).
  */
 
 import { act, fireEvent, screen } from '@testing-library/react-native';
@@ -119,15 +96,9 @@ function response(rows: Record<string, unknown>[], truncated = false) {
 }
 
 /**
- * Projects a fixture row onto the wire shape the screen actually asked for:
- * only the requested metrics, the requested dimension (and its `<dim>_label`
- * companion), and the bucket column survive. The real engine never returns a
- * column nobody requested — a metric dropped from `MODEL_METRICS` /
- * `OVERVIEW_STAT_METRICS` reads back absent (zeros / dashes) exactly as on
- * device. Returning rows verbatim instead made the mock more generous than
- * the wire: dropping `tokens_completion` from the ranking request still
- * "passed" the zero-spend ordering tests because the mock handed the column
- * back anyway (ported from `usage.test.tsx`'s `projectRow`).
+ * Projects a fixture row onto the wire shape actually requested: the real
+ * engine never returns an unrequested column, so a dropped metric reads
+ * back absent exactly as on device.
  */
 function projectRow(row: Record<string, unknown>, input: AnalyticsInput): Record<string, unknown> {
   const dimensions = input.dimensions ?? [];
@@ -161,17 +132,9 @@ type RouteAnalyticsOptions = {
 };
 
 /**
- * Routes the analytics reads the screen fires.
- *
- * They are told apart by shape, which is how they are built: the model
- * ranking is the only read with a dimension, and the previous-period
- * comparison is the only read whose window starts before the current one.
- * Everything else is the single current-window read behind chart + stats.
- * A handler may throw to simulate a failed read. Handler rows are projected
- * onto the requested metrics/dimension (`projectRow`) before responding, and
- * `options` stages a capped (`truncated`) response per read so both
- * TruncationNotes are reachable — hardcoding `truncated: false` left the
- * stats note at zero executions.
+ * Routes the analytics reads by shape: only the ranking has a dimension,
+ * only the previous-period read starts before the current window. A
+ * handler may throw; `options` stages `truncated` per read.
  */
 function routeAnalytics(handlers: AnalyticsHandlers, options: RouteAnalyticsOptions = {}) {
   analyticsCalls.length = 0;
@@ -215,6 +178,17 @@ const KEY_FIXTURE = {
   free_model_daily_requests: { limit: 50, remaining: 12, used: 38 },
 };
 
+/** A funded single-bucket stats row for the read's own window. */
+function fundedRow(input: AnalyticsInput) {
+  return {
+    date__day: input.timeRange!.start,
+    total_usage: 12.5,
+    request_count: 7,
+    tokens_prompt: 100,
+    tokens_completion: 50,
+  };
+}
+
 beforeEach(() => {
   // The credit figures are deliberately different from the key card's
   // percentages, so an assertion on "25%" can only be the cap meter.
@@ -225,15 +199,7 @@ beforeEach(() => {
 describe('one analytics read feeds the chart and the stats', () => {
   it('plots a funded window even when the model ranking read fails', async () => {
     routeAnalytics({
-      stats: (input) => [
-        {
-          date__day: input.timeRange!.start,
-          total_usage: 12.5,
-          request_count: 7,
-          tokens_prompt: 100,
-          tokens_completion: 50,
-        },
-      ],
+      stats: (input) => [fundedRow(input)],
       models: () => {
         throw new ApiError({ kind: 'server', message: 'Ranking unavailable.' });
       },
@@ -270,23 +236,13 @@ describe('one analytics read feeds the chart and the stats', () => {
 
   it('does not restate the plotted range under the chart — the axis and freshness line carry it', async () => {
     routeAnalytics({
-      stats: (input) => [
-        {
-          date__day: input.timeRange!.start,
-          total_usage: 12.5,
-          request_count: 7,
-          tokens_prompt: 100,
-          tokens_completion: 50,
-        },
-      ],
+      stats: (input) => [fundedRow(input)],
     });
 
     await renderScreen(<OverviewScreen />);
 
     const startMs = buildTimeRange('7d').start.getTime();
-    // The first..last plotted-bucket range. It used to print as a micro line
-    // under every chart, restating the TickAxis labels and the freshness
-    // suffix — Usage's identical slot carries the caption only.
+    // The first..last plotted-bucket range must not restate under the chart.
     const expected = formatPointRangeLabel(startMs, startMs + 6 * 86_400_000);
     await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
     expect(screen.queryByText(expected)).toBeNull();
@@ -564,7 +520,7 @@ describe('zero-spend demotion', () => {
     await renderScreen(<OverviewScreen />);
 
     await waitFor(() => expect(screen.getByText('All requests free in this window')).toBeTruthy());
-    // Tokens take the display slot the $0.00 chart total used to occupy.
+    // Tokens take the chart's display slot.
     expect(screen.getAllByText('5.11B').length).toBeGreaterThan(0);
     expect(screen.queryByText('$0.00 total')).toBeNull();
     // The ranking re-values onto tokens instead of a $0.00 / 0% wall.
@@ -608,7 +564,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     await renderScreen(<OverviewScreen />);
 
     // $10 cap, $7.50 remaining => 25% of the window used. Lifetime usage is
-    // $4.50, which the old numerator would have rendered as 45%.
+    // ($4.50 lifetime usage would read 45%.)
     await waitFor(() => expect(screen.getByText('25%', { hidden: true })).toBeTruthy());
     expect(screen.getByText('Used against a $10.00 cap', { hidden: true })).toBeTruthy();
     expect(screen.getByText('$7.50 left')).toBeTruthy();
@@ -709,16 +665,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
 });
 
 /**
- * The connect prompt's one action.
- *
- * It was `<Link href="/connect" asChild><Button …/></Link>`, which is the
- * documented way to make a button navigate and did not navigate in the web
- * build: on web `Link` hands the press to its child as `onClick` (a
- * MouseEvent handler) and its `onPress` refuses to navigate without one,
- * while `Button` forwards `onPress` only — so the single action a fresh
- * install offers did nothing at all. The suite cannot see the web event
- * path; it can see whether pressing the button routes anywhere, which is
- * the requirement either way.
+ * The connect prompt's one action: pressing it must route to /connect.
  */
 describe('a range switch keeps the previous window on its own axis', () => {
   it('does not rebase placeholder rows onto the new window grid', async () => {
@@ -728,15 +675,7 @@ describe('a range switch keeps the previous window on its own axis', () => {
     // the first point, the peak date and the plotted range. The rendered
     // series must stay the previous window's, on its own axis.
     routeAnalytics({
-      stats: (input) => [
-        {
-          date__day: input.timeRange!.start,
-          total_usage: 12.5,
-          request_count: 7,
-          tokens_prompt: 100,
-          tokens_completion: 50,
-        },
-      ],
+      stats: (input) => [fundedRow(input)],
     });
 
     await renderScreen(<OverviewScreen />);
@@ -909,18 +848,10 @@ describe('overview pull-to-refresh gating and remedies', () => {
  * the ranking wire contract, singular nouns, the double-tap latch, the
  * exhausted-with-$0-purchased meter, and focus after a self-destroying remedy.
  */
-describe('round-5 honesty pins', () => {
+describe('reporting honesty: wire contract, truncation and remedies', () => {
   it('pins the top-models ranking wire contract: no granularity, limit 7, orderBy total_usage', async () => {
     routeAnalytics({
-      stats: (input) => [
-        {
-          date__day: input.timeRange!.start,
-          total_usage: 12.5,
-          request_count: 7,
-          tokens_prompt: 100,
-          tokens_completion: 50,
-        },
-      ],
+      stats: (input) => [fundedRow(input)],
       models: () => [{ model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 }],
     });
 
@@ -973,15 +904,7 @@ describe('round-5 honesty pins', () => {
   it('renders the stats TruncationNote when the stats read reports truncated', async () => {
     routeAnalytics(
       {
-        stats: (input) => [
-          {
-            date__day: input.timeRange!.start,
-            total_usage: 12.5,
-            request_count: 7,
-            tokens_prompt: 100,
-            tokens_completion: 50,
-          },
-        ],
+        stats: (input) => [fundedRow(input)],
         models: () => [
           { model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 },
         ],
@@ -1002,15 +925,7 @@ describe('round-5 honesty pins', () => {
   it('renders the top-models TruncationNote when the ranking read reports truncated', async () => {
     routeAnalytics(
       {
-        stats: (input) => [
-          {
-            date__day: input.timeRange!.start,
-            total_usage: 12.5,
-            request_count: 7,
-            tokens_prompt: 100,
-            tokens_completion: 50,
-          },
-        ],
+        stats: (input) => [fundedRow(input)],
         models: () => [
           { model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 },
         ],
@@ -1031,15 +946,7 @@ describe('round-5 honesty pins', () => {
   it('renders both TruncationNotes when both reads report truncated', async () => {
     routeAnalytics(
       {
-        stats: (input) => [
-          {
-            date__day: input.timeRange!.start,
-            total_usage: 12.5,
-            request_count: 7,
-            tokens_prompt: 100,
-            tokens_completion: 50,
-          },
-        ],
+        stats: (input) => [fundedRow(input)],
         models: () => [
           { model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 },
         ],
@@ -1134,15 +1041,7 @@ describe('round-5 honesty pins', () => {
 
   it('does not stack a duplicate detail screen on a rapid double-tap of a ranked model', async () => {
     routeAnalytics({
-      stats: (input) => [
-        {
-          date__day: input.timeRange!.start,
-          total_usage: 12.5,
-          request_count: 7,
-          tokens_prompt: 100,
-          tokens_completion: 50,
-        },
-      ],
+      stats: (input) => [fundedRow(input)],
       models: () => [{ model: 'anthropic/claude-sonnet-4.5', total_usage: 12.5, request_count: 7 }],
     });
 
@@ -1228,7 +1127,7 @@ describe('round-5 honesty pins', () => {
   });
 });
 
-describe('round-5 trimmed current week (90D)', () => {
+describe('trimmed current week (90D)', () => {
   function route90d(
     handler: (input: AnalyticsInput, isCurrent: boolean) => Record<string, unknown>[]
   ) {
@@ -1322,7 +1221,7 @@ describe('round-5 trimmed current week (90D)', () => {
  * first-load sections say "offline" instead of pulsing forever, and the
  * initial skeleton keeps its headings reachable under one loading label.
  */
-describe('spillover fixes', () => {
+describe('ranking, credential and offline edge cases', () => {
   it('keeps spend values for a net-negative ranking — no by-tokens claim', async () => {
     routeAnalytics({
       stats: (input) => [
@@ -1488,24 +1387,13 @@ describe('spillover fixes', () => {
 });
 
 /**
- * Fix-10 pins: unreported spend is never asserted as a measured $0/free in
- * the ranking, the below-fold reads latch behind the hero read, a failed
- * range switch retains the previous window, pulls honour Retry-After,
- * partial-offline heroes say so instead of pulsing, remedy rows surface a
- * dead browser, and the remaining copy/tone honesty items.
+ * Ranking honesty, the below-fold latch, retained windows, Retry-After
+ * pulls, partial-offline heroes and remedy-row failure feedback.
  */
-describe('fix-10 ranking honesty, latch, retention and remedies', () => {
+describe('ranking honesty, latch, retention and remedies', () => {
   it('ranks by tokens without claiming $0 when the ranking spend column is absent', async () => {
     routeAnalytics({
-      stats: (input) => [
-        {
-          date__day: input.timeRange!.start,
-          total_usage: 12.5,
-          request_count: 7,
-          tokens_prompt: 100,
-          tokens_completion: 50,
-        },
-      ],
+      stats: (input) => [fundedRow(input)],
       models: () => [
         {
           model: 'anthropic/claude-sonnet-4.5',
@@ -1682,13 +1570,6 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
   });
 
   it('keeps the previous window on screen when the range switch fails', async () => {
-    const fundedRow = (input: AnalyticsInput) => ({
-      date__day: input.timeRange!.start,
-      total_usage: 12.5,
-      request_count: 7,
-      tokens_prompt: 100,
-      tokens_completion: 50,
-    });
     routeAnalytics({ stats: (input) => [fundedRow(input)] });
 
     await renderScreen(<OverviewScreen />);
@@ -1787,15 +1668,7 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
 
   it('shows an offline retry for a paused balance read instead of pulsing forever', async () => {
     routeAnalytics({
-      stats: (input) => [
-        {
-          date__day: input.timeRange!.start,
-          total_usage: 12.5,
-          request_count: 7,
-          tokens_prompt: 100,
-          tokens_completion: 50,
-        },
-      ],
+      stats: (input) => [fundedRow(input)],
     });
     (mockedOpenrouter.fetchCredits as jest.Mock).mockImplementation(
       () => new Promise<never>(() => undefined)
@@ -1820,15 +1693,7 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
 
   it('shows an offline retry for Key limits while /key is paused beside settled siblings', async () => {
     routeAnalytics({
-      stats: (input) => [
-        {
-          date__day: input.timeRange!.start,
-          total_usage: 12.5,
-          request_count: 7,
-          tokens_prompt: 100,
-          tokens_completion: 50,
-        },
-      ],
+      stats: (input) => [fundedRow(input)],
     });
     (mockedOpenrouter.fetchKeyInfo as jest.Mock).mockImplementation(
       () => new Promise<never>(() => undefined)
@@ -2044,15 +1909,7 @@ describe('fix-10 ranking honesty, latch, retention and remedies', () => {
  * scaffolding, the free/token honesty gates, silent-failure surfaces, the
  * cached-switch announcement, pre-load headings and the external-open guard.
  */
-describe('fix-5 production-pass residuals', () => {
-  const fundedRow = (input: AnalyticsInput) => ({
-    date__day: input.timeRange!.start,
-    total_usage: 12.5,
-    request_count: 7,
-    tokens_prompt: 100,
-    tokens_completion: 50,
-  });
-
+describe('retention, latch and token-reporting edge cases', () => {
   it('releases the below-fold reads after the bounded 3s fallback when the hero never settles', async () => {
     jest.useFakeTimers();
     try {
@@ -2486,15 +2343,7 @@ describe('fix-5 production-pass residuals', () => {
  * own failed switch, the clipboard retry, the bucketed 90d label and the
  * tab-return latch re-arm.
  */
-describe('fix-0 round-8 residuals', () => {
-  const fundedRow = (input: AnalyticsInput) => ({
-    date__day: input.timeRange!.start,
-    total_usage: 12.5,
-    request_count: 7,
-    tokens_prompt: 100,
-    tokens_completion: 50,
-  });
-
+describe('unreported figures, announcements and retained windows', () => {
   it('dashes an unreported Requests count with an explanation and invents no −100% delta', async () => {
     routeAnalytics({
       // Spend and tokens reported, request_count absent in the current
@@ -2986,20 +2835,10 @@ describe('fix-0 round-8 residuals', () => {
 });
 
 /**
- * Fix-11 round-9 residuals: AppState latch edge, retained Top-models under
- * offline, external-remedy native announcement, clipboard-retry verdicts,
- * section ErrorState mount announcements, PartialNotice announcement
- * counts, net-zero window copy, and the free-tier uncapped warning.
+ * AppState latch edge, retained Top-models under offline, external-remedy
+ * and clipboard announcements, net-zero copy, uncapped warning.
  */
-describe('fix-11 round-9 residuals', () => {
-  const fundedRow = (input: AnalyticsInput) => ({
-    date__day: input.timeRange!.start,
-    total_usage: 12.5,
-    request_count: 7,
-    tokens_prompt: 100,
-    tokens_completion: 50,
-  });
-
+describe('announcements, offline retention and latch re-arming', () => {
   it('keeps the credit-billing runaway warning for a non-free-tier uncapped key', async () => {
     givenApi({
       fetchKeyInfo: { ...KEY_FIXTURE, is_free_tier: false, limit: null, limit_remaining: null },

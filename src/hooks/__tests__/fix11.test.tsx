@@ -1,27 +1,5 @@
-/**
- * fix-11 lane pins for `src/hooks/queries.ts`:
- *
- *  - the now-bucket timer parks while its tab is blurred and re-buckets
- *    exactly once on return (no periodic fetches for tabs nobody sees);
- *  - `useModel` seeds reactively from a catalog that lands after mount, and
- *    a newer catalog record replaces a cached detail record;
- *  - per-model/generation queries carry the 5-minute gcTime;
- *  - the member-assignments key ends with the credential epoch;
- *  - structural sharing is back on for members/workspaces (stable data
- *    identity across byte-identical refetches);
- *  - stack-screen roster/budget hooks gate focus+reconnect refetch on
- *    navigation focus, and `useModels` refreshes on tab return but never
- *    on reconnect;
- *  - `normalizeListResponse` never invents a total for a bare array;
- *  - the three mutations that lacked the epoch guard (delete BYOK, upsert
- *    budget, delete budget) invalidate nothing after a swap, budget writes
- *    abort their pinned-secret retries on swap, and budget saves no longer
- *    refetch the workspaces list;
- *  - converged (404) budget/guardrail deletes settle as success inside the
- *    mutationFn, while a `bad_request` still fails.
- */
+/** Behaviour pins for `src/hooks/queries.ts`. */
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook } from '@testing-library/react-native';
 import React from 'react';
 
@@ -55,6 +33,15 @@ import {
   useUpsertWorkspaceBudget,
   useWorkspaceBudgetsWithEpoch,
 } from '../queries';
+import {
+  closeTrackedClients,
+  deferred,
+  flush,
+  invalidateCallsWith,
+  makeClient,
+  optionsOf,
+  wrapper,
+} from './queriesHarness';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
@@ -63,62 +50,15 @@ const mockedOpenrouter = openrouter as jest.Mocked<typeof openrouter>;
 const EPOCH_BEFORE = 41;
 const EPOCH_AFTER = 42;
 
-function wrapper(client: QueryClient) {
-  return function Wrapper({ children }: { children: React.ReactNode }) {
-    return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-  };
-}
-
-const openClients: QueryClient[] = [];
-
-function makeClient(): QueryClient {
-  const client = new QueryClient({
-    defaultOptions: {
-      // Mirrors `_layout`'s client default so inherited gcTime reads truthfully.
-      queries: { retry: false, gcTime: 30 * 60_000 },
-      mutations: { retry: false, gcTime: 60_000 },
-    },
-  });
-  openClients.push(client);
-  return client;
-}
-
 afterEach(() => {
-  while (openClients.length > 0) {
-    const client = openClients.pop();
-    client?.clear();
-    client?.unmount();
-  }
+  closeTrackedClients();
   jest.useRealTimers();
 });
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-}
 
 async function swapEpoch() {
   await act(async () => {
     useCredentialStore.setState({ epoch: EPOCH_AFTER });
   });
-}
-
-function invalidateCallsWith(client: QueryClient, queryKey: readonly unknown[]) {
-  const spy = client.invalidateQueries as unknown as jest.Mock;
-  return spy.mock.calls.filter(
-    (call) => JSON.stringify(call[0]?.queryKey) === JSON.stringify(queryKey)
-  );
 }
 
 beforeEach(() => {
@@ -299,19 +239,6 @@ describe('structural sharing on rosters', () => {
 /* ----------------------------------------------------------- focus gating -- */
 
 describe('focus-gated refetch policies', () => {
-  function optionsOf(client: QueryClient, key: readonly unknown[]) {
-    return client
-      .getQueryCache()
-      .getAll()
-      .find((q) => JSON.stringify(q.queryKey) === JSON.stringify(key))?.options as
-      | {
-          gcTime?: number;
-          refetchOnWindowFocus?: unknown;
-          refetchOnReconnect?: unknown;
-        }
-      | undefined;
-  }
-
   it('stack-screen hooks gate window-focus and reconnect on navigation focus', async () => {
     mockUseIsFocused.mockReturnValue(false);
     mockedOpenrouter.fetchOrganizationMembers.mockResolvedValue({

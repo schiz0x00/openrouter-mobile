@@ -1,26 +1,10 @@
 /**
- * The credential vault.
- *
- * OpenRouter credentials are bearer tokens with full account scope. They live
- * in exactly one place — the platform keychain via `expo-secure-store` (iOS
- * Keychain / Android Keystore) — and are read at request time, never written
- * into Redux/Zustand state that gets persisted, never logged, and never placed
- * in a URL.
- *
- * One active credential at a time. Its *tier* (regular inference key vs
- * Management key) is not chosen by us — it is detected from `GET /api/v1/key`
- * and drives the capability matrix in `lib/api/capabilities.ts`.
- *
- * Threat model, stated plainly, because the UI states it to the user too:
- *   - This raises the bar against casual extraction. It does not create a
- *     boundary. An attacker with the device unlocked, or with root/jailbreak
- *     and enough time, can read the Keychain.
- *   - A Management key can mint and delete every key on the account. It must
- *     therefore only ever be used in a first-party app the account owner
- *     installed on their own device, with an expiry they set, and the app
- *     says so before accepting one.
- *   - On iOS the Keychain survives reinstall for the same bundle id, so
- *     "delete the app" is not a revoke. On Android, uninstall does remove it.
+ * The credential vault. The secret lives only in the platform keychain
+ * (`expo-secure-store`), read at request time — never in persisted app
+ * state, logs, or URLs. One active credential; its tier is detected from
+ * `GET /api/v1/key`. This raises the bar against casual extraction but is
+ * not a boundary against an unlocked/rooted device; on iOS the Keychain
+ * entry survives reinstall, on Android uninstall removes it.
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -36,9 +20,7 @@ import {
   isAppStorageWriteSuppressed,
 } from './storageWriteSuppression';
 
-// The credential supersession token lives in its own module so the wipe can
-// claim it without importing `state/`; re-exported here for the modules that
-// bundle the credential primitives from the vault.
+// Re-exported for modules that bundle credential primitives from the vault.
 export {
   claimCredentialSupersession,
   credentialSuperseded,
@@ -55,11 +37,9 @@ const PROFILE_KEY = 'or.credentialProfile.v1';
 export type CredentialTier = 'regular' | 'management';
 
 /**
- * A transient keychain read failure, distinct from "no credential stored".
- * The native cause is kept private (never in `message`, which `toApiError`
- * would otherwise render verbatim); callers map this to a retryable,
- * non-auth error so a locked/busy keystore moment does not permanently
- * disconnect a valid stored credential.
+ * Transient keychain read failure, distinct from "no credential stored".
+ * The native cause stays out of `message` (callers render it verbatim);
+ * callers map this to a retryable, non-auth error.
  */
 export class VaultReadUnavailable extends Error {
   constructor(cause?: unknown) {
@@ -70,11 +50,9 @@ export class VaultReadUnavailable extends Error {
 }
 
 /**
- * A keychain write that timed out or rejected natively, typed at the vault
- * boundary. Distinct from `VaultReadUnavailable` so `connect()` can map a
- * failed *save* of a probe-verified key to the same retryable 'Secure store
- * unavailable.' without wrapping every rejection into the read error. The
- * native cause stays private/non-enumerable, never in `message`.
+ * Keychain write timeout/rejection, typed at the vault boundary so
+ * `connect()` maps a failed save to the same retryable error. The native
+ * cause stays private/non-enumerable, never in `message`.
  */
 export class VaultWriteUnavailable extends Error {
   constructor(cause?: unknown) {
@@ -86,43 +64,21 @@ export class VaultWriteUnavailable extends Error {
 
 /**
  * How far ahead of the device clock a stored `verifiedAt` may legitimately
- * be — a key verified moments ago on a clock a few minutes fast, or restored
- * from a backup made on a clock that has since been corrected. Anything
- * further out is corrupt/skewed data, not a verification time: left in place
- * it seeds `lastVerifiedAt` with a future timestamp, which pins the
- * foreground recency guard "fresh" for the whole skew and renders absurd
- * ages. Mirrors the public-cache layer's `CLOCK_SKEW_MS` (`queryCache.ts`).
+ * be. Further out is corrupt/skewed data: left in place it would pin the
+ * recency guard "fresh" and render absurd ages. Mirrors `queryCache.ts`.
  */
 const CLOCK_SKEW_MS = 5 * 60_000;
 
 /**
- * Deadline for every native vault operation. Every other native/network
- * surface in the app is deadline-bounded (HTTP, clipboard); the keychain
- * must be too, or a wedged Keystore read that never settles bricks launch
- * (`hydrate()` awaits both reads bare: perpetual skeletons, no error, no
- * retry) and a wedged write/delete wedges the serialised queue behind it —
- * connect/disconnect/wipe never advance. ~5s matches the clipboard budget:
- * far above a healthy keychain round trip, far below "wait forever".
- * A timed-out operation is abandoned *by its caller*, not cancelled (the
- * native call may still land later). Crucially it is not abandoned by the
- * mutation queue: `serialise` chains the queue tail — and the
- * `appliedGeneration` bump reads are gated on — onto the underlying native
- * promise itself, so no later mutation can overtake a write that is still in
- * flight and then be silently undone when that write lands. A save that
- * times out for its caller commits no mirror; when the abandoned native
- * write lands, the next cold read reconciles against what is actually in the
- * keychain. Reads awaiting the queue are deadline-bounded separately
- * (`awaitAppliedMutations` throws `VaultReadUnavailable`), so a wedged native
- * op surfaces as retryable-unavailable rather than hanging launch — but
- * mutations still apply strictly in request order behind it. The caller-facing
- * half of a mutation is bounded from *enqueue* time (`serialise` races the
- * returned promise against the same deadline), so a mutation queued behind a
- * never-settling native op settles for its caller instead of hanging forever;
- * its slot still runs, in order, whenever the wedged op finally settles, and
- * boundary wrappers translate that queued-deadline rejection into each
- * caller's contract (`clearCredential` → `false`, `persistProfile` and the
- * profile sweep → swallowed, `saveCredential` → `VaultWriteUnavailable`
- * for `connect`).
+ * Deadline for every native vault operation (~5s, like the clipboard budget):
+ * a wedged keychain read must not brick launch, and a wedged write must not
+ * wedge the queue forever. A timed-out op is abandoned by its caller, not
+ * cancelled — and crucially not by the queue: `serialise` chains the tail
+ * onto the underlying native promise, so no later mutation can overtake a
+ * still-in-flight write and be undone when it lands. Reads awaiting the
+ * queue are bounded separately (`VaultReadUnavailable`); mutation callers
+ * are bounded from enqueue time, and each boundary wrapper translates that
+ * rejection into its own contract (see the mutators).
  */
 const VAULT_OP_TIMEOUT_MS = 5_000;
 
@@ -147,8 +103,7 @@ function withVaultTimeout<T>(operation: Promise<T>): Promise<T> {
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new VaultTimeoutError()), VAULT_OP_TIMEOUT_MS);
   });
-  // The abandoned native operation may settle (or reject) long after the
-  // race is lost; that late rejection must not surface as unhandled.
+  // A late-settling abandoned op must not surface as unhandled.
   operation.catch(() => {});
   return Promise.race([operation, timeout]).finally(() => {
     if (timer) clearTimeout(timer);
@@ -156,10 +111,8 @@ function withVaultTimeout<T>(operation: Promise<T>): Promise<T> {
 }
 
 /**
- * A stored `verifiedAt` is only usable inside `[0, now + CLOCK_SKEW_MS]`.
- * Negative (corrupt/restored) and far-future (clock set ahead, then
- * corrected) values degrade to absent — malformed metadata already degrades
- * rather than discarding a good label/tier (see `parseStoredProfile`).
+ * A stored `verifiedAt` is usable only inside `[0, now + CLOCK_SKEW_MS]`;
+ * negative/far-future values degrade to absent (see `parseStoredProfile`).
  */
 function validVerifiedAt(value: unknown): number | undefined {
   if (typeof value !== 'number' || !Number.isFinite(value)) return undefined;
@@ -178,11 +131,7 @@ export interface CredentialProfile {
 }
 
 interface SecureStoreWriteOptions {
-  /**
-   * Namespaces the entry in the iOS Keychain. Set on every write and omitted
-   * on no write, because an entry written with a service cannot be read back
-   * without one.
-   */
+  /** iOS Keychain namespace; must be set on every write and every read alike. */
   keychainService?: string;
   keychainAccessible?: unknown;
 }
@@ -200,18 +149,11 @@ interface SecureStoreLike {
 const KEYCHAIN_SERVICE = 'ai.openrouter.mobile.credential';
 
 /**
- * On web `expo-secure-store` has no backend. We refuse to store the credential
- * at all rather than falling back to `localStorage`, which is readable by any
- * script on the origin. Web therefore requires the key to be held in memory
- * for the session only, and says so.
- *
- * The platform, not the DOM. This used to read `typeof document !== 'undefined'`,
- * which is false while the web build is statically rendered in Node: the served
- * HTML then claimed the key was in the platform keychain while the browser said
- * memory-only. That is a false security claim in the artifact a crawler or a
- * JS-disabled client sees, and it was the text mismatch that made React discard
- * the server-rendered tree on hydration. `Platform.OS` is `'web'` in both
- * places, so the claim is the same wherever it is rendered.
+ * On web there is no secure store, so the credential is held in memory for
+ * the session only — never `localStorage`, which any origin script can read.
+ * Keyed on `Platform.OS`, not the DOM: during static rendering in Node there
+ * is no `document`, and a DOM check would falsely claim keychain storage in
+ * the served HTML (and mismatch the hydrated tree).
  */
 const isWeb = Platform.OS === 'web';
 
@@ -224,93 +166,49 @@ function secureStore(): SecureStoreLike | null {
   }
 }
 
-/**
- * In-memory mirror of the secret, so that a burst of parallel analytics
- * queries does not do a Keychain round-trip each. Never serialised, never
- * persisted, cleared on sign-out and on credential change.
- */
+/** In-memory mirror, so parallel queries skip a Keychain round-trip each. Never persisted. */
 let memorySecret: string | null = null;
 let memoryProfile: CredentialProfile | null = null;
 
 /**
- * Two counters, because "requested" and "applied" are different facts and a
- * read must not confuse them.
- *
- * `requestedGeneration` is bumped synchronously when a mutation is
- * *requested* — before its durable write, which is the whole point. A read
- * that was already in flight when a mutation was requested is holding a value
- * read from the old state; publishing that value into the mirror can undo a
- * `clearCredential()` that has already resolved. The wipe reports success, and
- * the app keeps authenticating with a secret the user was told had been
- * deleted. Reads therefore capture this counter before they await, publish
- * only if it is unchanged, and ask again when it moved.
- *
- * `appliedGeneration` is bumped by each queue slot as it *applies* its
- * mutation. While `applied < requested` the mirror still describes a
- * superseded state, so a read must not serve it — nor fall through to the
- * keychain, whose value is equally pre-mutation. Reads await the queue tail
- * until the counters meet (read-your-writes), then serve the mirror. This is
- * what stops a disconnect queued behind a slow save from still authenticating
- * requests with the old credential, and a read during connect from
- * authenticating as the previous account.
+ * "Requested" vs "applied" generations. `requestedGeneration` bumps
+ * synchronously at mutation request: a read already in flight holds a
+ * pre-mutation value, and publishing it could undo a resolved clear — so
+ * reads capture the counter, publish only if unchanged, else re-ask.
+ * `appliedGeneration` bumps as each queue slot applies; while
+ * `applied < requested` reads await the queue tail (read-your-writes)
+ * instead of serving the stale mirror or keychain.
  */
 let requestedGeneration = 0;
 let appliedGeneration = 0;
 
 /**
- * The same requested/applied pair, narrowed to *secret* mutations (`save` /
- * `clear`) only. Profile-only mutations (`persistProfile`, the profile
- * sweep) claim the main generation above — they must, so a read in flight
- * cannot publish a stale value over them and `loadProfile` still waits for
- * a pending profile write — but they do not touch the secret, so
- * `loadCredential` must not wait for them: while only a profile write is
- * pending (`appliedSecret === requestedSecret` yet `applied < requested`),
- * the memory mirror already describes the current secret and is served
- * immediately. Holding every pinned credential read behind an AsyncStorage
- * `setItem` coupled request latency to flash speed on low-end Android for
- * no benefit — `verify()` fires that write on most cold launches (whenever
- * the stored `verifiedAt` is over an hour stale). The values held here are
- * main-generation numbers of the last secret mutation claimed/applied, so
- * the pair compares correctly against intervening profile-only claims.
+ * The same pair narrowed to *secret* mutations (`save`/`clear`) only.
+ * Profile-only mutations claim the main generation (so in-flight reads
+ * cannot publish over them and `loadProfile` waits for them) but must not
+ * make `loadCredential` wait behind an AsyncStorage write: the mirror
+ * already describes the current secret. Values are main-generation numbers
+ * of the last secret mutation claimed/applied.
  */
 let requestedSecretGeneration = 0;
 let appliedSecretGeneration = 0;
 
-/**
- * How many times a read will re-ask the keychain when a mutation keeps
- * overtaking it. A vault under three consecutive mutation races has no stable
- * answer to give, and `null` is the answer every caller fails closed on.
- */
+/** Re-ask limit when mutations keep overtaking a read; then fail closed (throw). */
 const READ_ATTEMPTS = 3;
 
 /**
- * The tail of the vault's mutation queue.
- *
- * Every durable mutation runs to completion before the next one starts. Without
- * this, two writes interleave inside the keychain (the native module applies
- * them in whatever order it finishes), and — worse — a `clearCredential()`
- * racing a `saveCredential()` can let the *save* land last. That is how a
- * sign-out ends up leaving a live key in the Keychain, resurrected at the next
- * launch. Serialising makes the vault's final state the last *requested*
- * mutation's, which is the only ordering a caller can reason about.
+ * Mutation queue tail: every durable mutation completes before the next
+ * starts, so the final state is the last *requested* mutation's (a save
+ * landing after a clear would resurrect a signed-out key).
  */
 let mutationQueue: Promise<unknown> = Promise.resolve();
 
 /**
- * What a mutation slot hands back: the caller-facing `result`, plus the
- * underlying native operation it races. The two settle at different times on
- * purpose — `result` rejects at the 5s caller deadline, while `underlying`
- * settles only when the native call itself does (which may be seconds later,
- * or, for a wedged keychain, much later). The queue tail and the
- * `appliedGeneration` bump chain onto `underlying`, never onto `result`:
- * releasing the slot when the *race* times out would let a later
- * disconnect/wipe complete (and report success) in the gap, after which the
- * abandoned write lands and resurrects the very credential the user deleted —
- * the next cold load reads it straight back out of the keychain. Chaining on
- * the native promise makes "last requested mutation is the state left at
- * rest" hold even across timeouts; the inverse hole (an abandoned delete
- * landing after a later save, silently emptying the vault) closes the same
- * way. `underlying` is pre-swallowed (never rejects) when handed over.
+ * A mutation slot's two promises: `result` (caller-facing, deadline-raced)
+ * and `underlying` (the native op, pre-swallowed). The queue tail and the
+ * applied-generation bump chain onto `underlying`, never `result`: releasing
+ * the slot at the caller's timeout would let a later wipe report success in
+ * the gap, after which the abandoned write resurrects the deleted credential.
  */
 interface SerialisedMutation<T> {
   result: Promise<T>;
@@ -328,21 +226,11 @@ function serialise<T>(
     underlying = handle.underlying;
     return handle.result;
   });
-  // The queue tail advances — and this generation counts as applied — only
-  // once the underlying native op has settled, however long after the
-  // caller-facing race gave up. Reads waiting on the tail cannot hang
-  // forever behind a wedged op: `awaitAppliedMutations` bounds its own wait
-  // and throws `VaultReadUnavailable`. Later *mutation slots* do wait, by
-  // design: applying them out of order is how a deleted credential
-  // resurrects. But their *callers* must not wait forever behind that slot:
-  // the returned promise races `run` against a deadline armed here, at
-  // enqueue, so a mutation queued behind a never-settling native op rejects
-  // `VaultTimeoutError` in bounded time even though its own slot — and the
-  // in-slot `withVaultTimeout` races inside it — have not started yet. The
-  // tail/`appliedGeneration` chain stays on the un-raced `run` + `underlying`,
-  // so the timed-out caller's slot still applies strictly in order when the
-  // wedged op settles. Boundary wrappers translate the queued-deadline
-  // rejection per contract (see the mutators below).
+  // Tail/applied advance only when the underlying native op settles (see
+  // `SerialisedMutation`). Later slots wait behind a wedged op by design,
+  // but their callers do not: the returned promise races an enqueue-armed
+  // deadline, while the slot still applies in order when the op settles.
+  // Boundary wrappers translate that rejection per contract.
   const applied = run
     .then(
       () => undefined,
@@ -361,8 +249,7 @@ function serialise<T>(
         appliedSecretGeneration = generation;
       }
     });
-  // The queue must never reject: one failed write would otherwise make every
-  // later mutation reject with a stale error.
+  // The queue must never reject, or every later mutation inherits the error.
   mutationQueue = applied.then(
     () => undefined,
     () => undefined
@@ -371,23 +258,15 @@ function serialise<T>(
 }
 
 /**
- * Waits until every mutation requested so far has applied.
- *
- * Awaiting the queue *tail* is the wait; the loop only exists for a mutation
- * requested while the wait was in flight, which appends a new tail. Every
- * generation bumper goes through `serialise`, so a changed tail is the signal
- * that the requested counter moved again.
+ * Waits until every mutation requested so far has applied. The loop only
+ * covers a mutation requested mid-wait, which appends a new tail.
  */
 async function awaitAppliedMutations(): Promise<void> {
   while (appliedGeneration < requestedGeneration) {
     const tail = mutationQueue;
     try {
-      // Bounded separately from the queue itself: the tail now waits on the
-      // underlying native op, which may outlive the caller's 5s deadline by
-      // seconds on a wedged Keystore. A read surfaces that as retryable
-      // `VaultReadUnavailable` instead of hanging behind it — callers map it
-      // to a non-auth error that preserves the session (contrast a genuine
-      // `null`, which reads as authoritative absence).
+      // Bounded separately: a wedged tail surfaces as retryable-unavailable,
+      // not a hang (contrast genuine `null` = authoritative absence).
       await withVaultTimeout(tail);
     } catch (err) {
       if (err instanceof VaultTimeoutError) throw new VaultReadUnavailable(err);
@@ -398,12 +277,8 @@ async function awaitAppliedMutations(): Promise<void> {
 }
 
 /**
- * Claims the next generation for a mutation about to be queued. Synchronous,
- * before any await, so a read that starts after this call can see that the
- * mirror is stale. Secret mutations (`save`/`clear`) also claim the secret
- * generation pair, synchronously, so `loadCredential` waits for them (and
- * only them) before serving the mirror; profile-only mutations claim the
- * main generation solely to stale-date in-flight reads.
+ * Claims the next generation synchronously, before any await, so later reads
+ * see the mirror as stale. Secret mutations also claim the secret pair.
  */
 function claimGeneration(secretMutation = false): number {
   requestedGeneration += 1;
@@ -412,91 +287,62 @@ function claimGeneration(secretMutation = false): number {
 }
 
 /**
- * The in-flight native read, shared between concurrent callers.
- *
- * Launch starts reads twice by construction: `primeVault()` fires both at
- * import time and `hydrate()` reads again after the first render. The
- * in-memory mirrors only help a caller that arrives *after* a read resolves,
- * so two reads started before either resolves each issued their own native
- * `getItemAsync` — a duplicate Android Keystore decrypt on the longest wait
- * of launch, exactly what priming was supposed to make free.
- *
- * Joining happens only at the native-read step of each caller's own loop
- * (after its pending-mutation wait), never at the public API: the
- * generation/mutation-wait logic stays per-caller. The shared entry carries
- * the generation captured when the native read *started*, and a joiner
- * compares against that — not against its own start. A read that began
- * before a mutation was requested may be holding the pre-mutation value no
- * matter when a later caller joins it, so comparing against the joiner's
- * generation would let a post-wipe joiner publish the wiped secret. The
- * entry clears on settle (identity-checked), so a later read after a `null`
- * result — which publishes nothing to the mirror — issues a fresh read.
+ * In-flight native read shared between concurrent callers (launch reads
+ * twice: `primeVault()` at import, `hydrate()` after first render — joining
+ * avoids a duplicate Keystore decrypt). The entry carries the generation at
+ * read *start*; joiners compare against that, not their own start, so a
+ * pre-wipe read cannot let a post-wipe joiner publish the wiped value. The
+ * entry clears on settle, so a later read after a `null` re-reads natively.
  */
 interface SharedRead<T> {
   generation: number;
   promise: Promise<T>;
 }
 
-let sharedSecretRead: SharedRead<string | null> | null = null;
-let sharedProfileRead: SharedRead<string | null> | null = null;
+const sharedSecretReadSlot: { current: SharedRead<string | null> | null } = { current: null };
+const sharedProfileReadSlot: { current: SharedRead<string | null> | null } = { current: null };
+
+function joinOrStartSharedRead<T>(
+  slot: { current: SharedRead<T> | null },
+  start: () => Promise<T>
+): SharedRead<T> {
+  if (slot.current) return slot.current;
+  const promise = start();
+  const shared: SharedRead<T> = { generation: requestedGeneration, promise };
+  slot.current = shared;
+  const clear = () => {
+    if (slot.current === shared) slot.current = null;
+  };
+  shared.promise.then(clear, clear);
+  return shared;
+}
 
 function readSecretShared(store: SecureStoreLike): SharedRead<string | null> {
-  if (sharedSecretRead) return sharedSecretRead;
-  const promise = withVaultTimeout(
-    store.getItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE })
+  return joinOrStartSharedRead(sharedSecretReadSlot, () =>
+    withVaultTimeout(store.getItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE }))
   );
-  const shared: SharedRead<string | null> = { generation: requestedGeneration, promise };
-  sharedSecretRead = shared;
-  const clear = () => {
-    if (sharedSecretRead === shared) sharedSecretRead = null;
-  };
-  promise.then(clear, clear);
-  return shared;
 }
 
 function readProfileShared(): SharedRead<string | null> {
-  if (sharedProfileRead) return sharedProfileRead;
-  const promise = withVaultTimeout(AsyncStorage.getItem(PROFILE_KEY));
-  const shared: SharedRead<string | null> = { generation: requestedGeneration, promise };
-  sharedProfileRead = shared;
-  const clear = () => {
-    if (sharedProfileRead === shared) sharedProfileRead = null;
-  };
-  promise.then(clear, clear);
-  return shared;
+  return joinOrStartSharedRead(sharedProfileReadSlot, () =>
+    withVaultTimeout(AsyncStorage.getItem(PROFILE_KEY))
+  );
 }
 
 /**
- * The stored-label rules, sharing the schema boundary's strip set
- * (`lib/format/display.ts`, the one table `DISPLAY_CONTROL_RE` and its
- * per-code-point predicate derive from): strip C0/C1 controls, the bidi
- * marks/overrides/isolates (U+061C, U+200E/U+200F, U+202A-U+202E,
- * U+2066-U+2069, U+FEFF) and the zero-display spoofers (U+00AD, U+034F,
- * U+115F/U+1160, U+17B4-U+17B5, U+180E, U+200B, U+2060-U+2069 contiguous,
- * U+20D0-U+20FF, U+3164, U+FFA0, U+FFF9-U+FFFB, Unicode tags
- * U+E0001/U+E0020-U+E007F) that let a crafted label visually reorder or
- * spoof the text beside it — tag characters can even encode invisible ASCII
- * inside the rendered label — trim, and cap at 256 code points via a
- * bounded scan. Returns `undefined` when nothing usable remains — the
- * schema boundary's "label dropped" outcome, which is what makes the
- * caller's mask fallback fire instead of a blank ever being persisted or
- * rendered. (This used to hand-mirror those ranges with literal invisible
- * characters embedded in the regex; the copies drifted and narrower
- * stripping let legacy invisibles survive restore, hence the shared table
- * and the parity test against `keyInfoSchema` in `vault.test.ts`.)
+ * Stored-label rules, sharing the schema boundary's strip set
+ * (`lib/format/display.ts`): strip invisibles/bidi/spoofers, trim, cap at
+ * 256 code points. `undefined` when nothing usable remains, so the caller's
+ * mask fallback fires instead of a blank being persisted or rendered.
  */
 const STORED_LABEL_MAX_CODE_POINTS = 256;
 
 const STORED_WHITESPACE_CP_RE = /^\s$/u;
 
 /**
- * Strips invisibles, trims, and caps at `maxCodePoints` without materialising
- * the whole stored string as a code-point array (the old `[...stripped]`
- * cap allocated one array entry per code point of an arbitrarily long
- * crafted/legacy value). Mirrors `sanitizeBoundedString` in `schemas.ts`:
- * values within the cap take the plain replace+trim path; longer values are
- * scanned code point by code point and the scan stops once the cap is kept
- * — O(cap) memory, trailing whitespace held back so it never fills the cap.
+ * Strip + trim + cap without materialising the whole string: short values
+ * take replace+trim; longer ones scan and stop at the cap (O(cap) memory,
+ * trailing whitespace never fills the cap). Mirrors `schemas.ts`.
  */
 function sanitiseStoredBoundedString(value: string, maxCodePoints: number): string {
   if (value.length <= maxCodePoints) {
@@ -538,37 +384,19 @@ function sanitiseStoredLabel(value: unknown): string | undefined {
 }
 
 /**
- * Sanitise, then run-only-mask a stored label (`maskApiKeyLabel('', …)` in
- * `lib/analytics/series.ts`): a legacy profile persisted by a pre-fix build
- * can carry the raw 64-hex key hash *as* its label (the server returns the
- * hash in the label column for unnamed keys), possibly grouped/interleaved
- * or with a word affixed — `maskApiKeyLabel`'s unconditional 64+-hex-run
- * clause catches every one of those shapes without needing the secret,
- * which this read boundary does not have. Safe labels pass through
- * unchanged; the fail-safe direction (a legitimate 64+-hex name masking)
- * is the documented acceptable error for a credential.
- *
- * This is the read/write choke point for the vault profile, so masking here
- * covers what the store's connect/verify-time masking cannot: a profile
- * installed verbatim by `hydrate()` (normal branch and the
- * `VaultReadUnavailable` branch alike — both arrive via `loadProfile()`),
- * whose raw hash would otherwise render and be spoken on Overview until a
- * successful online verify re-persists it, indefinitely for a user who
- * launches offline. It also covers direct `persistProfile`/`saveCredential`
- * callers that never masked. `undefined` (blank after stripping) passes
- * through so the caller's existing blank-label handling is unchanged.
+ * Sanitise, then run-only-mask a stored label (`maskApiKeyLabel('', …)`):
+ * a legacy profile can carry the raw 64-hex key hash as its label, and this
+ * read/write choke point is the only boundary every install path crosses
+ * (e.g. `hydrate()` installing it offline, where it would otherwise render
+ * verbatim until an online verify). The mask needs no secret. `undefined`
+ * (blank) passes through unchanged.
  */
 function sanitiseAndMaskStoredLabel(value: unknown): string | undefined {
   const sanitised = sanitiseStoredLabel(value);
   return sanitised === undefined ? undefined : maskApiKeyLabel('', sanitised);
 }
 
-/**
- * `userId` is a machine string, so it gets the schema boundary's machine
- * treatment (`strOrNull` in `schemas.ts`): same invisible-strip, trim, and a
- * 4096-code-point cap, blank degrading to `null` rather than passing a
- * crafted/legacy value through verbatim into the connected identity.
- */
+/** `userId` gets the machine-string treatment (`strOrNull`): strip, trim, 4096 cap, blank → `null`. */
 const STORED_USER_ID_MAX_CODE_POINTS = 4096;
 
 function sanitiseStoredUserId(value: unknown): string | null {
@@ -580,61 +408,27 @@ function sanitiseStoredUserId(value: unknown): string | null {
 /** Structured-clone-safe shape handed to anything that must not see the key. */
 function sanitiseProfile(profile: CredentialProfile): CredentialProfile {
   return {
-    // A blank label degrades to `undefined` at runtime (the cast is the
-    // type/value gap, documented here rather than hidden): `JSON.stringify`
-    // then omits the key from the persisted mirror, and the next cold read
-    // drops the profile and re-verifies to the masked label. Callers in
-    // `state/credential.ts` already mask a blank fresh label before calling,
-    // so this is only the legacy/direct-call path. Never persist the raw
-    // blank/control-laden value.
+    // Blank → `undefined` at runtime (the cast): stringify then omits the
+    // key, and the next cold read drops the profile to re-verify masked.
     label: sanitiseAndMaskStoredLabel(profile.label) as string,
     tier: profile.tier,
     userId: sanitiseStoredUserId(profile.userId),
-    // Never mirror or persist a verification time the device clock cannot
-    // mean: a future/negative `verifiedAt` handed in here would re-seed the
-    // same absurd value on every cold launch (see `validVerifiedAt`).
+    // Never persist a `verifiedAt` the device clock cannot mean.
     verifiedAt: validVerifiedAt(profile.verifiedAt),
   };
 }
 
 /**
- * Validates a profile read back from storage before anything trusts it for
- * the optimistic-connected path.
- *
- * The stored value is cast, not checked, on the way in — so a corrupt or
- * legacy write (a bare JSON string, a tier with drifted whitespace, a label
- * that is not a string) used to be sanitised into a truthy profile with a
- * garbage tier, and `hydrate()` then started the session connected under
- * anonymous capabilities. Anything that is not exactly
- * `{ label: string, tier: 'regular' | 'management' }` is dropped: the caller
- * clears the stored key and the session falls back to a full re-verify.
- * The label goes through the schema-boundary rules (`sanitiseStoredLabel`:
- * invisibles stripped, trimmed, capped at 256 code points) — a legacy `''`
- * or whitespace/control-only label is blank after stripping, so the label
- * is dropped; label is required on `CredentialProfile` (Overview/Settings
- * render it directly), so a profile with no usable label is dropped whole
- * and the re-verify that follows re-persists the masked label, exactly the
- * schema boundary's blank-label-to-mask fallback. A sanitised label that is
- * (or carries) a raw 64-hex hash is additionally run-only-masked here
- * (`sanitiseAndMaskStoredLabel`): the optimistic-connected install must
- * never render the stored hash verbatim while offline, and `loadProfile`
- * re-persists the masked profile so the scrub reaches disk too.
- * `userId`/`verifiedAt` are metadata the probe refreshes anyway, so a
- * malformed one degrades to absent rather than discarding a good label/tier.
- * For `verifiedAt` "malformed" includes out-of-range values the finite check
- * alone let through: a far-future timestamp (clock ahead at connect/backup,
- * then corrected) would seed `lastVerifiedAt` in the future — the foreground
- * recency guard reads a negative delta as "fresh" and silently skips
- * re-verification for the whole skew, and an unchanged profile is never
- * re-persisted over it — while a negative value renders absurd ages. Both
- * degrade to absent here (`validVerifiedAt`), keeping label/tier.
+ * Validates a stored profile before the optimistic-connected path trusts
+ * it. Anything not exactly `{ label: string, tier: 'regular'|'management' }`
+ * (label sanitised + hash-masked, blank after stripping = dropped whole) is
+ * dropped, forcing a full re-verify — a corrupt tier must never start the
+ * session connected. Malformed `userId`/`verifiedAt` degrade to absent.
  */
 function parseStoredProfile(raw: unknown): CredentialProfile | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const record = raw as Record<string, unknown>;
-  // Masked, not merely sanitised: a legacy/backup-restored profile may carry
-  // the raw key hash as its label (see `sanitiseAndMaskStoredLabel`), and
-  // this parse is the only boundary every cold-launch install path crosses.
+  // Masked, not merely sanitised: the only boundary every cold-launch install crosses.
   const label = sanitiseAndMaskStoredLabel(record.label);
   if (label === undefined) return null;
   if (record.tier !== 'regular' && record.tier !== 'management') return null;
@@ -647,19 +441,11 @@ function parseStoredProfile(raw: unknown): CredentialProfile | null {
 }
 
 /**
- * The raw profile write, or `undefined` when no write should happen: web
- * (AsyncStorage is localStorage and the profile must not persist there — the
- * memory mirror serves the session), and post-wipe suppression (a queued
- * write landing after the wipe sweep must not resurrect
- * `or.credentialProfile.v1`; see `storageWriteSuppression.ts`). Returning the
- * raw promise lets each mutator hand it (or a composite containing it) to
- * `serialise` as the underlying op the queue tail waits on, so a slow profile
- * write cannot be overtaken by a later clear's remove — and lets the slot
- * race it against the caller deadline and swallow a profile-cache loss,
- * which is never fatal: losing the profile only costs the next launch its
- * optimistic session, never the credential itself. The direct write (no
- * queue hop) is the one `saveCredential` uses inside its own slot — queueing
- * a second mutation from inside a slot would deadlock against itself.
+ * The raw profile write, or `undefined` on web (mirror serves the session)
+ * and under post-wipe suppression (a queued write must not resurrect the
+ * swept key). Returned raw so mutators hand it to `serialise` as the
+ * underlying op; `saveCredential` uses it directly inside its own slot
+ * (queueing from inside a slot would deadlock).
  */
 function profileWriteUnderlying(profile: CredentialProfile): Promise<void> | undefined {
   if (isWeb) return undefined;
@@ -670,20 +456,10 @@ function profileWriteUnderlying(profile: CredentialProfile): Promise<void> | und
 }
 
 /**
- * Persists a refreshed profile without touching the keychain.
- *
- * `verify()` learns the authoritative label/tier/userId on every launch and
- * foreground; before this existed the only writer was `saveCredential` at
- * connect time, whose own failure is swallowed — so a renamed key kept
- * showing its stale label forever, and a lost first write repeated the cold
- * `checking` path on every launch. Serialised behind the mutation queue like
- * every other vault write, so a disconnect requested after this call still
- * wins: its slot runs last and removes the profile this one wrote. It claims
- * only the main generation, never the secret one, so a pending profile write
- * does not make `loadCredential` wait (see the secret-generation pair).
- * A queued-deadline rejection (wedged ahead of it in the queue) is swallowed:
- * the profile is a cache, and the slot still applies in order behind the
- * wedged op whenever that settles.
+ * Persists a refreshed profile without touching the keychain. Serialised
+ * like every vault write (a later disconnect still wins) and claims only
+ * the main generation, so `loadCredential` never waits behind it. A
+ * queued-deadline rejection is swallowed: the profile is a cache.
  */
 export function persistProfile(profile: CredentialProfile): Promise<void> {
   const generation = claimGeneration();
@@ -696,10 +472,7 @@ export function persistProfile(profile: CredentialProfile): Promise<void> {
         try {
           await withVaultTimeout(underlying);
         } catch {
-          // The profile is a cache for UI speed; losing it is not fatal. The
-          // queue tail still waits on `underlying` below, so this write
-          // cannot land after a later clear's remove and resurrect the
-          // profile on disk.
+          // Profile loss is non-fatal; the tail still waits on `underlying`.
         }
       }
     })();
@@ -716,24 +489,11 @@ export function isEphemeralStorage(): boolean {
 }
 
 /**
- * Stores the credential, then mirrors it in memory.
- *
- * The order is load-bearing. `memorySecret` is what `loadCredential()`
- * short-circuits on, so publishing it *before* the keychain write means a
- * `setItemAsync` rejection (keychain unavailable, entry limit reached, device
- * locked at the moment of the write) leaves a live secret that every request
- * keeps authenticating with, while the store reports the connect as failed and
- * nothing in the session ever clears it. Committing the mirror only after the
- * durable write resolves means "the app holds a credential" and "the app
- * believes it holds a credential" can never disagree.
- *
- * The profile write moves down with it: persisting a profile for a credential
- * that was never stored survives a relaunch and makes `loadProfile()` disagree
- * with `loadCredential()` across sessions.
- *
- * Serialised behind `mutationQueue`: a later mutation (a disconnect, a second
- * connect) is requested after this one, so it also *applies* after it, meaning
- * the last-requested state is the state the vault is left in.
+ * Stores the credential, then mirrors it in memory. The order is
+ * load-bearing: publishing the mirror before the keychain write lands would
+ * authenticate with a secret the durable write never confirmed (and persist
+ * a profile for a credential that was never stored). Serialised, so the
+ * last-requested mutation is the state left at rest.
  */
 export function saveCredential(secret: string, profile: CredentialProfile): Promise<void> {
   const generation = claimGeneration(true);
@@ -741,17 +501,11 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
     generation,
     () => {
       let underlying: Promise<unknown> | undefined;
-      // The composite underlying handed to the queue must settle only after
-      // BOTH native writes this slot performs: the keychain secret write and
-      // the AsyncStorage profile write below. `profileSettled` resolves when
-      // the profile write settles, or at the points where this slot decides
-      // no profile write will start (secret write failed/timed out for the
-      // caller, or the write is web/suppressed). Chaining the profile leg
-      // only onto the secret leg would release the tail while a >5s profile
-      // `setItem` is still in flight (its caller race already swallowed the
-      // timeout), and a later clear's `removeItem` — issued before the
-      // abandoned `setItem` lands — would be overwritten by it, resurrecting
-      // `or.credentialProfile.v1` after the wipe reported it deleted.
+      // The composite underlying settles only after BOTH native writes (secret
+      // + profile): `profileSettled` resolves when the profile write settles
+      // or when this slot decides none will start. Chaining only onto the
+      // secret leg would let a later clear's remove be overwritten by a slow
+      // abandoned profile `setItem`.
       let resolveProfileSettled!: () => void;
       const profileSettled = new Promise<void>((resolve) => {
         resolveProfileSettled = resolve;
@@ -759,28 +513,15 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
       const result = (async () => {
         const store = secureStore();
         if (store) {
-          // Deadline-bounded for the caller inside the slot: a hung keychain
-          // write rejects (connect surfaces the failure) instead of hanging the
-          // connect attempt forever. But the queue tail waits on the underlying
-          // native write (handed to `serialise` below), NOT on this race: on
-          // timeout the mirror is deliberately NOT committed — the abandoned
-          // native write may still land later, and a later mutation (a
-          // disconnect/wipe clear) must not complete in the gap only for that
-          // write to resurrect the credential afterwards. When the native write
-          // does land, it lands *inside* its queue slot — before any later
-          // mutation's slot starts — and a cold read reconciles against the
-          // keychain; publishing the secret here would let the app authenticate
-          // with a credential the durable write never confirmed.
+          // Caller-bounded inside the slot, but the tail waits on the native
+          // write, not this race — and on timeout the mirror is NOT committed:
+          // the abandoned write may still land later, inside its slot, where
+          // a cold read reconciles against the keychain.
           const nativeWrite = invokeNative(() =>
             store.setItemAsync(SECRET_KEY, secret, {
               keychainService: KEYCHAIN_SERVICE,
-              // iOS: readable only while the device is unlocked (keychainAccessible is
-              // @platform ios in expo-secure-store and is silently dropped on Android,
-              // where no requireAuthentication is passed either — the app has no
-              // biometric gate, so the Android entry is Keystore-protected after
-              // first unlock). Never migrated to a new device by a backup restore.
-              // A credential that rides a backup onto
-              // another phone is a credential the user never meant to share.
+              // iOS only (silently dropped on Android): readable only while
+              // unlocked, never migrated by a backup restore.
               keychainAccessible: (
                 SecureStore as unknown as { WHEN_UNLOCKED_THIS_DEVICE_ONLY?: unknown }
               ).WHEN_UNLOCKED_THIS_DEVICE_ONLY,
@@ -790,12 +531,8 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
           try {
             await withVaultTimeout(nativeWrite);
           } catch (err) {
-            // No profile write will start from this slot (the mirror is not
-            // committed either); release the profile leg so the composite
-            // underlying settles exactly when the abandoned secret write does.
-            // Surface the failure as the typed write-unavailable error at
-            // this boundary (timeout and native rejection alike) so
-            // `connect()` maps it without a broad catch-all wrap.
+            // No profile write starts; release its leg so the composite
+            // settles with the abandoned secret write. Typed at this boundary.
             resolveProfileSettled();
             throw new VaultWriteUnavailable(err);
           }
@@ -804,16 +541,9 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
         // session-only). Nothing above this line may mutate the mirror.
         memorySecret = secret;
         memoryProfile = sanitiseProfile(profile);
-        // A successful (re)connect after a wipe: the wipe suppressed app-storage
-        // writes and public-query-cache persistence for the rest of the process
-        // (see `storageWriteSuppression.ts` / `queryCache.ts`), which would
-        // otherwise strand this reconnected session unable to persist the
-        // profile mirrored below or any later preference until relaunch. Clear
-        // both — but only if this save is still the current mutation
-        // (`requestedGeneration` unchanged since this save was claimed): a
-        // disconnect/wipe requested while the keychain write was in flight
-        // superseded this save, and its slot must not undo that wipe's
-        // suppression.
+        // A successful (re)connect after a wipe must clear the wipe's
+        // write suppression — but only if this save is still the current
+        // mutation; a superseding disconnect/wipe must not be undone.
         if (requestedGeneration === generation) {
           clearAppStorageWritesSuppressed();
           clearPersistSuppressed();
@@ -824,16 +554,12 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
           try {
             await withVaultTimeout(profileRaw);
           } catch {
-            // The profile is a cache for UI speed; losing it is not fatal. The
-            // queue tail still waits on the composite underlying above, so this
-            // write cannot land after a later clear's remove.
+            // Profile loss is non-fatal; the tail still waits on the composite.
           }
         } else {
           resolveProfileSettled();
         }
-        // Web: a successful connect invalidates any cross-tab clear tombstone, so
-        // a stale tombstone in a fresh/another tab cannot instantly re-wipe this
-        // session (see the cross-tab section below).
+        // Web: a successful connect invalidates any cross-tab clear tombstone.
         if (isWeb) broadcastCredentialConnected();
       })();
       return { result, underlying };
@@ -843,29 +569,12 @@ export function saveCredential(secret: string, profile: CredentialProfile): Prom
 }
 
 /**
- * Reads the stored secret.
- *
- * Read-your-writes first: while a *secret* mutation is requested but not yet
- * applied (`appliedSecret < requestedSecret`), the mirror and the keychain
- * both still describe the superseded credential, so the read awaits the
- * queue tail and only then serves the mirror. Serving the old secret in that
- * window is how a request issued during a sign-out — or a read during
- * connect — authenticated as the wrong account. A merely *profile* mutation
- * pending (the common `verify()` persist behind a cold launch) does not
- * trigger the wait: it cannot change the secret the mirror holds, so the
- * read falls through to the mirror/keychain below instead of sitting behind
- * an AsyncStorage write.
- *
- * With nothing pending, the mirror short-circuits; a cold read falls through
- * to the keychain under a generation guard, so a value read before a mutation
- * was requested is never published over that mutation's result. Bounded by
- * `READ_ATTEMPTS` as a fail-closed backstop: a read that keeps losing
- * generation races to mutations claimed during it has no stable answer, so
- * it throws `VaultReadUnavailable` — like the timeout/throw path above —
- * rather than returning the `null` that genuine absence returns. Callers
- * branch on `null` as authoritative absence (delete the stored profile,
- * settle disconnected), and a merely inconclusive read must not be allowed
- * to strand a valid stored credential until relaunch.
+ * Reads the stored secret. While a *secret* mutation is requested but not
+ * applied, both mirror and keychain describe the superseded credential, so
+ * await the tail first (a pending profile-only write does not trigger this).
+ * Cold reads are generation-guarded; losing every race throws
+ * `VaultReadUnavailable` — inconclusive must never read as the `null` that
+ * callers treat as authoritative absence.
  */
 export async function loadCredential(): Promise<string | null> {
   const store = secureStore();
@@ -880,25 +589,17 @@ export async function loadCredential(): Promise<string | null> {
       if (memorySecret) return memorySecret;
       continue;
     }
-    // Checked each pass, not only up front: a concurrent save may have
-    // published the mirror while this read was waiting on the keychain.
+    // Checked each pass: a concurrent save may have published meanwhile.
     if (memorySecret) return memorySecret;
     if (!store) return null;
-    // Join the in-flight native read if one is already running (a priming
-    // read hydrate must not pay a second keychain decrypt), but compare
-    // against the generation captured when that read *started*: a value it
-    // read before a mutation was requested is stale for every joiner, even
-    // one that arrived after the mutation applied. A hung read times out
-    // into the same typed-unavailable path as a throwing one — never a
-    // hang, never a false "no credential".
+    // Join any in-flight read, comparing against its start generation (see
+    // `joinOrStartSharedRead`); a hung/throwing read is typed-unavailable.
     const shared = readSecretShared(store);
     let value: string | null;
     try {
       value = await shared.promise;
     } catch (err) {
-      // A throw is NOT authoritative absence: the secret may be intact and a
-      // later read may succeed. Throw typed-unavailable instead of null so
-      // callers stay retryable rather than disconnecting.
+      // A throw is not absence: stay retryable instead of disconnecting.
       throw new VaultReadUnavailable(err);
     }
     if (requestedGeneration === shared.generation) {
@@ -906,31 +607,15 @@ export async function loadCredential(): Promise<string | null> {
       return value;
     }
   }
-  // Attempt exhaustion is inconclusive, not absence: every read we issued was
-  // overtaken by a mutation claimed during it, so none of the values (or
-  // non-values) we saw can be trusted as the current state. Only a
-  // generation-matched read above may return `null`. Throwing the typed
-  // unavailable keeps callers retryable instead of deleting the stored
-  // profile and stranding a valid credential on disconnected screens.
+  // Exhaustion is inconclusive, not absence: only a generation-matched read
+  // above may return `null`.
   throw new VaultReadUnavailable();
 }
 
 /**
- * Queued best-effort removal of the stored profile.
- *
- * This used to issue `AsyncStorage.removeItem` directly, outside the
- * mutation queue: a profile write still in flight ahead of it (a connect's
- * or a persist's `setItem` abandoned at its caller deadline) could land
- * *after* this remove and resurrect `or.credentialProfile.v1` — or, on the
- * invalid-profile path in `loadProfile`, delete a newer valid profile a
- * queued write had just stored. Claiming a (profile-only) generation and
- * handing the raw remove to `serialise` as the underlying op puts the
- * remove strictly after every earlier-requested profile write, and the
- * queue tail waits on the remove itself before any later write starts.
- * The caller is bounded by the enqueue deadline and a queued timeout is
- * swallowed (best-effort legacy cleanup); the slot still applies in order.
- * It never claims the secret generation, so `loadCredential` does not wait
- * behind it.
+ * Queued best-effort removal of the stored profile. Queued (not bare) so an
+ * in-flight profile write ahead of it cannot land after the remove and
+ * resurrect the key — or be deleted by it. Profile-only generation.
  */
 export function removeStoredProfileBestEffort(): Promise<void> {
   const generation = claimGeneration();
@@ -953,11 +638,8 @@ export function removeStoredProfileBestEffort(): Promise<void> {
 }
 
 /**
- * Reads the mirrored profile. Same pending-mutation wait and generation
- * guard as `loadCredential`, so a wipe that reported success cannot leave a
- * profile behind in memory either — and a stored profile that fails
- * validation (see `parseStoredProfile`) is dropped and cleared rather than
- * trusted, forcing the caller back to a full re-verify.
+ * Reads the mirrored profile (same wait/guard as `loadCredential`). A stored
+ * profile failing validation is dropped and cleared, forcing a re-verify.
  */
 export async function loadProfile(): Promise<CredentialProfile | null> {
   for (let attempt = 0; attempt < READ_ATTEMPTS; attempt++) {
@@ -965,11 +647,7 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
       try {
         await awaitAppliedMutations();
       } catch {
-        // Fail-soft, deliberately unlike `loadCredential`: the profile is a
-        // cache, and a wedged queue must degrade to `null` (cold re-verify)
-        // here rather than rejecting `hydrate()`'s `Promise.all` — the
-        // exhaustion consequence for the profile is only a slower launch,
-        // never a stranded credential, because the secret read is separate.
+        // Fail-soft (unlike `loadCredential`): a cache miss only slows launch.
         return null;
       }
       if (memoryProfile) return memoryProfile;
@@ -981,10 +659,7 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
       await removeStoredProfileBestEffort();
       return null;
     }
-    // Join the in-flight profile read (see `readSecretShared`): compare
-    // against the generation the shared read started at, and let a timeout
-    // degrade to `null` — the profile is a cache, and a hung storage read
-    // must not hang launch behind it.
+    // Join the in-flight read; a timeout degrades to `null` (cache).
     const shared = readProfileShared();
     let raw: string | null;
     try {
@@ -1002,26 +677,14 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
     }
     const profile = parsed === null ? null : parseStoredProfile(parsed);
     if (!profile) {
-      // Drop and clear: leaving the value in storage would re-present the
-      // same garbage on every launch, and trusting it would start the session
-      // connected under whatever tier it happened to claim.
+      // Drop and clear: trusting it could start the session connected under
+      // a garbage tier; leaving it re-presents garbage every launch.
       memoryProfile = null;
-      // Queued, not a bare removeItem: an abandoned earlier profile write
-      // must not resurrect the garbage this drop just removed (see
-      // `removeStoredProfileBestEffort`). The in-memory drop above is the
-      // half that gates this session; the queued remove settles the disk.
       await removeStoredProfileBestEffort();
       return null;
     }
-    // Scrub a legacy raw-hash label at rest, not only in the mirror: the
-    // masked label differs from the sanitised stored one exactly when
-    // `parseStoredProfile` masked a hash run out of it. Re-persisting through
-    // the serialised queue (unawaited, like `verify()`'s own persist) keeps
-    // the scrub ordered against a racing clear/save, and leaves the disk
-    // holding only the masked form even if the session never gets online to
-    // verify. The profile cache is best-effort by contract, so a queued
-    // timeout is swallowed by `persistProfile` itself; the extra catch is
-    // for any other rejection leaking out of the queue.
+    // Scrub a legacy raw-hash label at rest too: re-persist the masked form
+    // (unawaited, queued) so disk holds only the mask even if never online.
     const storedLabel = sanitiseStoredLabel((parsed as Record<string, unknown>).label);
     if (storedLabel !== undefined && profile.label !== storedLabel) {
       void persistProfile(profile).catch(() => {});
@@ -1033,29 +696,12 @@ export async function loadProfile(): Promise<CredentialProfile | null> {
 }
 
 /**
- * Removes the credential from memory, the keychain, and the mirrored profile.
- *
- * Returns whether the *keychain* entry is gone. `true` covers the two honest
- * "nothing left behind" cases: the delete succeeded, or there is no keychain
- * at all (web, where the vault never persisted one). `false` means the delete
- * call itself threw, so a secret may still be sitting in the OS keychain.
- *
- * Both callers consume the return value. Disconnect retries a failed delete
- * once; if the keychain entry survives that, it keeps describing the
- * still-stored credential, surfaces a retryable error, and reports failure
- * rather than a clean sign-out — reporting "disconnected" would silently
- * reconnect the key at next launch. The "delete all local data" path likewise
- * surfaces this flag as an error: a compliance action that quietly half-fails
- * while reporting success is worse than no action at all.
- *
- * The mirror is dropped *synchronously*, before the queued delete, so no read
- * can be handed the secret between the request and the durable removal — and
- * dropped *again inside the queue slot*, because an earlier-requested save that
- * only applies there publishes the mirror on its way past. The slot's own write
- * is what makes the last-requested mutation the state left at rest. The delete
- * is serialised behind `mutationQueue` for the same reason: a save requested
- * earlier applies earlier and cannot be resurrected by a delete that overtook
- * it.
+ * Removes the credential from memory, keychain, and mirrored profile.
+ * Returns whether the keychain entry is gone (`true` also when there is no
+ * keychain — web); `false` means the delete failed and a secret may remain.
+ * Callers retry/surface on `false` rather than reporting a clean sign-out.
+ * The mirror drops synchronously and again inside the slot (an earlier save
+ * applying there would republish it).
  */
 export function clearCredential(): Promise<boolean> {
   const generation = claimGeneration(true);
@@ -1076,23 +722,14 @@ export function clearCredential(): Promise<boolean> {
         let keychainCleared = true;
         if (store) {
           try {
-            // Deadline-bounded for the caller inside the slot: a hung delete
-            // reports `keychainCleared: false` (the entry may still be there; a
-            // later cold delete reconciles) instead of hanging
-            // disconnect/retry/wipe forever. The queue tail, however, waits on
-            // the underlying native delete handed to `serialise` below — not
-            // on this race. Releasing the slot at the deadline would let a
-            // later save complete in the gap, after which the abandoned delete
-            // lands and silently empties the vault under a connected session
-            // (and, mirrored, releasing a save's slot at its deadline is how a
-            // timed-out save resurrects a credential after a wipe).
+            // Caller-bounded in-slot; the tail waits on the native delete, not
+            // this race (releasing at the deadline would let a later save
+            // complete, then the abandoned delete empties the vault).
             const nativeDelete = invokeNative(() =>
               store.deleteItemAsync(SECRET_KEY, { keychainService: KEYCHAIN_SERVICE })
             );
-            // Composite underlying (see `saveCredential`): the tail waits for
-            // the profile remove below as well as the keychain delete, so an
-            // abandoned slow remove cannot land after a later save's profile
-            // `setItem` and delete the profile that save just stored.
+            // Composite underlying (see `saveCredential`): tail also waits for
+            // the profile remove, so it cannot delete a later save's profile.
             underlying = nativeDelete.catch(() => {}).then(() => profileRemoved);
             await withVaultTimeout(nativeDelete);
           } catch {
@@ -1109,9 +746,7 @@ export function clearCredential(): Promise<boolean> {
         } catch {
           /* non-fatal — the profile holds no secret, and the wipe sweeps it anyway */
         }
-        // Web: tell every other tab of this origin that the session credential
-        // is gone, so no sibling tab keeps authenticating with it after this
-        // tab reported disconnect/wipe complete (see cross-tab section below).
+        // Web: tell sibling tabs the session credential is gone.
         if (isWeb) broadcastCredentialCleared();
         return keychainCleared;
       })();
@@ -1119,14 +754,9 @@ export function clearCredential(): Promise<boolean> {
     },
     true
   );
-  // Boolean contract: a queued-deadline rejection (this clear waited behind
-  // a wedged op and its slot never started within the bound) reads as
-  // "the keychain entry is not proven gone" — `false`, exactly like an
-  // in-slot timed-out delete — never a rejection. Callers (`disconnect`,
-  // the wipe, `verify`'s auth-failure path) do not catch here, and a
-  // rejection would escape `verify`'s catch block or turn disconnect's
-  // honest `false` into a throw. The slot still applies in order when the
-  // wedged op settles, so the entry is removed then, just not reported.
+  // Boolean contract: a queued-deadline rejection reads as `false` (entry
+  // not proven gone), never a rejection — callers do not catch here. The
+  // slot still applies in order when the wedged op settles.
   return run.catch((err: unknown) => {
     if (err instanceof VaultTimeoutError) return false;
     throw err;
@@ -1134,29 +764,13 @@ export function clearCredential(): Promise<boolean> {
 }
 
 /**
- * Cross-tab coordination, web only.
- *
- * On web the vault persists nothing: the secret lives in this tab's
- * `memorySecret` heap alone. A second tab of the same origin therefore kept
- * authenticating (and could re-copy a revealed key) after the first tab
- * reported disconnect / "delete all local data" complete — `sessionStorage`
- * is per-tab by spec, so the wipe sweep never reached it either. To close
- * that, a successful clear broadcasts on a `BroadcastChannel` and writes a
- * `localStorage` tombstone (the `storage` event is the cross-tab fallback
- * for contexts without `BroadcastChannel`); sibling tabs receiving either
- * drop their mirror and notify listeners registered via
- * `onCredentialClearedExternally`, which is where the credential store
- * settles itself disconnected, drops its cache, and resets the clipboard
- * registry — the vault cannot import `state/` without a cycle, so the
- * callback is registered from the store side.
- *
- * The tombstone carries only a random nonce + timestamp (never the secret).
- * A successful connect clears it and broadcasts `connected`, so a stale
- * tombstone left by an earlier wipe cannot instantly re-wipe a later
- * session in a fresh tab; receivers of `connected` do nothing (they never
- * resurrect a secret they do not hold). Own-tab echoes are impossible
- * (`BroadcastChannel`/`storage` do not deliver to the sender) and are
- * nonce-guarded regardless.
+ * Cross-tab coordination, web only. The secret is per-tab heap, so a clear
+ * in one tab broadcasts (`BroadcastChannel` + `localStorage` tombstone, the
+ * `storage` event as fallback); siblings drop their mirror and notify
+ * `onCredentialClearedExternally` listeners (the store settles disconnected
+ * — the vault cannot import `state/`). Tombstone carries only a nonce +
+ * timestamp. A connect clears it and broadcasts `connected`, which receivers
+ * ignore (never resurrect a secret they do not hold).
  */
 const CROSS_TAB_CHANNEL = 'or.credential.v1';
 const CROSS_TAB_TOMBSTONE_KEY = 'or.credentialCleared.v1';
@@ -1266,15 +880,9 @@ function broadcastCredentialCleared(): void {
 }
 
 /**
- * Removes the cross-tab cleared tombstone. Exported for the Delete-all
- * reconciliation in Settings: its follow-up `disconnect()` re-runs
- * `clearCredential()`, which rewrites the tombstone *after* the wipe sweep
- * reported storage clean, so the caller removes the rewritten copy once
- * that reconciliation settles. Storage-only by design — unlike
- * `broadcastCredentialConnected()` it posts no `connected` message (a wipe
- * must not announce a connect) and leaves `lastClearNonce` untouched, so
- * this tab's own-clear echo guard survives. Best-effort: a no-op off web
- * and when storage is unavailable (private mode).
+ * Removes the cross-tab tombstone (storage-only: no `connected` broadcast,
+ * `lastClearNonce` untouched). For Settings' Delete-all reconciliation,
+ * whose follow-up `clearCredential()` rewrites the tombstone after the sweep.
  */
 export function clearCredentialClearedTombstone(): void {
   if (!isWeb) return;
@@ -1313,9 +921,7 @@ function applyExternalClear(nonce: string): void {
   lastClearNonce = nonce;
   memorySecret = null;
   memoryProfile = null;
-  // Advance both generations together (and the secret pair with them): the
-  // mirror now describes the cleared state, so no read may wait on (or
-  // publish over) a phantom queued slot.
+  // Advance both pairs: the mirror now describes the cleared state.
   requestedGeneration += 1;
   requestedSecretGeneration += 1;
   appliedGeneration = requestedGeneration;
@@ -1327,16 +933,6 @@ function applyExternalClear(nonce: string): void {
       /* one listener failing must not stop the others settling */
     }
   }
-}
-
-/**
- * Test seam: fires the real external-clear dispatch (`applyExternalClear`)
- * with a fresh nonce, so suites can exercise the registered listeners
- * end-to-end without replacing `onCredentialClearedExternally` with a
- * capture mock. Test code only — production must not call this.
- */
-export function __simulateExternalClearForTests(): void {
-  applyExternalClear(newCrossTabNonce());
 }
 
 function ensureCrossTabListener(): void {
@@ -1377,14 +973,8 @@ function ensureCrossTabListener(): void {
 ensureCrossTabListener();
 
 /**
- * Starts the keychain and profile reads without waiting for them.
- *
- * Both reads fill the in-memory mirrors, so a `hydrate()` that runs later
- * finds them already answered. The root layout calls this at import time:
- * the Android Keystore round trip is the longest single wait on the launch
- * path, and started from the store's effect it only began after the whole
- * tree had rendered once. Started here it overlaps the bundle's own
- * initialisation instead. Failures are swallowed; the real read reports them.
+ * Starts both reads without waiting, so a later `hydrate()` finds the
+ * mirrors filled (overlaps bundle init instead of straddling first render).
  */
 export function primeVault(): void {
   void Promise.all([loadCredential(), loadProfile()]).catch(() => {});

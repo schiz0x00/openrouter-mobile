@@ -1,14 +1,7 @@
-/**
- * Regression tests for the fetch-all page walkers and the BYOK delete
- * confirmation (fix-37).
- *
- * The behaviours pinned here are the ones that previously let a truncated or
- * duplicated roster be declared complete: sequential-only key paging with a
- * false overflow at exactly 100 pages, positional identities for id-less
- * members that defeated dedupe, `data.length >= total` accepting overshoot,
- * a server-capped page size ending a no-total walk after page one, and a
- * negative `total_count` making page one trivially "complete".
- */
+/* Fetch-all page walkers and BYOK delete confirmation: a truncated or
+ * duplicated roster must never be declared complete (100-page overflow,
+ * id-less dedupe, exact-total enforcement, capped page sizes, negative
+ * totals). Real endpoint functions against a fake fetch. */
 
 import {
   deleteByokCredential,
@@ -21,7 +14,6 @@ import {
 import { saveCredential } from '../../storage/vault';
 import { ApiError } from '../errors';
 
-// Real endpoint functions against a fake fetch, like schemas.test.ts.
 jest.unmock('../openrouter');
 
 interface RecordedCall {
@@ -43,8 +35,11 @@ function bodyResponse(body: unknown, status = 200): Response {
   } as unknown as Response;
 }
 
-/** Offset-keyed fake fetch; `handler` decides the body per requested offset. */
-function installOffsetFetch(handler: (offset: number, url: string) => unknown) {
+/**
+ * Offset-keyed fake fetch. `handler` decides body/status per offset; the
+ * yield lets speculatively launched sibling fetches overlap observably.
+ */
+function installFakeFetch(handler: (offset: number) => { body: unknown; status?: number }) {
   const calls: RecordedCall[] = [];
   let inFlight = 0;
   let maxInFlight = 0;
@@ -52,36 +47,21 @@ function installOffsetFetch(handler: (offset: number, url: string) => unknown) {
     calls.push({ url, init });
     inFlight += 1;
     maxInFlight = Math.max(maxInFlight, inFlight);
-    // Yield so speculatively launched sibling fetches overlap observably.
     await new Promise((resolve) => setTimeout(resolve, 0));
     inFlight -= 1;
-    return bodyResponse(handler(offsetOf(String(url)), String(url)));
-  };
-  return { calls, maxInFlight: () => maxInFlight };
-}
-
-/**
- * Like `installOffsetFetch`, but the handler also chooses the HTTP status
- * (a 400 is non-retryable, so a tampered page fails exactly once per call
- * with no client-retry backoff muddying the call counts) and calls are
- * countable per offset — the observable that proves a seeded fallback
- * re-reads only from the first gap.
- */
-function installOffsetFetchWithStatus(
-  handler: (offset: number) => { body: unknown; status?: number }
-) {
-  const calls: RecordedCall[] = [];
-  (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit) => {
-    calls.push({ url, init });
-    await new Promise((resolve) => setTimeout(resolve, 0));
     const { body, status } = handler(offsetOf(String(url)));
     return bodyResponse(body, status ?? 200);
   };
   return {
     calls,
+    maxInFlight: () => maxInFlight,
     countForOffset: (offset: number) =>
       calls.filter((c) => offsetOf(String(c.url)) === offset).length,
   };
+}
+
+function installOffsetFetch(handler: (offset: number) => unknown) {
+  return installFakeFetch((offset) => ({ body: handler(offset) }));
 }
 
 beforeEach(async () => {
@@ -93,9 +73,8 @@ beforeEach(async () => {
 
 describe('fetchAllApiKeys paging', () => {
   it('completes a roster of exactly 100 pages via the terminator fetch', async () => {
-    // 200 keys at the server's (observed) page size of 2 = exactly 100 data
-    // pages, followed by the empty page at offset 200. The old walk threw
-    // overflow on the 100th data page without ever asking for that page.
+    // 200 keys at observed page size 2 = exactly 100 data pages, then the
+    // empty terminator page at offset 200.
     const rows = Array.from({ length: 200 }, (_, i) => ({ hash: `h${i}` }));
     const { calls, maxInFlight } = installOffsetFetch((offset) => ({
       data: rows.slice(offset, offset + 2),
@@ -105,7 +84,7 @@ describe('fetchAllApiKeys paging', () => {
 
     expect(keys.map((k) => k.hash)).toEqual(rows.map((r) => r.hash));
     expect(calls.some((c) => String(c.url).includes('offset=200'))).toBe(true);
-    // Pages after the first are speculated, not awaited one RTT at a time.
+    // Later pages are speculated, not awaited one RTT at a time.
     expect(maxInFlight()).toBeGreaterThan(1);
   });
 
@@ -119,9 +98,7 @@ describe('fetchAllApiKeys paging', () => {
   });
 
   it('rejects promptly when the route ignores offset and repeats hashless rows', async () => {
-    // Page-relative hashless identity: the same rows at the same within-page
-    // indices dedupe to no progress, instead of minting `__nohash_<global>`
-    // identities and burning the whole page bound first.
+    // Page-relative hashless identity: repeated rows dedupe to no progress.
     const page = {
       data: Array.from({ length: 3 }, (_, i) => ({
         name: `k${i}`,
@@ -133,9 +110,7 @@ describe('fetchAllApiKeys paging', () => {
 
     const error = (await fetchAllApiKeys().catch((e: unknown) => e)) as ApiError;
     expect(error.kind).toBe('server');
-    // A no-progress walk failure is internal, not user-actionable: it must
-    // carry no remedy at all, never kind `server`'s "Try again shortly."
-    // default resurrected over a roster that cannot be read by retrying.
+    // Internal walk failures carry no remedy (never `server`'s default).
     expect(error.remedy).toBeUndefined();
     expect(calls.length).toBeLessThan(20);
   });
@@ -143,9 +118,8 @@ describe('fetchAllApiKeys paging', () => {
 
 describe('fetchAllOrganizationMembers paging', () => {
   it('rejects id-less repeated pages instead of returning duplicated rows as complete', async () => {
-    // The schemas.test.ts 908 pattern with ids removed: same 100 id-less
-    // rows per page, total 250. Positional identities used to make all 300
-    // fetched rows "unique" and return them under totalCount 250.
+    // Same 100 id-less rows per page under total 250: positional identities
+    // used to return all 300 fetched rows as "complete".
     const page = {
       data: Array.from({ length: 100 }, (_, i) => ({
         email: `u${i}@example.com`,
@@ -161,11 +135,8 @@ describe('fetchAllOrganizationMembers paging', () => {
   });
 
   it('overflow past the page bound carries no remedy', async () => {
-    // A full first page whose reported total needs more pages than the
-    // walk bound allows (101 > 100): overflow is refused up front rather
-    // than speculating forever, and like no-progress it is an internal
-    // walk failure — `remedy` must stay undefined, not resurrect kind
-    // `server`'s default over a roster no retry can complete in one walk.
+    // Total needs 101 pages > the 100 bound: overflow refused up front,
+    // with no remedy (internal failure; no retry completes it in one walk).
     installOffsetFetch(() => ({
       data: Array.from({ length: 100 }, (_, i) => ({ id: `u${i}` })),
       total_count: 10001,
@@ -177,9 +148,8 @@ describe('fetchAllOrganizationMembers paging', () => {
   });
 
   it('keeps paging past a server-capped page size when no total is reported', async () => {
-    // Requested limit is 100, the server caps at 50: a short first page is
-    // not the end of the roster. Observed-size tracking walks by offset to
-    // the empty/short terminator instead of stopping after page one.
+    // Server caps pages at 50 below the requested 100: a short first page
+    // is not the end; observed-size tracking walks to the terminator.
     const rows = Array.from({ length: 120 }, (_, i) => ({
       id: `u${i}`,
       email: `u${i}@example.com`,
@@ -225,8 +195,7 @@ describe('fetchAllOrganizationMembers paging', () => {
   });
 
   it('rejects when deduped rows overshoot the reported total', async () => {
-    // 300 unique rows under a stale total of 250: `>=` used to declare this
-    // complete with the first page's total. Exact equality is required.
+    // 300 unique rows under a stale total of 250: exact equality required.
     const rows = Array.from({ length: 300 }, (_, i) => ({ id: `u${i}` }));
     installOffsetFetch((offset) => ({
       data: rows.slice(offset, offset + 100),
@@ -241,14 +210,11 @@ describe('collectAllPages seeded fallback (resume from the first gap)', () => {
   const memberRows = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `u${i}` }));
 
   it('seeds the anomaly fallback with leading pages instead of re-walking from page one (known total)', async () => {
-    // Offset 100's first (speculative) read reports a drifted total, then
-    // reads correctly. The fallback must keep the already-complete first
-    // page and re-read only from the anomalous offset — the old walk
-    // restarted bare at offset 0, roughly doubling requests on exactly
-    // the slow networks where the picker is already painful.
+    // Offset 100's first speculative read drifts (total 999), then reads
+    // correctly: keep page one, re-read only from the anomalous offset.
     const rows = memberRows(250);
     const seen100 = { count: 0 };
-    const { countForOffset } = installOffsetFetchWithStatus((offset) => {
+    const { countForOffset } = installFakeFetch((offset) => {
       if (offset === 100) {
         seen100.count += 1;
         if (seen100.count === 1) {
@@ -262,22 +228,18 @@ describe('collectAllPages seeded fallback (resume from the first gap)', () => {
 
     expect(res.data.map((m) => m.id)).toEqual(rows.map((r) => r.id));
     expect(res.totalCount).toBe(250);
-    // Page one was read once and seeded; the gap page was re-read
-    // serially, as was the page speculatively fetched past it (discarded,
-    // because its anchored offset cannot be trusted past a gap).
+    // Page one seeded (read once); gap and past-gap pages re-read serially.
     expect(countForOffset(0)).toBe(1);
     expect(countForOffset(100)).toBe(2);
     expect(countForOffset(200)).toBe(2);
   });
 
   it('resumes serially from a failed later page instead of discarding the fetched pages (known total)', async () => {
-    // Offset 100 fails once (400 — non-retryable) after page one and the
-    // offset-200 speculation already arrived. `Promise.all` used to reject
-    // the whole walk and lose them; the walk now keeps the leading page
-    // and continues serially from the gap, completing the roster.
+    // Offset 100 fails once (400, non-retryable) after page one arrived:
+    // keep the leading page and continue serially from the gap.
     const rows = memberRows(250);
     const seen100 = { count: 0 };
-    const { countForOffset } = installOffsetFetchWithStatus((offset) => {
+    const { countForOffset } = installFakeFetch((offset) => {
       if (offset === 100) {
         seen100.count += 1;
         if (seen100.count === 1) return { body: { message: 'boom' }, status: 400 };
@@ -294,31 +256,25 @@ describe('collectAllPages seeded fallback (resume from the first gap)', () => {
   });
 
   it('throws only when the serial continuation of the gap page also fails', async () => {
-    // Partial rosters are never returned: if the gap page fails in the
-    // batch AND again as the continuation's first fetch, the walk throws
-    // that failure rather than presenting the fetched prefix as complete.
+    // Never return a partial roster: a gap page failing twice throws.
     const rows = memberRows(250);
-    const { countForOffset } = installOffsetFetchWithStatus((offset) => {
+    const { countForOffset } = installFakeFetch((offset) => {
       if (offset === 100) return { body: { message: 'boom' }, status: 400 };
       return { body: { data: rows.slice(offset, offset + 100), total_count: 250 } };
     });
 
     await expect(fetchAllOrganizationMembers()).rejects.toMatchObject({ kind: 'bad_request' });
-    // One batch attempt plus one continuation attempt — and page one,
-    // already read complete, is never re-fetched.
+    // Batch attempt + continuation attempt; page one never re-fetched.
     expect(countForOffset(0)).toBe(1);
     expect(countForOffset(100)).toBe(2);
   });
 
   it('seeds every leading page, not just the first, in the no-total speculative walk', async () => {
-    // `/keys` (no limit/total): observed page size 2 over 7 rows. Offset
-    // 4's speculative read returns an over-long page (3 rows > observed),
-    // which is the anomaly gap. The fallback must seed pages at offsets
-    // 0 AND 2 and re-read only from offset 4 — seeding just page one
-    // would still re-fetch offset 2.
+    // `/keys`: observed page size 2 over 7 rows; offset 4 returns an
+    // over-long page (anomaly). Seed offsets 0 and 2; re-read from 4.
     const rows = Array.from({ length: 7 }, (_, i) => ({ hash: `h${i}` }));
     const seen4 = { count: 0 };
-    const { countForOffset } = installOffsetFetchWithStatus((offset) => {
+    const { countForOffset } = installFakeFetch((offset) => {
       if (offset === 4) {
         seen4.count += 1;
         if (seen4.count === 1) return { body: { data: rows.slice(4, 7) } };
@@ -400,12 +356,7 @@ describe('fetchAllGuardrail*Assignments paging', () => {
 
 describe('deleteByokCredential confirmation', () => {
   function installBodyFetch(body: unknown, status = 200) {
-    const calls: RecordedCall[] = [];
-    (globalThis as { fetch: unknown }).fetch = async (url: string, init: RequestInit) => {
-      calls.push({ url, init });
-      return bodyResponse(body, status);
-    };
-    return calls;
+    return installFakeFetch(() => ({ body, status })).calls;
   }
 
   it('resolves on the documented {deleted:true} 200 and sends DELETE', async () => {

@@ -1,11 +1,5 @@
-/**
- * Schema regression tests.
- *
- * Every case here is a wire shape that a strict schema once rejected, taking
- * down a whole screen with it. The payloads are the spec's own examples and
- * shapes captured from the live API on 2026-09-28 — this file's job is to make
- * a future server-side change fail CI rather than ship a blank tab.
- */
+/** Schema regression tests: wire shapes a strict schema once rejected.
+ * Payloads are spec examples and live-captured shapes. */
 
 import {
   GENERATION_ID_MAX_LENGTH,
@@ -41,8 +35,6 @@ import {
   providerResponseSchema,
   providerSchema,
   modelEndpointsEnvelopeSchema,
-  zdrEndpointListSchema,
-  zdrEndpointSchema,
   workspaceBudgetSchema,
   workspaceBudgetListSchema,
   validGenerationId,
@@ -94,19 +86,12 @@ import {
 } from '../openrouter';
 import { saveCredential } from '../../storage/vault';
 
-// This suite tests the real endpoint functions and their request bodies, so it
-// opts out of the screen-test automock registered in `jest.setup.ts`. Written
-// after the imports because `jest.unmock` is hoisted above them anyway, and a
-// call sitting *between* two imports is what the linter rightly flags.
+// Real endpoint functions are under test: opt out of the `jest.setup.ts` automock.
 jest.unmock('../openrouter');
 
 /* ------------------------------------------------ POST /api/v1/keys (201) -- */
 
-/**
- * The spec's verbatim 201 body: the secret is a *top-level sibling* of `data`,
- * with `required: ["data", "key"]`. Reading it from inside `data` made every
- * successful create a parse error, orphaning a live write-only credential.
- */
+/** Spec 201 body: secret is a top-level sibling of `data`. */
 const CREATED_201 = {
   data: {
     hash: 'sk-or-v1-d355a0e5b2c14b3e9f0a',
@@ -458,7 +443,7 @@ describe('providerListSchema', () => {
 
 /* ------------------------------------------- endpoint list isolation -- */
 
-describe('modelEndpointsEnvelopeSchema / zdrEndpointListSchema isolation', () => {
+describe('modelEndpointsEnvelopeSchema isolation', () => {
   const goodEndpoint = {
     name: 'OpenAI',
     provider_name: 'OpenAI',
@@ -501,23 +486,6 @@ describe('modelEndpointsEnvelopeSchema / zdrEndpointListSchema isolation', () =>
     });
     expect(objectDrift.success).toBe(true);
     if (objectDrift.success) expect(objectDrift.data.data.endpoints).toBeNull();
-  });
-
-  it('drops one malformed ZDR row and keeps the rest', () => {
-    const parsed = zdrEndpointListSchema.safeParse({
-      data: [
-        { id: 'e1', provider_name: 'OpenAI', pricing: { prompt: '0.1' } },
-        { id: 'e2', provider_name: 'Broken', pricing: 'not-an-object' },
-        { id: 'e3', provider_name: 'Anthropic' },
-      ],
-    });
-    expect(parsed.success).toBe(true);
-    if (!parsed.success) return;
-    expect(parsed.data.data.map((e) => e.id)).toEqual(['e1', 'e3']);
-  });
-
-  it('still fails a non-array ZDR envelope', () => {
-    expect(zdrEndpointListSchema.safeParse({ data: 'nope' }).success).toBe(false);
   });
 });
 
@@ -1062,7 +1030,7 @@ describe('guardrailListSchema', () => {
     }
   });
 
-  it('canonicalises reset_interval case and padding, blank reading as lifetime (#16)', () => {
+  it('canonicalises reset_interval case and padding, blank reading as lifetime', () => {
     const guardrail = guardrailListSchema.safeParse({
       data: [{ ...GUARDRAIL, reset_interval: ' Daily ' }],
       total_count: 1,
@@ -1638,7 +1606,7 @@ describe('wire contracts: paths, methods, auth and bodies', () => {
     expect(calls).toHaveLength(1);
   });
 
-  it('deleteApiKey unconfirmed remedy follows the key class (fix-29)', async () => {
+  it('deleteApiKey unconfirmed remedy follows the key class', async () => {
     // Management key: revoked under Settings > Management Keys — the
     // regular-keys page this remedy used to hardcode does not list it.
     interceptFetch({});
@@ -2056,7 +2024,7 @@ describe('display-string sanitisation at the schema boundary', () => {
     if (!parsed.success) return;
     expect(parsed.data.data.map((p) => p.slug)).toEqual(['openai', 'anthropic']);
     // A list whose ONLY row is blank is total drift, not an empty catalog:
-    // `isolateRows` fails it rather than reporting a fake `[]` (round 9, #3).
+    // `isolateRows` fails it rather than reporting a fake `[]`.
     expect(frontendProviderListSchema.safeParse({ data: [{ slug: ' ' }] }).success).toBe(false);
   });
 });
@@ -2411,16 +2379,13 @@ describe('generationSchema id field', () => {
     ['over-long', `gen-${'a'.repeat(200)}`],
     ['a numeric id', 42],
     ['null', null],
-  ])(
-    'degrades a server id that is %s to null instead of failing the whole fetch (#30)',
-    (_label, id) => {
-      const parsed = generationSchema.safeParse({ data: { id } });
-      expect(parsed.success).toBe(true);
-      if (parsed.success) expect(parsed.data.data.id).toBeNull();
-    }
-  );
+  ])('degrades a server id that is %s to null instead of failing the whole fetch', (_label, id) => {
+    const parsed = generationSchema.safeParse({ data: { id } });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) expect(parsed.data.data.id).toBeNull();
+  });
 
-  it('degrades a missing server id to null (#30)', () => {
+  it('degrades a missing server id to null', () => {
     const parsed = generationSchema.safeParse({ data: {} });
     expect(parsed.success).toBe(true);
     if (parsed.success) expect(parsed.data.data.id).toBeNull();
@@ -2573,7 +2538,7 @@ describe('strOrNull machine-string coercion', () => {
   });
 });
 
-/* --------------------------- prose descriptions sanitised at boundary (#20) -- */
+/* --------------------------- prose descriptions sanitised at boundary  -- */
 
 describe('proseStrOrNull sanitisation', () => {
   it('strips controls/BiDi but preserves newline and tab, trimmed', () => {
@@ -2622,7 +2587,7 @@ describe('proseStrOrNull sanitisation', () => {
   });
 });
 
-/* ------------------------------- benchmarks retention bounds (#21) -- */
+/* ------------------------------- benchmarks retention bounds  -- */
 
 describe('modelSchema benchmarks bounds', () => {
   it('sanitises group keys and drops keys blank after sanitising', () => {
@@ -2778,7 +2743,7 @@ describe('modelSchema id field', () => {
     expect(modelDetailSchema.safeParse({ data: { id: 'a b/c' } }).success).toBe(false);
   });
 
-  it('drops lone-surrogate ids alone in the catalog and rejects them on detail (#9)', () => {
+  it('drops lone-surrogate ids alone in the catalog and rejects them on detail', () => {
     // Built at runtime: a lone surrogate cannot appear as a literal in
     // this UTF-8 file, and it passes every character-class check — only
     // the well-formedness rejection drops it before it persists as an
@@ -2864,7 +2829,7 @@ describe('display-string strip set and bounded cap', () => {
   });
 });
 
-/* ---------------- limit_reset sanitisation (fix-13 #0) ------------------ */
+/* ---------------- limit_reset sanitisation  ------------------ */
 
 describe('limit_reset sanitisation', () => {
   it('keeps known and legitimate unlisted cadences unchanged', () => {
@@ -2898,7 +2863,7 @@ describe('limit_reset sanitisation', () => {
   });
 });
 
-/* ----------------------- counts are never negative/fractional (#1) ------- */
+/* ----------------------- counts are never negative/fractional  ------- */
 
 describe('count fields reject negative and fractional values', () => {
   it('degrades negative/fractional activity counts to null, keeping money signed', () => {
@@ -2950,7 +2915,7 @@ describe('count fields reject negative and fractional values', () => {
   });
 });
 
-/* ---------------- assigned_count is a non-negative integer (#3/#9) ------- */
+/* ---------------- assigned_count is a non-negative integer ------- */
 
 describe('assigned_count / unassigned_count validation', () => {
   it.each([
@@ -2980,7 +2945,7 @@ describe('assigned_count / unassigned_count validation', () => {
   );
 });
 
-/* ---------------- assignment lists require data at the fetcher (#2/#6) --- */
+/* ---------------- assignment lists require data at the fetcher --- */
 
 describe('assignment fetchers surface a data-less envelope as a parse error', () => {
   it('fetchAllKeyAssignments rejects rather than reporting 0 assigned', async () => {
@@ -2994,7 +2959,7 @@ describe('assignment fetchers surface a data-less envelope as a parse error', ()
   });
 });
 
-/* ---------------- blank server ids fail honestly (#4) -------------------- */
+/* ---------------- blank server ids fail honestly  -------------------- */
 
 describe('blank ids on BYOK/guardrail/assignment records', () => {
   it('fails a blank BYOK credential id', () => {
@@ -3031,7 +2996,7 @@ describe('blank ids on BYOK/guardrail/assignment records', () => {
   });
 });
 
-/* ------------- allowlist pick on member/workspace/budget (#5) ------------ */
+/* ------------- allowlist pick on member/workspace/budget  ------------ */
 
 describe('member/workspace/budget records are allowlist-picked', () => {
   it('drops non-suffix and *_value extras from member records', () => {
@@ -3089,7 +3054,7 @@ describe('member/workspace/budget records are allowlist-picked', () => {
   });
 });
 
-/* ------------- secret strip: coverage + _value family + depth (#7/#8) ---- */
+/* ------------- secret strip: coverage + _value family + depth ---- */
 
 describe('secret strip covers guardrail/assignment/keyInfo/generation records', () => {
   it('strips the *_value/*_material family from apiKey records but keeps is_management_key', () => {
@@ -3221,9 +3186,9 @@ describe('secret strip covers guardrail/assignment/keyInfo/generation records', 
   });
 });
 
-/* ------------------------- gauntlet round 8 (fix-19) regressions -------- */
+/* ------------------------------ regressions ------------------------------ */
 
-describe('createdApiKeySchema key bound (#0)', () => {
+describe('createdApiKeySchema key bound', () => {
   const base = { hash: 'h1', name: 'ci' };
 
   it('accepts a real-length key and a 4096-char key, rejects empty and over-long', () => {
@@ -3239,7 +3204,7 @@ describe('createdApiKeySchema key bound (#0)', () => {
   });
 });
 
-describe('endpointStatus string sanitisation (#2)', () => {
+describe('endpointStatus string sanitisation', () => {
   it('maps numeric strings through the number rule instead of rendering bare digits', () => {
     expect(modelEndpointSchema.safeParse({ status: '0' }).data?.status).toBe('live');
     expect(modelEndpointSchema.safeParse({ status: ' 0 ' }).data?.status).toBe('live');
@@ -3262,7 +3227,7 @@ describe('endpointStatus string sanitisation (#2)', () => {
   });
 });
 
-describe('impossible numeric values degrade to null (#3)', () => {
+describe('impossible numeric values degrade to null', () => {
   it('nulls negative durations/discount/upstream cost on generation, keeps fractions and refunds', () => {
     const parsed = generationSchema.safeParse({
       data: {
@@ -3332,7 +3297,7 @@ describe('impossible numeric values degrade to null (#3)', () => {
   });
 });
 
-describe('secret strip: hash exemption removed, extended stems, value pattern (#4)', () => {
+describe('secret strip: hash exemption removed, extended stems, value pattern', () => {
   it('drops a nested key_hash carrying plaintext while keeping the declared root hash fields', () => {
     const parsed = apiKeyListSchema.safeParse({
       data: [
@@ -3444,7 +3409,7 @@ describe('secret strip: hash exemption removed, extended stems, value pattern (#
   });
 });
 
-describe('analyticsQuerySchema per-row isolation (#5)', () => {
+describe('analyticsQuerySchema per-row isolation', () => {
   it('drops a null/non-object row and keeps the valid rows beside it', () => {
     const parsed = analyticsQuerySchema.safeParse({
       data: {
@@ -3467,9 +3432,9 @@ describe('analyticsQuerySchema per-row isolation (#5)', () => {
   });
 });
 
-/* ------------- round 9 (fix-16): provider_name catch (#0) ------------------ */
+/* ------------- provider_name catch  ------------------ */
 
-describe('providerResponseSchema provider_name drift (#0)', () => {
+describe('providerResponseSchema provider_name drift', () => {
   it('survives a numeric/object/boolean provider_name with null, keeping the attempt beside it', () => {
     for (const bad of [42, { name: 'OpenAI' }, true]) {
       const parsed = providerResponseSchema.safeParse({
@@ -3502,9 +3467,9 @@ describe('providerResponseSchema provider_name drift (#0)', () => {
   });
 });
 
-/* ------- round 9 (fix-16): containment lists sanitised per-entry (#1) ----- */
+/* ------- containment lists sanitised per-entry  ----- */
 
-describe('containment list display sanitisation (#1)', () => {
+describe('containment list display sanitisation', () => {
   const spoofed = 'a‮b\nc';
 
   it('sanitises BYOK allowed lists per entry, preserving length, duplicates and blanks', () => {
@@ -3566,9 +3531,9 @@ describe('containment list display sanitisation (#1)', () => {
   });
 });
 
-/* ------- round 9 (fix-16): disabled_server_tools parsed + sanitised (#2) -- */
+/* ------- disabled_server_tools parsed + sanitised  -- */
 
-describe('workspace disabled_server_tools (#2, schema side)', () => {
+describe('workspace disabled_server_tools', () => {
   it('retains and sanitises disabled_server_tools, preserving null/[] semantics', () => {
     const parsed = workspaceSchema.safeParse({
       id: 'w1',
@@ -3590,9 +3555,9 @@ describe('workspace disabled_server_tools (#2, schema side)', () => {
   });
 });
 
-/* ------- round 9 (fix-16): total shape drift is a parse error (#3) -------- */
+/* ------- total shape drift is a parse error  -------- */
 
-describe('isolateRows total-drift failure (#3)', () => {
+describe('isolateRows total-drift failure', () => {
   it('fails a non-empty model/activity/analytics list where every row fails', () => {
     expect(modelListSchema.safeParse({ data: [{ name: 'no id' }, { id: 42 }] }).success).toBe(
       false
@@ -3603,9 +3568,6 @@ describe('isolateRows total-drift failure (#3)', () => {
         data: { data: [null, 'nope'], metadata: { query_time_ms: 1, row_count: 2 } },
       }).success
     ).toBe(false);
-    expect(zdrEndpointListSchema.safeParse({ data: [{ id: 'e1', pricing: 'nope' }] }).success).toBe(
-      false
-    );
   });
 
   it('still parses a genuinely empty list and a partially-bad list', () => {
@@ -3638,9 +3600,9 @@ describe('isolateRows total-drift failure (#3)', () => {
   });
 });
 
-/* ------- round 9 (fix-16): secret-strip widening (#4) --------------------- */
+/* ------- secret-strip widening  --------------------- */
 
-describe('secret strip: canonical carriers, digit suffixes, pwd/pass, provider values (#4)', () => {
+describe('secret strip: canonical carriers, digit suffixes, pwd/pass, provider values', () => {
   it('drops authorization/cookie-named and digit-suffixed/pwd/pass fields at root, nested and in arrays', () => {
     const parsed = apiKeyListSchema.safeParse({
       data: [
@@ -3703,9 +3665,9 @@ describe('secret strip: canonical carriers, digit suffixes, pwd/pass, provider v
   });
 });
 
-/* ------- round 9 (fix-16): persisted catalogs are secret-stripped (#5) ---- */
+/* ------- persisted catalogs are secret-stripped  ---- */
 
-describe('public catalog secret strip (#5)', () => {
+describe('public catalog secret strip', () => {
   it('strips secret-shaped extras from model rows incl. record-unknown containers, keeping declared pricing fields', () => {
     const parsed = modelSchema.safeParse({
       id: 'openai/gpt-x',
@@ -3769,17 +3731,6 @@ describe('public catalog secret strip (#5)', () => {
       expect(frontend.data.icon?.url).toBe('/i.svg');
       expect(JSON.stringify(frontend.data)).not.toContain('FE-SECRET');
       expect(JSON.stringify(frontend.data)).not.toContain('FE-KEY-SECRET');
-    }
-
-    const zdr = zdrEndpointSchema.safeParse({
-      id: 'e1',
-      api_key: 'ZDR-SECRET',
-      pricing: { prompt: '0.1', overrides: [{ min_prompt_tokens: 5, prompt: '0.2' }] },
-    });
-    expect(zdr.success).toBe(true);
-    if (zdr.success) {
-      expect(JSON.stringify(zdr.data)).not.toContain('ZDR-SECRET');
-      expect(zdr.data.pricing?.overrides?.[0]?.min_prompt_tokens).toBe(5);
     }
 
     const endpoint = modelEndpointSchema.safeParse({

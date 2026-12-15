@@ -1,24 +1,11 @@
 /**
- * Whether a server Retry-After deadline is still running, ticking only
- * while the calling screen is focused and the app is active (the
- * `ErrorState` countdown gate), and snapping to the deadline on regaining
- * view instead of waiting for the next scheduled wake.
- *
- * One module-level ticker per `retryUntil` deadline, refcounted by its
- * subscribers: the first focused+active subscriber starts the adaptive
- * chain (minute boundaries above a minute, per-second in the final
- * minute), every subscriber reads the shared `now` through
- * `useSyncExternalStore`, and the last unsubscribe clears the timer (and
- * the ticker). A screen mounting several Retry-After consumers over one
- * deadline (Settings' account card + refresh leaves, Connect's button +
- * hint) therefore wakes once per deadline-tick instead of once per
- * consumer, and never while backgrounded or invisible: the chain only
- * runs while at least one focused+active subscriber exists, and regaining
- * view snaps the shared `now` onto the deadline in the subscribe pass
- * instead of waiting for the next scheduled wake (up to a minute away at
- * minute cadence). Seeded with the mount visibility/deadline, so a mount
- * already focused with this deadline never snaps (the initial snapshot is
- * exact).
+ * Shared ticking `now` for Retry-After deadlines. One module-level ticker
+ * per deadline, refcounted by its subscribers: the first focused+active
+ * subscriber starts an adaptive wake chain (minute boundaries above a
+ * minute, per-second in the final minute), and the last unsubscribe clears
+ * it. So several consumers over one deadline wake once per tick, never
+ * while backgrounded or invisible, and regaining view snaps `now` onto
+ * the deadline instead of waiting for the next scheduled wake.
  */
 
 import { useCallback, useSyncExternalStore } from 'react';
@@ -26,22 +13,11 @@ import { useCallback, useSyncExternalStore } from 'react';
 import type { ApiError } from '../lib/api/errors';
 import { useIsAppActive, useTabFocused } from './useTabWarm';
 
-/* ------------------------------------------------------- shared ticker -- */
-
-/**
- * The one wake chain for a single `retryAfterUntil` deadline. `now` is the
- * shared snapshot every subscriber reads; it only moves when the chain
- * wakes (or when an active subscriber (re)joins and snaps it — see
- * `subscribeToRetryTicker`), so `getSnapshot` returns a stable primitive
- * between ticks. `activeListeners` are the focused+active subscribers:
- * the chain runs only while at least one exists. The ticker is deleted
- * from the map when its last listener leaves, so elapsed deadlines never
- * accumulate.
- */
 interface RetryTicker {
   deadline: number;
   now: number;
   listeners: Set<() => void>;
+  /** Focused+active subscribers: the chain runs only while one exists. */
   activeListeners: Set<() => void>;
   timer: ReturnType<typeof setTimeout> | undefined;
 }
@@ -64,7 +40,7 @@ function getOrCreateRetryTicker(deadline: number): RetryTicker {
 }
 
 function notifyRetryTicker(ticker: RetryTicker): void {
-  // Iterate a copy: a listener may unsubscribe (unmount) inside its callback.
+  // Iterate a copy: a listener may unsubscribe inside its callback.
   for (const listener of [...ticker.listeners]) listener();
 }
 
@@ -72,8 +48,7 @@ function scheduleRetryTicker(ticker: RetryTicker): void {
   if (ticker.timer !== undefined || ticker.activeListeners.size === 0) return;
   const remaining = ticker.deadline - Date.now();
   if (remaining <= 0) return;
-  // Adaptive cadence matching the label's precision: minute boundaries
-  // above a minute, then per-second to the deadline.
+  // Adaptive cadence matching the label's precision.
   const delay =
     remaining > 60_000 ? remaining - (Math.ceil(remaining / 60_000) - 1) * 60_000 : 1000;
   ticker.timer = setTimeout(() => {
@@ -94,13 +69,8 @@ function subscribeToRetryTicker(
   ticker.listeners.add(listener);
   if (active) {
     ticker.activeListeners.add(listener);
-    // Snap to the deadline on (re)joining active: while no focused+active
-    // subscriber existed no timer ran, so `now` is stale by however long
-    // the screen was away — recomputing it here (and notifying, the
-    // `useTabWarm` attach re-sync precedent) beats waiting for the next
-    // scheduled wake. React also re-reads the snapshot right after
-    // subscribing, so the joining subscriber itself lands on the snapped
-    // value either way.
+    // Snap on (re)joining active: while no focused+active subscriber
+    // existed no timer ran, so `now` is stale by the time away.
     const snapped = Date.now();
     if (snapped !== ticker.now) {
       ticker.now = snapped;
@@ -126,12 +96,8 @@ function getServerRetryDeadlineSnapshot(): number {
 }
 
 /**
- * The shared ticking `now` for a `retryAfterUntil` deadline (epoch ms):
- * `0` when there is no deadline. Ticks only while the calling screen is
- * focused and the app is active (per subscriber — see the ticker above),
- * snapping to the deadline on regaining view. `ErrorState` derives its
- * countdown seconds from this instead of running a private timer chain
- * per mounted state.
+ * The shared ticking `now` for a deadline (epoch ms), `0` when there is
+ * none. Ticks only while the caller is focused and the app is active.
  */
 export function useRetryDeadlineNow(retryUntil: number | undefined): number {
   const tabFocused = useTabFocused();

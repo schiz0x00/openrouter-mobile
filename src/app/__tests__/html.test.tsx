@@ -1,25 +1,7 @@
 /**
- * The static web document's load-bearing head contract.
- *
- * `src/app/+html.tsx` exists for one reason: `viewport-fit=cover`. Without
- * it a phone browser reports every `env(safe-area-inset-*)` as zero, so
- * `react-native-safe-area-context` hands the web build zero insets and the
- * tab bar / `Screen` padding collapse under the notch on the installed
- * home-screen path — while typecheck, lint and every other test stay green.
- * This suite pins that meta (and the dark-chrome contract beside it:
- * media-scoped `theme-color`s, `color-scheme`, and a pre-hydration
- * background, so mobile browser chrome does not stay white in dark mode)
- * by invoking `Root` and walking the element tree it returns. It renders
- * nothing: no DOM, no scheduler, nothing left running after the suite.
- *
- * Also pinned here: the Content-Security-Policy meta and the `no-referrer`
- * Referrer-Policy meta. The web page's heap holds the API key in memory,
- * so an absent CSP left it at the `default-src *` equivalent; and key /
- * generation identifier URLs must not leak as `Referer` on external
- * opens. The policy's `img-src`/`connect-src` naming
- * `https://openrouter.ai` is load-bearing (lab logos and the API when the
- * web build is hosted off that origin) and must not be "tidied" to
- * `'self'` alone.
+ * Pins load-bearing `+html.tsx` head metas (viewport-fit, CSP, referrer,
+ * theme-color) by invoking `Root` and walking its element tree. Renders
+ * nothing: no DOM, no scheduler.
  */
 
 import { isValidElement, type ReactElement, type ReactNode } from 'react';
@@ -29,14 +11,8 @@ import Root from '../+html';
 import { themes } from '../../theme/tokens';
 
 /**
- * The document-title contract is asserted against the root layout's source,
- * not this tree: the title is emitted through expo-router's helmet slot in
- * `RootLayout` (`src/app/_layout.tsx`), which this suite cannot render (it
- * needs the full router/provider harness). A static `<title>` here would
- * ride behind helmet's empty title — the slot is emitted first in the
- * exported head — so the pin lives where the working mechanism is. Same
- * source-read pattern (and narrow `fs`/`path` declarations) as
- * `lib/__tests__/legal.test.ts`.
+ * The title is emitted by `_layout.tsx` via helmet, which this suite cannot
+ * render — so that one assertion reads the layout source instead.
  */
 declare const __dirname: string;
 declare function require(moduleId: string): unknown;
@@ -83,11 +59,8 @@ describe('+html static document', () => {
     expect(types).toContain(ScrollViewStyleReset);
   });
 
-  // Relational, never literal: the pre-hydration paint only matches the
-  // app if these metas/CSS equal the themes' backgrounds, so a token
-  // change without updating `+html.tsx` must turn this suite red — pinning
-  // the hexes on both sides independently stayed green through exactly
-  // that drift.
+  // Relational, never literal: metas must equal the theme tokens, so a
+  // token change without updating `+html.tsx` turns this suite red.
   it('declares media-scoped theme-color and color-scheme for dark mobile chrome', () => {
     const themeColors = metaProps('theme-color');
     expect(themeColors).toEqual(
@@ -108,12 +81,7 @@ describe('+html static document', () => {
   it('gives every web page a non-empty document title via the root layout Head', () => {
     const layout = fs.readFileSync(nodePath.join(__dirname, '../_layout.tsx'), 'utf8');
     expect(layout).toContain("from 'expo-router/head'");
-    // SDK 57's `expo-router/head` has no `Head.Title` subcomponent (neither
-    // typed nor at runtime — the native builds are null shims): the helmet
-    // child is the raw `<title>` element. The title is per-route via
-    // `documentTitleForPathname`, whose null/unknown-pathname fallbacks are
-    // the app name — that fallback is the non-empty guarantee for any page
-    // the helper does not name.
+    // No `Head.Title` in SDK 57: the helmet child is the raw `<title>`.
     expect(layout).toMatch(/<title>\{documentTitleForPathname\(pathname\)\}<\/title>/);
     expect(layout).toContain("if (pathname === null) return 'OpenRouter Mobile';");
     expect(layout).toContain("return 'OpenRouter Mobile';");
@@ -128,9 +96,7 @@ describe('+html static document', () => {
     expect(content).toContain("default-src 'self'");
     expect(content).toContain("script-src 'self'");
     expect(content).toContain("style-src 'self' 'unsafe-inline'");
-    // Lab/provider logos are served from openrouter.ai (hosted icons and
-    // its image-proxy), which is not 'self' off-origin — dropping it here
-    // breaks every logo on a differently-hosted web build.
+    // Logos are served from openrouter.ai, not 'self' — do not drop it.
     expect(content).toContain("img-src 'self' https://openrouter.ai data: blob:");
     expect(content).toContain("connect-src 'self' https://openrouter.ai");
     expect(content).toContain("object-src 'none'");

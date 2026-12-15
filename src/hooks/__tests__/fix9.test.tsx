@@ -1,34 +1,6 @@
-/**
- * fix-9 lane pins for `src/hooks/queries.ts`:
- *
- *  - `settleOrPaused` resolves via the cache subscription when a query
- *    pauses mid-flight (epochGuard suite);
- *  - API-key delete cancels both keys, filters locally and marks stale
- *    with `refetchType: 'none'` — no guaranteed-404 / just-deleted-
- *    credential refetch;
- *  - API-key update cancels again at the top of `onSuccess`, so a stale
- *    refetch landing after the save cannot overwrite the saved record;
- *  - the catalog seed cancels the in-flight detail fetch before writing,
- *    so an older snapshot cannot stamp a later `dataUpdatedAt` and block
- *    re-seeding;
- *  - generation content evicts sibling content entries (bounded count of
- *    multi-MB payloads) while gcTime stays >= staleTime everywhere;
- *  - the seven stack-screen hooks gate focus+reconnect on navigation
- *    focus, `useKeyInfo` gates reconnect, `useModel` never refetches on
- *    reconnect;
- *  - the now-bucket timer parks while the app is backgrounded;
- *  - every credentialed mutation threads the credential-write guard
- *    signal (aborts on disconnect-status and on epoch swap);
- *  - server-supplied guardrail ids `constructor`/`__proto__` cannot
- *    corrupt assignment counts;
- *  - BYOK/guardrail updates settle with `refetchType: 'none'` after
- *    writing the server record; assignment settles touch only their own
- *    side;
- *  - `isAmbiguousCreateFailure` classification and the three create
- *    mutations' ambiguous-failure invalidations.
- */
+/** Behaviour pins for `src/hooks/queries.ts`. */
 
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient } from '@tanstack/react-query';
 import { act, renderHook } from '@testing-library/react-native';
 import { AppState } from 'react-native';
 import React from 'react';
@@ -74,6 +46,15 @@ import {
   useUpdateGuardrail,
   useWorkspaceBudgetsWithEpoch,
 } from '../queries';
+import {
+  closeTrackedClients,
+  deferred,
+  flush,
+  invalidateCallsWith,
+  makeClient,
+  optionsOf,
+  wrapper,
+} from './queriesHarness';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
@@ -82,72 +63,10 @@ const mockedOpenrouter = openrouter as jest.Mocked<typeof openrouter>;
 const EPOCH_BEFORE = 41;
 const EPOCH_AFTER = 42;
 
-function wrapper(client: QueryClient) {
-  return function Wrapper({ children }: { children: React.ReactNode }) {
-    return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-  };
-}
-
-const openClients: QueryClient[] = [];
-
-function makeClient(): QueryClient {
-  const client = new QueryClient({
-    defaultOptions: {
-      // Mirrors `_layout`'s client default so an inherited gcTime reads as
-      // the production 30 minutes, not a harness artifact.
-      queries: { retry: false, gcTime: 30 * 60_000 },
-      mutations: { retry: false, gcTime: 60_000 },
-    },
-  });
-  openClients.push(client);
-  return client;
-}
-
 afterEach(() => {
-  while (openClients.length > 0) {
-    const client = openClients.pop();
-    client?.clear();
-    client?.unmount();
-  }
+  closeTrackedClients();
   jest.useRealTimers();
 });
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-async function flush() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-}
-
-function invalidateCallsWith(client: QueryClient, queryKey: readonly unknown[]) {
-  const spy = client.invalidateQueries as unknown as jest.Mock;
-  return spy.mock.calls.filter(
-    (call) => JSON.stringify(call[0]?.queryKey) === JSON.stringify(queryKey)
-  );
-}
-
-function optionsOf(client: QueryClient, key: readonly unknown[]) {
-  return client
-    .getQueryCache()
-    .getAll()
-    .find((q) => JSON.stringify(q.queryKey) === JSON.stringify(key))?.options as
-    | {
-        gcTime?: number;
-        staleTime?: number;
-        refetchOnWindowFocus?: unknown;
-        refetchOnReconnect?: unknown;
-      }
-    | undefined;
-}
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -561,9 +480,9 @@ describe('generation content retention', () => {
   });
 });
 
-/* ------------------------------------------- spillover id/hash guards -- */
+/* ------------------------------------------- id/hash guards -- */
 
-describe('useGenerationContent id validation (spillover #2)', () => {
+describe('useGenerationContent id validation', () => {
   it.each([
     null,
     '',
@@ -602,7 +521,7 @@ describe('useGenerationContent id validation (spillover #2)', () => {
   });
 });
 
-describe('useApiKey hash charset guard (spillover #10)', () => {
+describe('useApiKey hash charset guard', () => {
   it.each(['a.b', 'a/b', 'a b', 'a\tb', 'ab', 'a'.repeat(129)])(
     'never fetches for malformed hash %j',
     async (hash) => {
@@ -643,7 +562,7 @@ describe('useApiKey hash charset guard (spillover #10)', () => {
   });
 });
 
-describe('useWorkspaceBudgetsWithEpoch tab return (spillover #18)', () => {
+describe('useWorkspaceBudgetsWithEpoch tab return', () => {
   function useBudgetsWithFlippableFocus() {
     const [focused, setFocused] = React.useState(false);
     mockUseIsFocused.mockReturnValue(focused);

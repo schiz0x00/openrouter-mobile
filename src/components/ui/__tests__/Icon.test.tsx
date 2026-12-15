@@ -1,27 +1,9 @@
 /**
- * Icon contracts:
- *   - `tone` resolves through the theme colour tokens; an explicit `color`
- *     overrides the tone.
- *   - Decorative by default (hidden from AT, no role/label); labelled only
- *     when `accessibilityLabel` is given (role `image`). Both live on the
- *     owned wrapper `View`, because expo-symbols' web/Android `SymbolView`
- *     forwards no accessibility props at all — the glyph node must not be
- *     carrying (and dropping) them.
- *   - Every name in the pruned catalogue renders its exact
- *     `{ios, android}` glyph spec (the expected map below deliberately
- *     duplicates `Icon.tsx`'s — swapping two valid specs, e.g.
- *     `eye` <-> `eye-off`, must fail here, not render a plausible wrong
- *     glyph). Tone assertions pin the exact colour of the mocked system
- *     scheme, never "either theme", so a wrong-theme-source regression
- *     (hardcoded light, say) fails the dark case.
- *   - `RowChevron` is a static SVG stroke with no `SymbolView` anywhere in
- *     its tree (no per-row Android font load), decorative, RTL-flipped.
- *     `RowCheck`/`RowClose`/`RowExternal` are the same static family; only
- *     the external arrow flips under RTL.
- *   - `copy` dispatches inside `Icon` to a static filled SVG path (the
- *     Material `content_copy` mark is a fill, not a stroke) — no
- *     `SymbolView`, exact path and resolved fill, same wrapper semantics,
- *     never RTL-flipped.
+ * Icon contracts: tone resolves through theme tokens (explicit `color`
+ * wins); decorative by default, labelled only with `accessibilityLabel`,
+ * both on the owned wrapper `View`; every catalogue name renders its
+ * exact `{ios, android}` spec. `RowChevron`/`RowCheck`/`RowClose`/
+ * `RowExternal` and `copy` are static SVG with no `SymbolView`.
  */
 
 import { render } from '@testing-library/react-native';
@@ -34,21 +16,15 @@ import { ThemeProvider } from '@/theme/ThemeProvider';
 import { Icon, RowCheck, RowChevron, RowClose, RowExternal, type IconName } from '../Icon';
 
 /**
- * `expo-symbols` as a props capture (the platform-android tabsLayout
- * pattern): the contract under test is the spec `Icon` hands the host.
- * The real iOS host resolves the `{ios, android}` object to its `ios`
- * string before the test tree sees it, so an android-only swap was
- * invisible here. The capture forwards only name/size/tintColor — like
- * the real web/Android `SymbolView` it drops accessibility props, which
- * is why those live on `Icon`'s owned wrapper.
+ * `expo-symbols` as a props capture: forwards only name/size/tintColor,
+ * dropping accessibility props like the real web/Android `SymbolView`.
  */
 jest.mock('expo-symbols', () => {
   const ReactMock = require('react') as typeof React;
   const { View } = require('react-native') as typeof import('react-native');
 
   function SymbolView(props: { name: unknown; size?: number; tintColor?: string }) {
-    // `name`/`tintColor` are glyph props, not `ViewProps` — forwarding them
-    // verbatim is the capture's whole job, hence the cast.
+    // Forward glyph props verbatim — that capture is the mock's whole job.
     return ReactMock.createElement(View, {
       name: props.name,
       size: props.size,
@@ -62,12 +38,8 @@ function renderIcon(element: React.ReactElement) {
   return render(<ThemeProvider>{element}</ThemeProvider>);
 }
 
-/**
- * Pins the OS scheme `ThemeProvider` resolves (the stored preference is
- * `system` in this harness — nothing here calls `setPreference`), so a
- * tone assertion can demand the exact colour of *that* scheme. This is
- * the `ThemeProvider.hydration.test` Appearance-mock pattern.
- */
+/** Pins the OS scheme `ThemeProvider` resolves, so tone assertions can
+ * demand the exact colour of that scheme. */
 function mockSystemScheme(scheme: 'light' | 'dark'): jest.SpyInstance {
   return jest.spyOn(Appearance, 'getColorScheme').mockReturnValue(scheme);
 }
@@ -114,6 +86,19 @@ function hostsOfType(root: unknown, type: string): Record<string, unknown>[] {
   return found;
 }
 
+/** Flattened style of the owned wrapper `View`. */
+function flatStyleOf(root: unknown): Record<string, unknown> {
+  return (StyleSheet.flatten(wrapperProps(root).style as never) ?? {}) as Record<string, unknown>;
+}
+
+/** react-native-svg folds colours to an ARGB brush payload (signed/unsigned). */
+function brushCarriesColour(payload: unknown, hex: string): boolean {
+  const rgb = Number.parseInt(hex.slice(1), 16);
+  const argb = (0xff000000 | rgb) >>> 0;
+  const text = JSON.stringify(payload);
+  return [String(argb), String(argb | 0)].some((candidate) => text.includes(candidate));
+}
+
 const KEPT_NAMES: IconName[] = [
   'usage',
   'keys',
@@ -146,8 +131,7 @@ describe('Icon tone resolution', () => {
     ['disabled', (c: (typeof themes)['light']['colors']) => c.textDisabled],
     ['onAccent', (c: (typeof themes)['light']['colors']) => c.onAccent],
   ] as const;
-  // One render per test (a second ThemeProvider mounted inside one test
-  // overlaps the first's pending async hydration): every tone × scheme.
+  // One render per test: a second ThemeProvider would overlap async hydration.
   const toneCases = (['light', 'dark'] as const).flatMap((scheme) =>
     tonePicks.map(([tone, pick]) => ({ tone, pick, scheme }))
   );
@@ -155,10 +139,7 @@ describe('Icon tone resolution', () => {
   it.each(toneCases)(
     'tone $tone under the $scheme scheme resolves to its exact theme colour',
     async ({ tone, pick, scheme }) => {
-      // Exact equality against the mocked scheme's colour: an either-theme
-      // assertion (the old ternary) could not catch `Icon` resolving tones
-      // from the wrong theme source, because whichever theme it happened
-      // to use was accepted by construction.
+      // Exact equality against the mocked scheme's colour.
       const spy = mockSystemScheme(scheme);
       try {
         const { root } = await renderIcon(<Icon name="lock" tone={tone} />);
@@ -238,14 +219,8 @@ describe('Icon accessibility', () => {
 });
 
 /**
- * The expected catalogue, duplicated from `Icon.tsx`'s `ICONS` on purpose:
- * this map *is* the pin. If two valid specs are swapped in production
- * (`eye` <-> `eye-off`, or `key`'s horizontal SF glyph onto `keys`), the
- * production render no longer equals this map and the test fails — a
- * definedness assertion (the old form) stayed green through any such swap
- * because both glyphs exist. Types catch nonexistent names; only this
- * duplication catches wrong-but-valid assignments, on both platforms
- * (the `expo-symbols` capture above forwards the whole spec object).
+ * The expected catalogue, duplicated from `Icon.tsx` on purpose: this map
+ * is the pin, so swapping two valid specs must fail here.
  */
 const EXPECTED_SPECS: Record<Exclude<IconName, 'copy'>, { ios: string; android: string }> = {
   usage: { ios: 'chart.bar.fill', android: 'bar_chart' },
@@ -270,16 +245,12 @@ const SYMBOL_KEPT_NAMES = KEPT_NAMES.filter((name) => name !== 'copy');
 
 describe('Icon catalogue', () => {
   it('pins exactly the pruned catalogue names, no more, no fewer', () => {
-    // `copy` is the one name with no SymbolView spec: it dispatches to a
-    // static SVG fill path (pinned in the copy suite below), so the spec
-    // map covers every other catalogue name exactly — no more, no fewer.
+    // `copy` has no SymbolView spec (static fill, pinned below).
     expect(Object.keys(EXPECTED_SPECS).sort()).toEqual([...SYMBOL_KEPT_NAMES].sort());
     expect(SYMBOL_KEPT_NAMES).toEqual(KEPT_NAMES.filter((name) => name !== 'copy'));
   });
 
-  // Unlabelled chevron/check/close/external dispatch to static SVG strokes
-  // (pinned in the static-dispatch suite below); the SymbolView spec is
-  // still the labelled rendering, so those four render labelled here.
+  // Unlabelled static-row names dispatch to SVG strokes (pinned below).
   const STATIC_ROW_PATHS: Partial<Record<IconName, string>> = {
     chevron: 'M9 4.5L16.5 12L9 19.5',
     check: 'M4.5 12.5l5 5L19.5 6.5',
@@ -295,16 +266,9 @@ describe('Icon catalogue', () => {
     ).root;
     const props = mustGlyphProps(root);
     expect(props.tintColor).toBeDefined();
-    // Identity, not definedness: the full {ios, android} spec must equal
-    // the pinned map entry, so a swap with any other valid glyph fails.
+    // Identity, not definedness: a swapped valid glyph must fail here.
     expect(props.name).toEqual(EXPECTED_SPECS[name]);
-    // The glyph never shrinks away inside a row — the no-shrink now sits on
-    // the wrapper that also carries the accessibility semantics.
-    const flat = (StyleSheet.flatten(wrapperProps(root).style as never) ?? {}) as Record<
-      string,
-      unknown
-    >;
-    expect(flat.flexShrink).toBe(0);
+    expect(flatStyleOf(root).flexShrink).toBe(0);
   });
 
   it.each(Object.entries(STATIC_ROW_PATHS) as [IconName, string][])(
@@ -321,19 +285,9 @@ describe('Icon catalogue', () => {
 });
 
 describe('Icon copy (static SVG dispatch)', () => {
-  // The Material `content_copy` mark, duplicated from `Icon.tsx` on purpose:
-  // this string *is* the pin, so a drifted or transposed path fails here.
+  // Duplicated from `Icon.tsx` on purpose: this string is the pin.
   const COPY_PATH =
     'M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z';
-
-  function fillCarriesColour(pathProps: Record<string, unknown>, hex: string): boolean {
-    // react-native-svg folds the fill to an ARGB brush payload (0xFFRRGGBB,
-    // signed or unsigned), like the stroke assertions in the RowChevron suite.
-    const fill = JSON.stringify(pathProps.fill);
-    const rgb = Number.parseInt(hex.slice(1), 16);
-    const argb = (0xff000000 | rgb) >>> 0;
-    return [String(argb), String(argb | 0)].some((candidate) => fill.includes(candidate));
-  }
 
   it('renders a static filled Path and no SymbolView (no per-row font load)', async () => {
     const spy = mockSystemScheme('dark');
@@ -345,17 +299,9 @@ describe('Icon copy (static SVG dispatch)', () => {
       const paths = hostsOfType(root, 'RNSVGPath');
       expect(paths).toHaveLength(1);
       expect(String(paths[0]?.d)).toBe(COPY_PATH);
-      // The fill carries the resolved dark tertiary exactly, and the mark is
-      // filled, never stroked.
-      expect(fillCarriesColour(paths[0] ?? {}, themes.dark.colors.textTertiary)).toBe(true);
+      expect(brushCarriesColour(paths[0]?.fill, themes.dark.colors.textTertiary)).toBe(true);
       expect(paths[0]?.stroke).toBeUndefined();
-      // The glyph never shrinks away inside a row — the no-shrink sits on
-      // the same owned wrapper as every other Icon.
-      const flat = (StyleSheet.flatten(wrapperProps(root).style as never) ?? {}) as Record<
-        string,
-        unknown
-      >;
-      expect(flat.flexShrink).toBe(0);
+      expect(flatStyleOf(root).flexShrink).toBe(0);
     } finally {
       spy.mockRestore();
     }
@@ -366,7 +312,7 @@ describe('Icon copy (static SVG dispatch)', () => {
     expect(glyphProps(root)).toBeNull();
     const paths = hostsOfType(root, 'RNSVGPath');
     expect(paths).toHaveLength(1);
-    expect(fillCarriesColour(paths[0] ?? {}, '#123456')).toBe(true);
+    expect(brushCarriesColour(paths[0]?.fill, '#123456')).toBe(true);
   });
 
   it('is decorative by default: hidden from AT on the wrapper, labelled never', async () => {
@@ -392,11 +338,7 @@ describe('Icon copy (static SVG dispatch)', () => {
     try {
       I18nManager.isRTL = true;
       const { root } = await renderIcon(<Icon name="copy" />);
-      const flat = (StyleSheet.flatten(wrapperProps(root).style as never) ?? {}) as Record<
-        string,
-        unknown
-      >;
-      expect(flat.transform).toBeUndefined();
+      expect(flatStyleOf(root).transform).toBeUndefined();
     } finally {
       I18nManager.isRTL = original;
     }
@@ -405,8 +347,6 @@ describe('Icon copy (static SVG dispatch)', () => {
 
 describe('RowChevron', () => {
   it('renders a static SVG stroke and no SymbolView (no per-row Android font load)', async () => {
-    // Dark scheme pinned (see the tone suite): the stroke must carry the
-    // dark tertiary exactly, not merely whichever theme it resolved.
     const spy = mockSystemScheme('dark');
     try {
       const { root } = await renderIcon(<RowChevron size={16} tone="tertiary" />);
@@ -415,16 +355,7 @@ describe('RowChevron', () => {
       expect(hostsOfType(root, 'RNSVGSvgView')).toHaveLength(1);
       const paths = hostsOfType(root, 'RNSVGPath');
       expect(paths).toHaveLength(1);
-      // The stroke carries the resolved tertiary colour (react-native-svg folds
-      // it to an ARGB brush payload: 0xFFRRGGBB, signed or unsigned).
-      const stroke = JSON.stringify(paths[0]?.stroke);
-      const argbOf = (hex: string) => {
-        const rgb = Number.parseInt(hex.slice(1), 16);
-        const argb = (0xff000000 | rgb) >>> 0;
-        return [argb, argb | 0].map(String);
-      };
-      const candidates = argbOf(themes.dark.colors.textTertiary);
-      expect(candidates.some((candidate) => stroke.includes(candidate))).toBe(true);
+      expect(brushCarriesColour(paths[0]?.stroke, themes.dark.colors.textTertiary)).toBe(true);
       expect(String(paths[0]?.d)).toContain('16.5');
     } finally {
       spy.mockRestore();
@@ -445,20 +376,12 @@ describe('RowChevron', () => {
     try {
       I18nManager.isRTL = false;
       const ltr = await renderIcon(<RowChevron />);
-      const ltrFlat = (StyleSheet.flatten(wrapperProps(ltr.root).style as never) ?? {}) as Record<
-        string,
-        unknown
-      >;
-      expect(ltrFlat.transform).toBeUndefined();
-      expect(ltrFlat.flexShrink).toBe(0);
+      expect(flatStyleOf(ltr.root).transform).toBeUndefined();
+      expect(flatStyleOf(ltr.root).flexShrink).toBe(0);
 
       I18nManager.isRTL = true;
       const rtl = await renderIcon(<RowChevron />);
-      const rtlFlat = (StyleSheet.flatten(wrapperProps(rtl.root).style as never) ?? {}) as Record<
-        string,
-        unknown
-      >;
-      expect(rtlFlat.transform).toEqual([{ scaleX: -1 }]);
+      expect(flatStyleOf(rtl.root).transform).toEqual([{ scaleX: -1 }]);
     } finally {
       I18nManager.isRTL = original;
     }
@@ -466,8 +389,7 @@ describe('RowChevron', () => {
 });
 
 describe('RowCheck / RowClose / RowExternal (static per-row glyphs)', () => {
-  // Factories, not elements: JSX stored in an array literal trips the
-  // jsx-key lint, and each case renders a fresh element anyway.
+  // Factories, not elements (JSX in an array trips the jsx-key lint).
   const cases = [
     [
       'RowCheck',
@@ -495,11 +417,7 @@ describe('RowCheck / RowClose / RowExternal (static per-row glyphs)', () => {
       const paths = hostsOfType(root, 'RNSVGPath');
       expect(paths).toHaveLength(1);
       expect(String(paths[0]?.d)).toBe(expectedD);
-      // The explicit colour wins over the tone, folded to an ARGB brush.
-      const stroke = JSON.stringify(paths[0]?.stroke);
-      const rgb = Number.parseInt('123456', 16);
-      const argb = (0xff000000 | rgb) >>> 0;
-      expect([String(argb), String(argb | 0)].some((c) => stroke.includes(c))).toBe(true);
+      expect(brushCarriesColour(paths[0]?.stroke, '#123456')).toBe(true);
       const props = wrapperProps(root);
       expect(props.accessibilityElementsHidden).toBe(true);
       expect(props.accessibilityLabel).toBeUndefined();
@@ -510,13 +428,8 @@ describe('RowCheck / RowClose / RowExternal (static per-row glyphs)', () => {
     const original = I18nManager.isRTL;
     try {
       I18nManager.isRTL = true;
-      const flatOf = async (element: React.ReactElement) => {
-        const { root } = await renderIcon(element);
-        return (StyleSheet.flatten(wrapperProps(root).style as never) ?? {}) as Record<
-          string,
-          unknown
-        >;
-      };
+      const flatOf = async (element: React.ReactElement) =>
+        flatStyleOf((await renderIcon(element)).root);
       expect((await flatOf(<RowExternal />)).transform).toEqual([{ scaleX: -1 }]);
       expect((await flatOf(<RowCheck />)).transform).toBeUndefined();
       expect((await flatOf(<RowClose />)).transform).toBeUndefined();

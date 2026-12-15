@@ -1,16 +1,10 @@
-/**
- * The per-tab analytics range store: independent scopes, seeded defaults,
- * session-only state.
- */
+/** Per-tab analytics ranges: independent scopes, seeded defaults, session-only. */
 
 import { useAnalyticsRangeStore } from '../analyticsRange';
 
 test('seeds Overview at 7d and Usage at 30d', () => {
-  // Pin the cold-start defaults the module actually ships, not values this
-  // test wrote into the shared singleton. Pollute the outer store first,
-  // then require a freshly isolated instance: if the production defaults in
-  // analyticsRange.ts change, this fails regardless of test order or -t
-  // filtering, and regardless of what earlier tests left in the singleton.
+  // Pollute the singleton, then check a freshly isolated module still
+  // seeds the production defaults — independent of test order.
   useAnalyticsRangeStore.setState({ overviewRange: '90d', usageRange: '24h' });
 
   jest.isolateModules(() => {
@@ -37,9 +31,7 @@ describe('shared store behaviour', () => {
   });
 
   test('holds no persisted fields beyond the two ranges and their setter', () => {
-    // Session-only by construction: the store module imports no storage layer,
-    // so a cold start re-seeds. Pin the state shape so a future
-    // persist-shaped field (a rehydrate, a timestamp) fails here first.
+    // Session-only by construction (no storage import): pin the state shape.
     expect(Object.keys(useAnalyticsRangeStore.getState()).sort()).toEqual([
       'overviewRange',
       'setRange',

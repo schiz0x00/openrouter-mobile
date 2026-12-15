@@ -1,25 +1,7 @@
 /**
- * Token contract pins.
- *
- * These exist because the contrast claims in README.md and in the token
- * comments were hand-verified once and then drifted silently — light chart
- * series shipped for a long time under a "clears 4.5:1 on both" claim that
- * four of the eight slots failed, and no test noticed. So the floors are
- * stated here as numbers, where a future palette tweak has to argue with
- * them explicitly:
- *
- *   - text-bearing colours: >= 4.5:1 on every surface they can land on
- *   - a semantic/accent foreground on its own subtle wash: >= 4.5:1
- *   - disabled text: >= 3:1 on its hardest ground (it is still de-emphasised
- *     relative to `textTertiary`; primitives must not dim it a second time)
- *   - series colours: graphical fills, >= 3:1 against the chart plane — and
- *     in light, where the slots were darkened for it, >= 4.5:1 there too.
- *     Labels are never set in a series colour, so 4.5 is not their floor.
- *   - the chart baseline (the zero line, and the donut's track ink):
- *     >= 3:1 against every ground a chart can sit on, strictly between the
- *     gridline and the axis-label ink. The gridline itself stays below 3:1 on
- *     purpose — each gridline is labelled, and four floor-clearing ruled lines
- *     would compete with the data line.
+ * Contrast floors, pinned as numbers: text >=4.5:1 on its surfaces and
+ * washes, disabled >=3:1, series fills >=3:1 (light >=4.5:1) on the chart
+ * plane, baseline >=3:1 between gridline and axis label.
  */
 
 import { Platform, StyleSheet } from 'react-native';
@@ -112,10 +94,7 @@ describe('hairline', () => {
 
 describe('motion, press and elevation tokens', () => {
   it('pins the shared durations and press scale', () => {
-    // No `slow` duration and no `standard` easing: both were defined and
-    // pinned here while consumed nowhere (only fast/base and
-    // easeOut/easeInOut have production readers), so they were deleted
-    // rather than kept as inviting dead surface.
+    // Only fast/base + easeOut/easeInOut exist (no dead slow/standard).
     expect(Motion.duration).toEqual({ fast: 120, base: 200 });
     expect(Motion.easing).not.toHaveProperty('standard');
     expect(Object.keys(Motion.easing).sort()).toEqual(['easeInOut', 'easeOut']);
@@ -141,8 +120,7 @@ describe('motion, press and elevation tokens', () => {
     );
     expect(darkTheme.elevation.sheet.elevation).toBe(0);
     expect(darkTheme.elevation.sheet.shadowOpacity).toBe(0);
-    // Dark separates by outline instead: the elevated border is the strong one,
-    // and the lifted elevated fill sits further from the ground than `surface`.
+    // Dark separates by outline + lifted fill instead of shadow.
     expect(darkTheme.colors.borderElevated).toBe(darkTheme.colors.borderStrong);
     expect(lightTheme.colors.borderElevated).toBe(lightTheme.colors.borderStrong);
     expect(contrast(darkTheme.colors.surfaceElevated, darkTheme.colors.background)).toBeGreaterThan(
@@ -195,14 +173,9 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
   });
 
   it('keeps the sunken pressed fill visible on surfaceSunken (>= 1.2:1)', () => {
-    // A ListRow pressed inside a sunken well filled with `surfacePressed`,
-    // which measures only ~1.04:1 (light) / ~1.19:1 (dark) against
-    // `surfaceSunken` — the press read as no press at all. The sunken
-    // token steps one step further from that ground (#D9D9DE light,
-    // #161F23 dark, pinned literally so a palette tweak argues with the
-    // measured ratios below rather than drifting silently). It is a
-    // transient press ground, not a resting `SURFACES` ground: primary
-    // and secondary ink on it still clear 4.5:1 in both themes.
+    // surfacePressed is ~1.04:1 (light)/1.19:1 (dark) on surfaceSunken:
+    // invisible press. Sunken token steps further; pinned literally.
+    // Transient press ground: text/secondary ink still clear 4.5:1 on it.
     expect(theme.colors.surfacePressedSunken).toBe(theme.name === 'light' ? '#D9D9DE' : '#161F23');
     const sunkenPressed = contrast(theme.colors.surfacePressedSunken, theme.colors.surfaceSunken);
     expect(sunkenPressed).toBeGreaterThanOrEqual(1.2);
@@ -215,17 +188,11 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
     expect(
       contrast(theme.colors.textSecondary, theme.colors.surfacePressedSunken)
     ).toBeGreaterThanOrEqual(4.5);
-    // The inks Segmented darkens to while pressed/hovered on this fill:
-    // `accentPressed` (not resting `accent`) and `textSecondary` must clear
-    // the text floor on it in both themes. Resting `accent` does not —
-    // in light it measures ~3.73:1 here (and `textTertiary` ~3.92:1) —
-    // which is exactly why the darkening to `accentPressed` exists while
-    // pressed; pinned below so the trap stays recorded, not rediscovered.
+    // Pressed/hovered inks (accentPressed, textSecondary) clear 4.5:1;
+    // resting accent/textTertiary do not in light (~3.7/3.9:1) — pinned
+    // below as the trap.
     expect(
       contrast(theme.colors.accentPressed, theme.colors.surfacePressedSunken)
-    ).toBeGreaterThanOrEqual(4.5);
-    expect(
-      contrast(theme.colors.textSecondary, theme.colors.surfacePressedSunken)
     ).toBeGreaterThanOrEqual(4.5);
     if (theme.name === 'light') {
       expect(contrast(theme.colors.accent, theme.colors.surfacePressedSunken)).toBeLessThan(4.5);
@@ -236,12 +203,8 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
   });
 
   it('keeps the danger pressed fill a step beyond danger, with surface ink at 4.5:1', () => {
-    // `filledDanger` rests on `danger` with `surface` ink and steps to
-    // `dangerPressed` on press/hover — pinned literally so a palette tweak
-    // argues with the measured ratios below rather than drifting silently.
-    // The surface ink must clear 4.5:1 on the pressed fill, and the pressed
-    // step must stay visibly beyond the resting fill so it can never merge
-    // back into it.
+    // Pinned literally; surface ink >=4.5:1 on pressed fill, which must
+    // stay visibly beyond the resting danger fill.
     expect(theme.colors.dangerPressed).toBe(theme.name === 'light' ? '#A61E1E' : '#E05252');
     expect(contrast(theme.colors.surface, theme.colors.dangerPressed)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(theme.colors.dangerPressed, theme.colors.danger)).toBeGreaterThan(1.2);
@@ -249,30 +212,23 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
 
   it('names the tab colours for the tab bar', () => {
     expect(theme.colors.tabIconInactive).toBe(theme.colors.textSecondary);
-    // The indicator is a step further from the bar ground than the subtle
-    // wash — visible as a pill, not a smudge.
+    // Indicator is a step further from bar ground than accentSubtle.
     expect(contrast(theme.colors.tabIndicatorActive, theme.colors.background)).toBeGreaterThan(
       contrast(theme.colors.accentSubtle, theme.colors.background)
     );
-    // The selected icon sits on the indicator: graphical contrast floor.
     expect(contrast(theme.colors.accent, theme.colors.tabIndicatorActive)).toBeGreaterThanOrEqual(
       3
     );
-    // Text-grade pin for the selected LABEL: on Android the selected label
-    // sits on the indicator pill at 11pt, so it needs 4.5:1, not the 3:1
-    // graphical floor. Resting `accent` fails it in light (4.24:1 — the
-    // accentMuted trap, same fill value); `accentPressed` clears it
-    // (light 6.08:1, dark 7.91:1), which is why the selected label darkens.
+    // Selected label (11pt on Android pill) needs 4.5:1; resting accent
+    // fails in light (4.24:1), accentPressed clears it — hence darkening.
     expect(
       contrast(theme.colors.accentPressed, theme.colors.tabIndicatorActive)
     ).toBeGreaterThanOrEqual(4.5);
   });
 
   it('keeps the focused-tab hover/press wash at text contrast, a step above resting', () => {
-    // The web pill rests on `accentSubtle` and washes to `selectedSubtle`
-    // on hover/press while its micro label stays `accent` — so that step
-    // is a text ground, not a fill: `accent` must clear 4.5:1 on it (also
-    // in WASH_PAIRS, restated here against the resting wash it strengthens).
+    // Web pill hover/press wash is a text ground: accent >=4.5:1 on it,
+    // and a step above the resting wash.
     expect(contrast(theme.colors.accent, theme.colors.selectedSubtle)).toBeGreaterThanOrEqual(4.5);
     expect(contrast(theme.colors.selectedSubtle, theme.colors.background)).toBeGreaterThan(
       contrast(theme.colors.accentSubtle, theme.colors.background)
@@ -281,15 +237,9 @@ describe.each([darkTheme, lightTheme])('contrast floors — $name theme', (theme
 });
 
 describe('focused-tab wash that must not come back', () => {
-  // `accentMuted` has no production reader on purpose (see its definition
-  // in tokens.ts): this pin is its only job — recording that it must never
-  // be reused as a text ground or selected wash in light.
+  // accentMuted has no production reader on purpose: pinned below-floor.
   it('keeps light accentMuted below 4.5:1 under accent text', () => {
-    // This is the measured failure the web pill's pressed/hover wash had:
-    // `accent` on `accentMuted` is 4.24:1 in light, under the 4.5:1 floor
-    // for the 11pt micro label. If a future palette tweak lifts
-    // `accentMuted` over the floor, this pin — not a silent reuse — is
-    // what should be revisited.
+    // accent on accentMuted is 4.24:1 in light (<4.5 floor for 11pt label).
     expect(contrast(lightTheme.colors.accent, lightTheme.colors.accentMuted)).toBeLessThan(4.5);
   });
 });
@@ -317,11 +267,7 @@ describe('series palette', () => {
   });
 
   it('keeps the computed negative-fill blend at the 3:1 floor on the track', () => {
-    // A negative (refund/credit) row fills its series colour at the opacity
-    // `negativeFillOpacityForTrack` computes against the track. Pin that
-    // the *blended* result can never drift under the 3:1 floor the palette
-    // itself is pinned to above — the helper's whole job is holding that
-    // floor per colour/track pair, in both themes, for every slot.
+    // Blended negative fill (opacity vs track) stays >=3:1, every slot/theme.
     for (const theme of [darkTheme, lightTheme]) {
       for (const colour of theme.series) {
         const opacity = negativeFillOpacityForTrack(colour, theme.colors.track);
@@ -335,19 +281,15 @@ describe('series palette', () => {
 
 describe('chart baseline and gridline', () => {
   it('has no chart inset-well token with no reader', () => {
-    // `chart.surface` was defined and pinned as a contrast ground while no
-    // production code read it (Screen deliberately grounds on
-    // `chart.plane`). It was deleted with its pin; the baseline stays
-    // pinned against the real grounds below.
+    // No chart inset-well token: no reader grounds charts on it
+    // (Screen uses chart.plane).
     for (const theme of [darkTheme, lightTheme]) {
       expect(theme.chart).not.toHaveProperty('surface');
     }
   });
 
   it('keeps the baseline at the 3:1 non-text floor on every chart ground', () => {
-    // The zero line is the floor every value is judged against, and the
-    // donut's unfilled track reuses this ink — so it is pinned against the
-    // plane and the UI surface, not the plane alone.
+    // Zero line (and donut track ink) >=3:1 on plane and surface.
     for (const theme of [darkTheme, lightTheme]) {
       const grounds = [theme.chart.plane, theme.colors.surface];
       for (const ground of grounds) {
@@ -368,10 +310,7 @@ describe('chart baseline and gridline', () => {
   });
 
   it('keeps the gridline below the floor on purpose', () => {
-    // Each gridline is drawn *and* labelled, so it never carries a value on
-    // its own; raising it to 3:1 would put four floor-clearing ruled lines in
-    // competition with the 2px data line. If this pin is ever revisited, the
-    // competing-lines argument is the thing to answer, not the number.
+    // Gridline stays <3:1 on purpose: labelled lines must not compete with data.
     for (const theme of [darkTheme, lightTheme]) {
       expect(contrast(theme.chart.gridline, theme.chart.plane)).toBeLessThan(3);
     }

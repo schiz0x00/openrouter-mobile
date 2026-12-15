@@ -1,16 +1,7 @@
 /**
- * The web tab bar's scrollbar suppression (`webTabBarScrollbar`), exercised
- * against a fake DOM.
- *
- * The layout effect that calls it reads the real `document`, which the RNTL
- * (node) environment does not have — so under `tabsLayout.test.tsx` the
- * effect always no-ops and the suppression could silently rot: rename the
- * bar landmark, drop a rule, or lose idempotence and desktop browsers grow
- * a classic scrollbar inside the 52px pill again with no red test anywhere.
- * These tests pin both rules, their scoping to the bar's landmark selector,
- * and the injection contract behind a document-like fake; the RNW-side
- * belt-and-braces (`scrollbarWidth` on the bar style) is pinned in
- * `tabsLayout.test.tsx` where the rendered style is visible.
+ * `webTabBarScrollbar` against a fake DOM: the real `document` does not
+ * exist under RNTL, so the injection contract is pinned here and the
+ * rendered `scrollbarWidth` style in `tabsLayout.test.tsx`.
  */
 
 import { TAB_BAR_SELECTOR } from '../webTabBarScroll';
@@ -26,13 +17,7 @@ interface FakeStyleElement {
   textContent: string | null;
 }
 
-/**
- * A document whose `<head>` records appended elements and whose
- * `getElementById` reflects them — the two behaviours the helper's
- * idempotence guard depends on, neither of which a bare stub could catch a
- * regression in (an always-null `getElementById` would re-append on every
- * mount and stay green).
- */
+/** Fake document whose `getElementById` reflects appended elements (the idempotence guard depends on it). */
 function fakeDocument(options: { withHead?: boolean } = {}) {
   const appended: FakeStyleElement[] = [];
   const created: string[] = [];
@@ -57,10 +42,8 @@ function fakeDocument(options: { withHead?: boolean } = {}) {
 
 describe('ensureWebTabBarScrollbarStyle', () => {
   it('pins both suppression rules scoped to the tab bar landmark', () => {
-    // `scrollbar-width` is the standard property (Firefox); the
-    // `::-webkit-scrollbar` pseudo-element is the only way to hide the
-    // classic scrollbar in Chrome. Both must be scoped to the bar — a bare
-    // `*` or document-wide rule would hide every scrollbar in the app.
+    // Both engines covered, scoped to the bar only (a bare `*` rule would
+    // hide every scrollbar in the app).
     expect(TAB_BAR_SCROLLBAR_CSS).toBe(
       `${TAB_BAR_SELECTOR}{scrollbar-width:none}${TAB_BAR_SELECTOR}::-webkit-scrollbar{display:none}`
     );
@@ -78,8 +61,7 @@ describe('ensureWebTabBarScrollbarStyle', () => {
   });
 
   it('is idempotent: a second call appends nothing', () => {
-    // The layout effect is mount-only, but a remount (theme gate re-render,
-    // fast refresh) must not stack duplicate stylesheets in the document.
+    // A remount must not stack duplicate stylesheets.
     const { doc, appended } = fakeDocument();
 
     expect(ensureWebTabBarScrollbarStyle(doc)).toBe(true);

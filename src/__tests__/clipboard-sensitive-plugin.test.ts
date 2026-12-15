@@ -1,44 +1,18 @@
 /**
- * `plugins/withClipboardSensitive` patches the installed `expo-clipboard`
- * Android module at prebuild so every text copy carries
- * `ClipDescription.EXTRA_IS_SENSITIVE` on API 33+, suppressing the Android
- * 12+ system clipboard-preview flash of a freshly copied key. The pinned
- * library (~57.0.2) has no JS option for this — `setStringAsync` builds the
- * clip from `inputFormat` alone — so the patch is the only mechanism, and
- * these tests are the drift alarm for it:
- *
- *   - the transform inserts the guarded extras block at the one
- *     `setStringAsync` anchor and leaves the image path alone;
- *   - the package.json transform forces autolinking to build the module
- *     from that patched source (SDK 57 otherwise resolves the shipped
- *     prebuilt AAR and the source patch never reaches a binary), without
- *     clobbering other config;
- *   - re-running prebuild over an already-patched install is a no-op;
- *   - a future library bump that reshapes `setStringAsync` fails loudly
- *     here, in a unit test, instead of silently shipping a clipboard that
- *     flashes keys again;
- *   - the real installed source still patches cleanly, and `app.json`
- *     still registers the plugin — a plugin nobody registers is a fix
- *     nobody ships, and the failure would only show up as a leaked key
- *     preview on a user's phone.
- *
- * What this file deliberately does NOT assert: that any shipped build has
- * the flag. The plugin only takes effect at native prebuild, so until a
- * native build carrying it is verified, the preview disclosure in
- * `keys.tsx` stays — the plugin existing is not the protection existing.
+ * Drift guard for `plugins/withClipboardSensitive`, which patches the
+ * installed `expo-clipboard` Android module at prebuild so text copies carry
+ * `EXTRA_IS_SENSITIVE` on API 33+ (the pinned library has no JS option).
+ * These tests fail loudly if the library reshapes `setStringAsync`, if the
+ * patch stops applying, or if the plugin stops being registered in
+ * `app.json` — any of which would silently restore the clipboard preview
+ * flash for copied keys.
  */
 
 import appConfig from '../../app.json';
 import withClipboardSensitive from '../../plugins/withClipboardSensitive';
 
-/**
- * This test runs in Jest's Node environment, where `fs`, `__dirname` and
- * `require` genuinely exist — but the app tsconfig restricts `types` to
- * `jest` (React Native code has no Node globals), so nothing declares them.
- * Rather than pull `@types/node` into the app typecheck for one drift-alarm
- * read, the two globals actually used are declared here with the narrow
- * shapes the assertions need.
- */
+// Jest's Node environment has `fs`/`__dirname`/`require`, but the app
+// tsconfig restricts `types` to `jest`; declare the narrow shapes used here.
 declare const __dirname: string;
 declare function require(moduleId: string): unknown;
 
@@ -47,12 +21,8 @@ const fs = require('fs') as {
   readFileSync: (path: string, encoding: string) => string;
 };
 
-/**
- * The pinned module's `setStringAsync` shape, copied by hand. If
- * expo-clipboard changes this function, the real-source test below fails
- * against the installed file; this fixture failing means the plugin itself
- * changed meaning, not that the library did.
- */
+// The pinned module's `setStringAsync` shape. If expo-clipboard changes this
+// function, the real-source test below fails against the installed file.
 const PINNED_SOURCE = [
   'package expo.modules.clipboard',
   '',
@@ -93,8 +63,6 @@ describe('withClipboardSensitive patch', () => {
       'sensitiveExtras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)'
     );
     expect(patched).toContain('clip.description.extras = sensitiveExtras');
-    // Insertion point: the extras block lands immediately before the
-    // setStringAsync setPrimaryClip, inside the string function.
     const extrasAt = patched.indexOf('clip.description.extras = sensitiveExtras');
     const setStringClipAt = patched.indexOf('return@AsyncFunction true');
     expect(extrasAt).toBeGreaterThan(-1);
@@ -103,8 +71,6 @@ describe('withClipboardSensitive patch', () => {
 
   it('leaves the image path untouched', () => {
     const patched = patch(PINNED_SOURCE);
-    // Exactly one sensitive block, and the image function's setPrimaryClip
-    // is not preceded by one.
     expect(patched.split('EXTRA_IS_SENSITIVE').length - 1).toBe(1);
     const imageAt = patched.indexOf('clipDataFromBase64Image');
     const extrasAt = patched.indexOf('clip.description.extras = sensitiveExtras');
@@ -117,8 +83,6 @@ describe('withClipboardSensitive patch', () => {
   });
 
   it('does nothing to a source that already sets the flag itself', () => {
-    // Upstream fixing this natively must become a no-op here, not a double
-    // patch — see the failure posture in the plugin header.
     const upstreamFixed = PINNED_SOURCE.replace(
       '      clipboardManager.setPrimaryClip(clip)\n      return@AsyncFunction true',
       '      clipboardManager.setPrimaryClip(clip.withSensitiveFlag())\n      return@AsyncFunction true\n      // EXTRA_IS_SENSITIVE handled above'

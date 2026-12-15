@@ -1,14 +1,7 @@
 /**
- * The negative-fill opacity floor.
- *
- * A refund row keeps its series hue at a reduced opacity, but the blend
- * over the track must still clear the palette's pinned >= 3:1 graphical
- * floor (`tokens.test.ts`) in *both* themes for *every* slot. The old flat
- * 0.45 measured 1.71:1 for light slot 1 against the light track (a -$50
- * bar reading as empty) while accidentally clearing in dark — so these
- * pins recompute the blend and contrast independently of the helper's own
- * maths, and pin the minimality of the returned alpha (one step lower
- * must fail), not just sufficiency.
+ * Pins the negative-fill opacity floor: every series slot in both themes
+ * clears 3:1 minimally (one 0.01 step lower must fail). Luminance/contrast
+ * below are recomputed independently of the helper's own maths.
  */
 
 import { darkTheme, lightTheme } from '../../../theme/tokens';
@@ -65,14 +58,9 @@ describe('negativeFillOpacityForTrack', () => {
   });
 
   it('keeps dark slot 1 at the 0.45 design floor and raises light slot 1 to clear 3:1', () => {
-    // Dark chartreuse at 0.45 already blended to 3.82:1 — no raising, the
-    // refund still reads fainter than a positive row.
     expect(negativeFillOpacityForTrack(darkTheme.series[0] ?? '', darkTheme.colors.track)).toBe(
       0.45
     );
-    // Light chartreuse at 0.45 was 1.71:1 (indistinguishable from the
-    // empty track) and even 0.85 only reached 2.99:1 — the search must
-    // land on the first 0.01 step that clears the floor, not a round guess.
     const lightSlot1 = lightTheme.series[0] ?? '';
     const track = lightTheme.colors.track;
     const opacity = negativeFillOpacityForTrack(lightSlot1, track);
@@ -82,8 +70,6 @@ describe('negativeFillOpacityForTrack', () => {
   });
 
   it('never dims an unparseable fill or track below full strength', () => {
-    // A caller-supplied colour the blend cannot be measured for must not
-    // silently void the floor: full strength or nothing.
     expect(negativeFillOpacityForTrack('not-a-colour', lightTheme.colors.track)).toBe(1);
     expect(negativeFillOpacityForTrack(lightTheme.series[0] ?? '', 'rgba(0,0,0,0.5)')).toBe(1);
     // A fill identical to the track cannot clear 3:1 at any alpha; full

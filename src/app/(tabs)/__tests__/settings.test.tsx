@@ -1,17 +1,6 @@
 /**
  * Settings — identity first, quiet capability summary, Sheet confirmations,
  * and the one-line web/legal rows.
- *
- * Pin list (W3-1):
- *   - the identity/tier card precedes the Organization links (the screen's
- *     central fact is which kind of key is connected, not the admin routes)
- *   - Management is never warning-toned; amber means "needs action"
- *   - "Re-verify key" is a secondary action, and reports the probe through
- *     `isRevalidating` (status deliberately stays `connected`)
- *   - both destructive confirmations open in a Sheet
- *   - no `gen- id` string; one shared no-key state when disconnected
- *   - Organization subtitles fit one line at 360dp (asserted as exact short
- *     copy with a length bound — jest has no layout engine to ellipsize with)
  */
 
 import { onlineManager, QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
@@ -57,6 +46,37 @@ jest.mock('../../../lib/storage/clearAll', () => ({ clearAllLocalData: jest.fn()
 
 const mockedClearAllLocalData = clearAllLocalData as jest.Mock;
 
+/** The probe-failure ApiError most tests seed; pass a Retry-After deadline to arm the wait gate. */
+function probeError(retryAfterUntil?: number) {
+  return new ApiError({
+    kind: 'unknown',
+    message: 'The probe could not finish.',
+    remedy: 'Pull to refresh and try again.',
+    retryable: true,
+    ...(retryAfterUntil ? { retryAfterUntil } : {}),
+  });
+}
+
+/** A successful wipe result; override only the fields a test varies. */
+function wipeResult(overrides: Record<string, unknown> = {}) {
+  return {
+    ok: true,
+    keychainCleared: true,
+    cacheCleared: true,
+    storageKeysRemoved: ['or.credentialProfile.v1'],
+    queriesDiscarded: 0,
+    mutationsDiscarded: 0,
+    queriesInCacheAtStart: 0,
+    errors: [] as string[],
+    ...overrides,
+  };
+}
+
+/** Silences accessibility announcements and returns the spy for assertions. */
+function spyOnAnnounce() {
+  return jest.spyOn(AccessibilityInfo, 'announceForAccessibility').mockImplementation(() => {});
+}
+
 beforeEach(() => {
   resetApi();
   useCredentialStore.setState({ isRevalidating: false });
@@ -85,11 +105,7 @@ function refreshControlOf(result: RenderResult) {
   ).refreshControl;
 }
 
-/**
- * Reads the harness ThemeProvider's preference from inside the tree, so a
- * wipe test can preset Dark (through the real Segmented) and then assert the
- * wipe reset it to System — a fact no visible Settings copy states directly.
- */
+/** Reads the ThemeProvider preference from inside the tree (for wipe-reset assertions). */
 function ThemeProbe() {
   const [preference] = useThemePreference();
   return <Text testID="theme-preference-probe">{preference}</Text>;
@@ -103,11 +119,8 @@ interface RefreshCounts {
 
 /**
  * Mounted observers on the three query shapes the bulk-refresh predicate
- * must tell apart — the public catalog, `['key', 'info', …]`, and an
- * ordinary account query — counting every fetch. Active observers are
- * load-bearing: `invalidateQueries` only refetches active queries, so a
- * seeded-but-unmounted entry would count nothing either way and pin
- * nothing.
+ * must tell apart, counting every fetch. Active observers are load-bearing:
+ * `invalidateQueries` only refetches active queries.
  */
 function RefreshProbe({
   countsRef,
@@ -145,10 +158,8 @@ function RefreshProbe({
 }
 
 /**
- * Renders Settings against a real client (no `invalidateQueries` double)
- * with the probe mounted and `verify()` stubbed to a chosen outcome, and
- * waits until all three probe queries have fetched once. Restoring the
- * real `verify` is the caller's `finally` duty via the returned helper.
+ * Renders Settings against a real client with the probe mounted and
+ * `verify()` stubbed. Restoring the real `verify` is the caller's duty.
  */
 async function renderRefreshHarness({
   verifyImpl,
@@ -371,7 +382,7 @@ describe('appearance', () => {
     await waitFor(() => expect(result.getByLabelText('Theme preference')).toBeTruthy());
     const caption = result.getByText(/Applies immediately/);
     expect(caption).toBeTruthy();
-    // #0/#6: the caption reserves the tallest (System) branch's lines scaled
+    // the caption reserves the tallest (System) branch's lines scaled
     // by the display font scale — four lines at 1x (caption lineHeight 18) —
     // so switching preference never resizes the card at any Dynamic Type size.
     expect(flattenStyle(caption.props.style).minHeight).toBe(
@@ -411,16 +422,15 @@ describe('destructive confirmations', () => {
     // behind the sheet. Keeping the sheet open on failure covered exactly
     // that note, leaving a re-enabled "Delete everything" button with no
     // visible reason it had not worked.
-    mockedClearAllLocalData.mockResolvedValue({
-      ok: false,
-      keychainCleared: false,
-      cacheCleared: false,
-      storageKeysRemoved: [],
-      queriesDiscarded: 0,
-      mutationsDiscarded: 0,
-      queriesInCacheAtStart: 0,
-      errors: ['Storage refused to clear.'],
-    });
+    mockedClearAllLocalData.mockResolvedValue(
+      wipeResult({
+        ok: false,
+        keychainCleared: false,
+        cacheCleared: false,
+        storageKeysRemoved: [],
+        errors: ['Storage refused to clear.'],
+      })
+    );
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
 
     const trigger = await waitFor(() => result.getByLabelText('Delete all local data'));
@@ -438,9 +448,7 @@ describe('destructive confirmations', () => {
   });
 
   it('pressing the Disconnect confirm actually disconnects, drops only account cache, resets visibility, and routes to /connect', async () => {
-    // Opening the sheet (asserted above) proves nothing about the handler:
-    // a dead onDisconnect — no store disconnect, no cache drop, no
-    // navigation — kept this suite green while Disconnect did nothing.
+    // Opening the sheet proves nothing about the handler; this pins it.
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: 0 } },
     });
@@ -487,16 +495,9 @@ describe('destructive confirmations', () => {
   });
 
   it('a successful Delete-all reconciles the store, resets preferences, and reports singular counts', async () => {
-    mockedClearAllLocalData.mockResolvedValue({
-      ok: true,
-      keychainCleared: true,
-      cacheCleared: true,
-      storageKeysRemoved: ['or.credentialProfile.v1'],
-      queriesDiscarded: 1,
-      mutationsDiscarded: 1,
-      queriesInCacheAtStart: 1,
-      errors: [],
-    });
+    mockedClearAllLocalData.mockResolvedValue(
+      wipeResult({ queriesDiscarded: 1, mutationsDiscarded: 1, queriesInCacheAtStart: 1 })
+    );
     // Non-default preferences, so the reset assertions below can fail: a
     // wipe that left Dark / hidden applied in memory would keep sending a
     // visibility header and palette the user was told had been deleted.
@@ -531,8 +532,7 @@ describe('destructive confirmations', () => {
     );
 
     await waitFor(() => expect(result.queryByTestId('delete-confirm')).toBeNull());
-    // Singular/plural pin (the plural counts are pinned in the round-5 wipe
-    // test below): 1 response / 1 change, not "1 responses".
+    // Singular/plural pin: 1 response / 1 change, not "1 responses".
     const note = result.getByText(
       /Deleted\. The key and 1 stored item removed\. 1 cached response cleared from memory\. 1 cached change discarded\./
     );
@@ -545,16 +545,14 @@ describe('destructive confirmations', () => {
     // The regression the settings.tsx comment describes: gating the store
     // update on the aggregate `ok` left Settings asserting a connected key
     // that had just been deleted. Reconciliation keys on keychainCleared.
-    mockedClearAllLocalData.mockResolvedValue({
-      ok: false,
-      keychainCleared: true,
-      cacheCleared: false,
-      storageKeysRemoved: [],
-      queriesDiscarded: 0,
-      mutationsDiscarded: 0,
-      queriesInCacheAtStart: 0,
-      errors: ['Storage refused to clear.'],
-    });
+    mockedClearAllLocalData.mockResolvedValue(
+      wipeResult({
+        ok: false,
+        cacheCleared: false,
+        storageKeysRemoved: [],
+        errors: ['Storage refused to clear.'],
+      })
+    );
     useAppVisibilityStore.setState({ hidden: true, hydrated: true });
 
     const result = await renderScreen(
@@ -598,14 +596,8 @@ describe('destructive confirmations', () => {
 
 describe('the bulk refresh', () => {
   it('keeps its spinner through the invalidate phase, not only the verify', async () => {
-    // `refresh()` sets its own busy flag for the whole verify-then-
-    // invalidate sequence. Holding the invalidate call open on a gate
-    // proves the spinner is that flag: bound only to the credential
-    // store's verifying flag, it would idle through the invalidate phase
-    // — the pull dismisses instantly, then the spinner pops back. (Which
-    // queries that call actually refetches is pinned behaviourally by the
-    // real-client tests below; this one only pins the busy span, so the
-    // double may ignore the filters it receives.)
+    // Holding the invalidate call open proves the spinner is refresh()'s own
+    // busy flag spanning verify-then-invalidate, not just the verify probe.
     let releaseInvalidate: () => void = () => undefined;
     const gate = new Promise<void>((resolve) => {
       releaseInvalidate = resolve;
@@ -676,12 +668,7 @@ describe('the bulk refresh', () => {
     try {
       await act(async () => {
         useCredentialStore.setState({
-          error: new ApiError({
-            kind: 'unknown',
-            message: 'The probe could not finish.',
-            remedy: 'Pull to refresh and try again.',
-            retryable: true,
-          }),
+          error: probeError(),
         });
       });
       await fireEvent.press(result.getByLabelText('Refresh account data'));
@@ -788,7 +775,7 @@ describe('legal rows', () => {
     await waitFor(() => expect(result.getByText('Privacy & terms — shown in app')).toBeTruthy());
     expect(result.queryByLabelText(/Terms of service/)).toBeNull();
 
-    // #17: the fallback is the shared Disclosure now (animated chevron, RTL
+    // the fallback is the shared Disclosure now (animated chevron, RTL
     // flip, expanded trait) rather than a hand-rolled row.
     const row = result.getByLabelText('Privacy & terms — shown in app');
     expect(row.props.accessibilityState).toMatchObject({ expanded: false });
@@ -836,7 +823,7 @@ describe('the blurred-tab gate', () => {
       // The placeholder is the whole tree: title plus skeleton, none of the
       // heavy sections a never-opened tab should not pay to build.
       expect(result.getByText('Settings')).toBeTruthy();
-      // #4: the placeholder mirrors the real first section's geometry,
+      // the placeholder mirrors the real first section's geometry,
       // header included; everything past ACCOUNT still must not render.
       expect(result.getByText('ACCOUNT')).toBeTruthy();
       expect(result.queryByText('APPEARANCE')).toBeNull();
@@ -870,7 +857,7 @@ describe('a connected Management key', () => {
   });
 });
 
-describe('round-5 settings fixes', () => {
+describe('capability, attribution and wipe copy', () => {
   it('lists all four management capabilities in the capability card', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
     await waitFor(() => expect(result.getByText('BYOK provider credentials')).toBeTruthy());
@@ -893,7 +880,7 @@ describe('round-5 settings fixes', () => {
   it('stacks attribution labels above full-width mono values', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await waitFor(() => expect(result.getByText('Sent with API requests')).toBeTruthy());
-    // #2 reconciliation: the caption now claims headers go on every client
+    // reconciliation: the caption now claims headers go on every client
     // API request incl. provider lists; only logo image loads send neither.
     // credential.test.ts pins probeKey sending the same headers.
     const caption = result.getByText(/Sent on every client API request/);
@@ -925,16 +912,9 @@ describe('round-5 settings fixes', () => {
   });
 
   it('announces the wipe result and names clipboard, catalog and logo caches', async () => {
-    mockedClearAllLocalData.mockResolvedValue({
-      ok: true,
-      keychainCleared: true,
-      cacheCleared: true,
-      storageKeysRemoved: ['or.credentialProfile.v1'],
-      queriesDiscarded: 2,
-      mutationsDiscarded: 2,
-      queriesInCacheAtStart: 2,
-      errors: [],
-    });
+    mockedClearAllLocalData.mockResolvedValue(
+      wipeResult({ queriesDiscarded: 2, mutationsDiscarded: 2, queriesInCacheAtStart: 2 })
+    );
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     const trigger = await waitFor(() => result.getByLabelText('Delete all local data'));
     await fireEvent.press(trigger);
@@ -943,7 +923,7 @@ describe('round-5 settings fixes', () => {
     const note = await waitFor(() =>
       result.getByText(/Copies of the key this app registered were cleared/)
     );
-    // No alert role (#4): the wipe handler's announce() is the single
+    // No alert role : the wipe handler's announce() is the single
     // spoken mechanism; a live-region role here would double-speak it.
     expect(note.props.accessibilityRole).not.toBe('alert');
     expect(note.props.children).toMatch(/The cached public catalog and cached logos were cleared/);
@@ -951,15 +931,7 @@ describe('round-5 settings fixes', () => {
   });
 });
 
-describe('spillover: retained-profile errors, calm invalid state, visibility save failure', () => {
-  const probeError = () =>
-    new ApiError({
-      kind: 'unknown',
-      message: 'The probe could not finish.',
-      remedy: 'Pull to refresh and try again.',
-      retryable: true,
-    });
-
+describe('retained-profile errors, calm invalid state, visibility save failure', () => {
   it('keeps the connected profile visible beside an inline error showing its remedy, retried only by Re-verify', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await waitFor(() => expect(result.getByText('sk-or-v1-test…test')).toBeTruthy());
@@ -1047,13 +1019,13 @@ describe('spillover: retained-profile errors, calm invalid state, visibility sav
     const trigger = await waitFor(() => result.getByLabelText('Delete all local data'));
     await fireEvent.press(trigger);
     await result.findByTestId('delete-confirm');
-    // The inventory is behind the "This removes" disclosure (#0): both
+    // The inventory is behind the "This removes" disclosure : both
     // actions stay above the fold on a 360dp phone.
     await fireEvent.press(result.getByLabelText('This removes'));
 
     expect(result.getByText(present)).toBeTruthy();
     // Both tier branches name the clipboard/catalog/visibility removals —
-    // qualified to copies this app registered (#8b), with the elsewhere
+    // qualified to copies this app registered , with the elsewhere
     // copy called out; the web-only comparator sentence is appended on
     // ephemeral storage only.
     expect(
@@ -1072,7 +1044,7 @@ describe('spillover: retained-profile errors, calm invalid state, visibility sav
   });
 });
 
-describe('pull-to-refresh wiring and Organization rows (#10)', () => {
+describe('pull-to-refresh wiring and Organization rows', () => {
   it('wires no RefreshControl when disconnected or invalid with no profile', async () => {
     const disconnected = await renderScreen(<SettingsScreen />, { tier: null });
     await waitFor(() => expect(disconnected.getByText('No account connected')).toBeTruthy());
@@ -1107,7 +1079,7 @@ describe('pull-to-refresh wiring and Organization rows (#10)', () => {
       ['Guardrails, Limits on models, providers, regions', '/guardrails'],
     ] as const;
 
-    // Fresh mount per row: the single-entry latch (#5r7) allows one push per
+    // Fresh mount per row: the single-entry latch  allows one push per
     // focus, and the router mock never blurs/refocuses — pressing all four
     // rows on one mount would (correctly) latch after the first.
     for (const [label, route] of rows) {
@@ -1134,11 +1106,8 @@ describe('pull-to-refresh wiring and Organization rows (#10)', () => {
 });
 
 describe('ephemeral-storage (web) wording', () => {
-  // `isEphemeralStorage()` is a module-level Platform fact in the vault
-  // (web has no SecureStore backend), so flipping `Platform.OS` after
-  // import cannot reach the branch — spy on the vault export the screen
-  // reads at render time instead, and restore it in `finally` (the
-  // connect.test.tsx ephemeral block, mirrored here for Settings).
+  // `isEphemeralStorage()` is a module-level Platform fact, so spy on the
+  // vault export the screen reads at render time instead.
   it('discloses memory-only storage in the facts, legal summary, security picture and wipe sheet', async () => {
     const spy = jest.spyOn(vault, 'isEphemeralStorage').mockReturnValue(true);
     try {
@@ -1185,15 +1154,7 @@ describe('ephemeral-storage (web) wording', () => {
   });
 });
 
-describe('final-round settings fixes', () => {
-  const probeError = () =>
-    new ApiError({
-      kind: 'unknown',
-      message: 'The probe could not finish.',
-      remedy: 'Pull to refresh and try again.',
-      retryable: true,
-    });
-
+describe('sheets, announcements and refresh guards', () => {
   /** First ancestor (inclusive) carrying `key: value` in its flattened style. */
   function ancestorHasStyleValue(node: unknown, key: string, value: unknown): boolean {
     let current: unknown = node;
@@ -1217,7 +1178,7 @@ describe('final-round settings fixes', () => {
     return false;
   }
 
-  it('#0/#2 keeps Cancel/Delete above the fold: the wipe inventory is behind a disclosure', async () => {
+  it('keeps Cancel/Delete above the fold: the wipe inventory is behind a disclosure', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await fireEvent.press(await waitFor(() => result.getByLabelText('Delete all local data')));
     // Both actions are present immediately, with the inventory collapsed:
@@ -1232,7 +1193,7 @@ describe('final-round settings fixes', () => {
       result.getByLabelText(/Available: The API key stored on this device/)
     );
     expect(first).toBeTruthy();
-    // #2: the first bullet carries no extra top margin (the old heading +
+    // the first bullet carries no extra top margin (the old heading +
     // sheet-gap + bullet-margin composition floated it 28dp below its
     // heading); later bullets keep the uniform 12dp rhythm.
     expect(flattenStyle(first.props.style).marginTop).toBeUndefined();
@@ -1240,7 +1201,7 @@ describe('final-round settings fixes', () => {
     expect(flattenStyle(second.props.style).marginTop).toBe(Spacing.md);
   });
 
-  it('#3 fires the destructive warning haptic once per opener press (the primitive owns it)', async () => {
+  it('fires the destructive warning haptic once per opener press (the primitive owns it)', async () => {
     const warningSpy = jest.spyOn(haptics, 'warning').mockResolvedValue(undefined);
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
@@ -1257,7 +1218,7 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#4 cards the disconnected clipboard-error state like every sibling account state', async () => {
+  it('cards the disconnected clipboard-error state like every sibling account state', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: null });
     await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
     await act(async () => {
@@ -1274,10 +1235,8 @@ describe('final-round settings fixes', () => {
     expect(ancestorHasStyleValue(headline, 'padding', Spacing.lg)).toBe(true);
   });
 
-  it('#4/#14 cards the checking+error state and speaks its first mount', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+  it('cards the checking+error state and speaks its first mount', async () => {
+    const announceSpy = spyOnAnnounce();
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: null });
       await act(async () => {
@@ -1297,7 +1256,7 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#17 masks a restored raw-hash profile label at the display boundary', async () => {
+  it('masks a restored raw-hash profile label at the display boundary', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await waitFor(() => expect(result.getByText('sk-or-v1-test…test')).toBeTruthy());
     const hashLabel = '0123456789abcdef'.repeat(4);
@@ -1310,10 +1269,8 @@ describe('final-round settings fixes', () => {
     expect(result.getByLabelText(/Key label Key ••••cdef/)).toBeTruthy();
   });
 
-  it('#14 announces a successful Re-verify', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+  it('announces a successful Re-verify', async () => {
+    const announceSpy = spyOnAnnounce();
     const originalVerify = useCredentialStore.getState().verify;
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
@@ -1326,10 +1283,8 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#14 announces a retained-profile Re-verify failure exactly once', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+  it('announces a retained-profile Re-verify failure exactly once', async () => {
+    const announceSpy = spyOnAnnounce();
     const originalVerify = useCredentialStore.getState().verify;
     const verifyMock = jest.fn(async (): Promise<'verified' | 'failed' | 'skipped'> => {
       useCredentialStore.setState({ error: probeError() });
@@ -1350,10 +1305,8 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#14 keeps a rejected-key Re-verify silent (the root announcer owns invalid)', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+  it('keeps a rejected-key Re-verify silent (the root announcer owns invalid)', async () => {
+    const announceSpy = spyOnAnnounce();
     const originalVerify = useCredentialStore.getState().verify;
     const verifyMock = jest.fn(async (): Promise<'verified' | 'failed' | 'skipped'> => {
       useCredentialStore.setState({ status: 'invalid', profile: null, error: probeError() });
@@ -1374,19 +1327,13 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#15 names the Retry-After wait in the Re-verify and Refresh hints', async () => {
+  it('names the Retry-After wait in the Re-verify and Refresh hints', async () => {
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
       await waitFor(() => expect(result.getByText('sk-or-v1-test…test')).toBeTruthy());
       await act(async () => {
         useCredentialStore.setState({
-          error: new ApiError({
-            kind: 'unknown',
-            message: 'The probe could not finish.',
-            remedy: 'Pull to refresh and try again.',
-            retryable: true,
-            retryAfterUntil: Date.now() + 120_000,
-          }),
+          error: probeError(Date.now() + 120_000),
         });
       });
       await waitFor(() =>
@@ -1402,7 +1349,7 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#1 gives the nested regular-tier warning its tone border (alert Notice)', async () => {
+  it('gives the nested regular-tier warning its tone border (alert Notice)', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     const title = await waitFor(() =>
       result.getByText('Account-wide analytics and key management')
@@ -1410,7 +1357,7 @@ describe('final-round settings fixes', () => {
     expect(ancestorHasRole(title, 'alert')).toBe(true);
   });
 
-  it('#6 branches the uninstall sentence by platform in the Management disclosure', async () => {
+  it('branches the uninstall sentence by platform in the Management disclosure', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await fireEvent.press(
       await waitFor(() => result.getByLabelText('Why a Management key is powerful'))
@@ -1423,7 +1370,7 @@ describe('final-round settings fixes', () => {
     ).toBeGreaterThan(0);
   });
 
-  it('#7 does not invalidate when a skipped probe was superseded by claim, epoch unmoved', async () => {
+  it('does not invalidate when a skipped probe was superseded by claim, epoch unmoved', async () => {
     // Two claims land during the probe (verify's own + a disconnect/wipe
     // claim) while the store epoch never moves — the epoch guard alone
     // used to invalidate account queries mid-wipe here.
@@ -1448,7 +1395,7 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#7 runs the partial scan for a skipped probe instead of claiming unqualified success', async () => {
+  it('runs the partial scan for a skipped probe instead of claiming unqualified success', async () => {
     const { result, counts, restoreVerify } = await renderRefreshHarness({
       verifyImpl: async () => 'skipped',
       failAccountOnRefetch: true,
@@ -1469,7 +1416,7 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#7 disables the Disconnect/Delete-all openers while a bulk refresh is in flight', async () => {
+  it('disables the Disconnect/Delete-all openers while a bulk refresh is in flight', async () => {
     let resolveVerify: (value: 'verified') => void = () => undefined;
     const { result, restoreVerify } = await renderRefreshHarness({
       verifyImpl: () =>
@@ -1499,7 +1446,7 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#11 single-flights Disconnect: a second confirm press before settle is dropped', async () => {
+  it('single-flights Disconnect: a second confirm press before settle is dropped', async () => {
     const original = useCredentialStore.getState().disconnect;
     let resolveDisconnect: (value: boolean) => void = () => undefined;
     const disconnectMock = jest.fn(
@@ -1525,7 +1472,7 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#11 single-flights Delete-all: a second confirm press before settle is dropped', async () => {
+  it('single-flights Delete-all: a second confirm press before settle is dropped', async () => {
     let resolveWipe: (value: unknown) => void = () => undefined;
     mockedClearAllLocalData.mockImplementationOnce(
       () =>
@@ -1541,16 +1488,7 @@ describe('final-round settings fixes', () => {
       await fireEvent.press(confirm);
       expect(mockedClearAllLocalData).toHaveBeenCalledTimes(1);
       await act(async () => {
-        resolveWipe({
-          ok: true,
-          keychainCleared: true,
-          cacheCleared: true,
-          storageKeysRemoved: ['or.credentialProfile.v1'],
-          queriesDiscarded: 0,
-          mutationsDiscarded: 0,
-          queriesInCacheAtStart: 0,
-          errors: [],
-        });
+        resolveWipe(wipeResult());
       });
       await waitFor(() => expect(result.queryByTestId('delete-confirm')).toBeNull());
     } finally {
@@ -1558,10 +1496,8 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#13 speaks a failed clipboard retry exactly once (ErrorState owns it)', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+  it('speaks a failed clipboard retry exactly once (ErrorState owns it)', async () => {
+    const announceSpy = spyOnAnnounce();
     const original = useCredentialStore.getState().retryClipboardClear;
     const retryMock = jest.fn(async () => {
       useCredentialStore.setState({
@@ -1602,10 +1538,8 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#18 never speaks or notes a superseded external-open failure', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+  it('never speaks or notes a superseded external-open failure', async () => {
+    const announceSpy = spyOnAnnounce();
     let resolveFirst: (value: boolean) => void = () => undefined;
     const openURL = jest
       .spyOn(Linking, 'openURL')
@@ -1640,7 +1574,7 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#19 re-arms the push-once latch after blur→refocus', async () => {
+  it('re-arms the push-once latch after blur→refocus', async () => {
     (routerMock.push as jest.Mock).mockClear();
     const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
     const row = () =>
@@ -1673,7 +1607,7 @@ describe('final-round settings fixes', () => {
     }
   });
 
-  it('#21 announces a successful visibility re-read (the retry slot unmounts)', async () => {
+  it('announces a successful visibility re-read (the retry slot unmounts)', async () => {
     useAppVisibilityStore.setState({
       hidden: false,
       hydrated: false,
@@ -1681,9 +1615,7 @@ describe('final-round settings fixes', () => {
       saveFailed: false,
       saveFailedOrigin: null,
     });
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyOnAnnounce();
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
       await waitFor(() =>
@@ -1708,16 +1640,8 @@ describe('final-round settings fixes', () => {
   });
 });
 
-describe('round-6 settings fixes', () => {
-  const probeError = () =>
-    new ApiError({
-      kind: 'unknown',
-      message: 'The probe could not finish.',
-      remedy: 'Pull to refresh and try again.',
-      retryable: true,
-    });
-
-  it('#1 gates disconnect on the boolean: ok:true with a clipboard error still navigates and resets', async () => {
+describe('disconnect, refresh epochs and visibility retry', () => {
+  it('gates disconnect on the boolean: ok:true with a clipboard error still navigates and resets', async () => {
     const original = useCredentialStore.getState().disconnect;
     useAppVisibilityStore.setState({ hidden: true, hydrated: true, saveFailed: false });
     try {
@@ -1741,7 +1665,7 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#1 superseded disconnect (false, no error) stays in the sheet and does not reset or navigate', async () => {
+  it('superseded disconnect (false, no error) stays in the sheet and does not reset or navigate', async () => {
     const original = useCredentialStore.getState().disconnect;
     useAppVisibilityStore.setState({ hidden: true, hydrated: true, saveFailed: false });
     try {
@@ -1762,7 +1686,7 @@ describe('round-6 settings fixes', () => {
           result.getByText('The stored key could not be removed from this device.')
         ).toBeTruthy()
       );
-      // No alert role (#4): the handler's announce() already spoke it.
+      // No alert role : the handler's announce() already spoke it.
       expect(
         result.getByText('The stored key could not be removed from this device.').props
           .accessibilityRole
@@ -1775,7 +1699,7 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#9 omits the dead retry in the disconnected error state', async () => {
+  it('omits the dead retry in the disconnected error state', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: null });
     await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
     await act(async () => {
@@ -1786,9 +1710,7 @@ describe('round-6 settings fixes', () => {
   });
 
   it('wires the clipboard retry in the disconnected error state to retryClipboardClear', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyOnAnnounce();
     const original = useCredentialStore.getState().retryClipboardClear;
     const retryMock = jest.fn().mockResolvedValue(true);
     try {
@@ -1817,17 +1739,8 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#18 reports no stored items removed for a no-key wipe', async () => {
-    mockedClearAllLocalData.mockResolvedValue({
-      ok: true,
-      keychainCleared: true,
-      cacheCleared: true,
-      storageKeysRemoved: [],
-      queriesDiscarded: 0,
-      mutationsDiscarded: 0,
-      queriesInCacheAtStart: 0,
-      errors: [],
-    });
+  it('reports no stored items removed for a no-key wipe', async () => {
+    mockedClearAllLocalData.mockResolvedValue(wipeResult({ storageKeysRemoved: [] }));
     const result = await renderScreen(<SettingsScreen />, { tier: null });
     await fireEvent.press(await waitFor(() => result.getByLabelText('Delete all local data')));
     await fireEvent.press(await result.findByTestId('delete-confirm'));
@@ -1838,7 +1751,7 @@ describe('round-6 settings fixes', () => {
     expect(result.queryByText(/0 stored/)).toBeNull();
   });
 
-  it('#22 clears a stale refresh note when the credential epoch changes under a retained profile', async () => {
+  it('clears a stale refresh note when the credential epoch changes under a retained profile', async () => {
     // The harness vault holds no secret, so the real verify() would report
     // "disconnected"; mock the probe outcome to reach the verdict code.
     const originalVerify = useCredentialStore.getState().verify;
@@ -1850,7 +1763,7 @@ describe('round-6 settings fixes', () => {
       const button = await waitFor(() => result.getByLabelText('Refresh account data'));
       await fireEvent.press(button);
       await waitFor(() => expect(result.getByText(/account data refreshed/)).toBeTruthy());
-      // No alert role (#4): refresh() announces the note itself, once.
+      // No alert role : refresh() announces the note itself, once.
       expect(result.getByText(/account data refreshed/).props.accessibilityRole).not.toBe('alert');
       const before = useCredentialStore.getState();
       await act(async () => {
@@ -1865,7 +1778,7 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#8 does not report partial failure for a stale inactive errored query', async () => {
+  it('does not report partial failure for a stale inactive errored query', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: 0 } },
     });
@@ -1882,7 +1795,7 @@ describe('round-6 settings fixes', () => {
       </QueryClientProvider>,
       { tier: 'regular' }
     );
-    // Stubbed after the render, as in #22 above.
+    // Stubbed after the render.
     useCredentialStore.setState({ verify: jest.fn().mockResolvedValue('verified') });
     await fireEvent.press(await waitFor(() => result.getByLabelText('Refresh account data')));
     await waitFor(() =>
@@ -1892,7 +1805,7 @@ describe('round-6 settings fixes', () => {
     useCredentialStore.setState({ verify: originalVerify });
   });
 
-  it('#20 branches the History hint by tier for a regular key', async () => {
+  it('branches the History hint by tier for a regular key', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await waitFor(() => expect(result.getByText('Look up a request')).toBeTruthy());
     const row = result.getByLabelText(/Look up a request/);
@@ -1901,7 +1814,7 @@ describe('round-6 settings fixes', () => {
     );
   });
 
-  it('#25 gives the checking skeletons one distinguished loading stop', async () => {
+  it('gives the checking skeletons one distinguished loading stop', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: null });
     await act(async () => {
       useCredentialStore.setState({ status: 'checking', profile: null, error: null });
@@ -1910,7 +1823,7 @@ describe('round-6 settings fixes', () => {
     expect(result.queryByLabelText('Loading')).toBeNull();
   });
 
-  it('#0 omits the Management-key caption when all four organization rows are enabled', async () => {
+  it('omits the Management-key caption when all four organization rows are enabled', async () => {
     const managed = await renderScreen(<SettingsScreen />, { tier: 'management' });
     await waitFor(() => expect(managed.getByText('ORGANIZATION')).toBeTruthy());
     expect(managed.queryByText('All four need a Management key.')).toBeNull();
@@ -1918,7 +1831,7 @@ describe('round-6 settings fixes', () => {
     await waitFor(() => expect(regular.getByText('All four need a Management key.')).toBeTruthy());
   });
 
-  it('#4 opens the Management Keys page for a Management key revoke', async () => {
+  it('opens the Management Keys page for a Management key revoke', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
@@ -1931,14 +1844,14 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#6 drops the compromised-backup vector the key storage already closes', async () => {
+  it('drops the compromised-backup vector the key storage already closes', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await fireEvent.press(await waitFor(() => result.getByLabelText('The full security picture')));
     expect(result.queryByText(/compromised backup/)).toBeNull();
     expect(result.getByText(/malware or a jailbreak/)).toBeTruthy();
   });
 
-  it('#3+#11 renders the legal summary as plain paragraphs with a complete regular-reads clause', async () => {
+  it('renders the legal summary as plain paragraphs with a complete regular-reads clause', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await fireEvent.press(
       await waitFor(() => result.getByLabelText('Privacy & terms — shown in app'))
@@ -1951,7 +1864,7 @@ describe('round-6 settings fixes', () => {
     ).toBeTruthy();
   });
 
-  it('#9 does not invalidate or announce a refresh superseded by an epoch change', async () => {
+  it('does not invalidate or announce a refresh superseded by an epoch change', async () => {
     const { result, restoreVerify } = await renderRefreshHarness({
       verifyImpl: async () => {
         const current = useCredentialStore.getState();
@@ -1975,7 +1888,7 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#10 the settled checking+error Try again is enabled and calls verify once', async () => {
+  it('the settled checking+error Try again is enabled and calls verify once', async () => {
     const originalVerify = useCredentialStore.getState().verify;
     const verifyMock = jest.fn().mockResolvedValue('verified');
     try {
@@ -1998,17 +1911,16 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#1 indents delete-result error lines to the text column', async () => {
-    mockedClearAllLocalData.mockResolvedValue({
-      ok: false,
-      keychainCleared: false,
-      cacheCleared: false,
-      storageKeysRemoved: [],
-      queriesDiscarded: 0,
-      mutationsDiscarded: 0,
-      queriesInCacheAtStart: 0,
-      errors: ['first wipe error', 'second wipe error'],
-    });
+  it('indents delete-result error lines to the text column', async () => {
+    mockedClearAllLocalData.mockResolvedValue(
+      wipeResult({
+        ok: false,
+        keychainCleared: false,
+        cacheCleared: false,
+        storageKeysRemoved: [],
+        errors: ['first wipe error', 'second wipe error'],
+      })
+    );
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await fireEvent.press(await waitFor(() => result.getByLabelText('Delete all local data')));
     await fireEvent.press(await result.findByTestId('delete-confirm'));
@@ -2020,7 +1932,7 @@ describe('round-6 settings fixes', () => {
     expect(flattenStyle(second.props.style).marginTop).toBe(Spacing.md);
   });
 
-  it('#13 allows the History subtitle three lines', async () => {
+  it('allows the History subtitle three lines', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     const subtitle = await waitFor(() =>
       result.getByText('Lookup by generation id; rollup needs a Management key')
@@ -2028,7 +1940,7 @@ describe('round-6 settings fixes', () => {
     expect(subtitle.props.numberOfLines).toBe(3);
   });
 
-  it('#7 renders repeated capability glyphs as static SVG, not SymbolView', async () => {
+  it('renders repeated capability glyphs as static SVG, not SymbolView', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
     await waitFor(() => expect(result.getByText('Your key usage and limits')).toBeTruthy());
     let svgCount = 0;
@@ -2042,7 +1954,7 @@ describe('round-6 settings fixes', () => {
     expect(svgCount).toBeGreaterThan(0);
   });
 
-  it('#4 states membership as read-only in the Management tier summary', async () => {
+  it('states membership as read-only in the Management tier summary', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
     await waitFor(() =>
       expect(result.getByText(/reads the organization member list/)).toBeTruthy()
@@ -2050,7 +1962,7 @@ describe('round-6 settings fixes', () => {
     expect(result.queryByText(/organization members and guardrails/)).toBeNull();
   });
 
-  it('#0 describes the previous-24-hours window honestly: totals include the current hour', async () => {
+  it('describes the previous-24-hours window honestly: totals include the current hour', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await fireEvent.press(await waitFor(() => result.getByLabelText('What your key can do')));
     // The headline total is the rolling window ending now (Usage/Overview say
@@ -2069,7 +1981,7 @@ describe('round-6 settings fixes', () => {
     ).toBeNull();
   });
 
-  it('#5 disarms Re-verify and the data refresh while the store error carries a Retry-After wait', async () => {
+  it('disarms Re-verify and the data refresh while the store error carries a Retry-After wait', async () => {
     const originalVerify = useCredentialStore.getState().verify;
     const verifyMock = jest.fn().mockResolvedValue('verified');
     try {
@@ -2078,13 +1990,7 @@ describe('round-6 settings fixes', () => {
       await act(async () => {
         useCredentialStore.setState({
           verify: verifyMock,
-          error: new ApiError({
-            kind: 'unknown',
-            message: 'The probe could not finish.',
-            remedy: 'Pull to refresh and try again.',
-            retryable: true,
-            retryAfterUntil: Date.now() + 120_000,
-          }),
+          error: probeError(Date.now() + 120_000),
         });
       });
       // The account card's ErrorState countdown is not bypassable from
@@ -2105,10 +2011,8 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#6 announces a successful disconnect', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+  it('announces a successful disconnect', async () => {
+    const announceSpy = spyOnAnnounce();
     const original = useCredentialStore.getState().disconnect;
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
@@ -2120,7 +2024,7 @@ describe('round-6 settings fixes', () => {
       });
       const trigger = await waitFor(() => result.getAllByLabelText('Disconnect')[0]);
       await fireEvent.press(trigger!);
-      // Disconnect copy is qualified to registered clipboard copies (#8b).
+      // Disconnect copy is qualified to registered clipboard copies .
       expect(
         result.getByText(/a copy still on your clipboard from elsewhere may remain/)
       ).toBeTruthy();
@@ -2137,10 +2041,8 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#6 combines a clipboard-clear store error into the one disconnect announcement', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+  it('combines a clipboard-clear store error into the one disconnect announcement', async () => {
+    const announceSpy = spyOnAnnounce();
     const original = useCredentialStore.getState().disconnect;
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
@@ -2168,7 +2070,7 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#8b shows the failed-read detail on first paint with an in-place retry that re-reads', async () => {
+  it('shows the failed-read detail on first paint with an in-place retry that re-reads', async () => {
     useAppVisibilityStore.setState({
       hidden: false,
       hydrated: false,
@@ -2201,17 +2103,8 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#8b qualifies the wipe logo clause on web', async () => {
-    mockedClearAllLocalData.mockResolvedValue({
-      ok: true,
-      keychainCleared: true,
-      cacheCleared: true,
-      storageKeysRemoved: ['or.credentialProfile.v1'],
-      queriesDiscarded: 0,
-      mutationsDiscarded: 0,
-      queriesInCacheAtStart: 0,
-      errors: [],
-    });
+  it('qualifies the wipe logo clause on web', async () => {
+    mockedClearAllLocalData.mockResolvedValue(wipeResult());
     const originalOS = Platform.OS;
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
@@ -2231,7 +2124,7 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#5r7 double-tapping Connect pushes /connect once (single-entry latch)', async () => {
+  it('double-tapping Connect pushes /connect once (single-entry latch)', async () => {
     (routerMock.push as jest.Mock).mockClear();
     const result = await renderScreen(<SettingsScreen />, { tier: null });
     const connect = await waitFor(() => result.getByLabelText('Connect a key'));
@@ -2241,7 +2134,7 @@ describe('round-6 settings fixes', () => {
     expect(routerMock.push).toHaveBeenCalledWith('/connect');
   });
 
-  it('#5r7 double-tapping an Organization row pushes its route once', async () => {
+  it('double-tapping an Organization row pushes its route once', async () => {
     (routerMock.push as jest.Mock).mockClear();
     const result = await renderScreen(<SettingsScreen />, { tier: 'management' });
     const row = await waitFor(() =>
@@ -2253,14 +2146,10 @@ describe('round-6 settings fixes', () => {
     expect(routerMock.push).toHaveBeenCalledWith('/workspaces');
   });
 
-  it('#6r7 drives a real offline pause: the refresh invalidation pauses an enabled probe and reports partial', async () => {
-    // The production shape the injected test below cannot pin: an ENABLED,
-    // observed account query whose refetch is paused by the network layer
-    // (`onlineManager` offline) when Refresh invalidates it. If the refresh
-    // predicate stopped refetching account queries entirely, or
-    // `settleOrPaused` regressed and hung on the never-settling paused
-    // promise, this test fails — the hand-injected `fetchStatus: 'paused'`
-    // version passes either way because it writes the very state it asserts.
+  it('drives a real offline pause: the refresh invalidation pauses an enabled probe and reports partial', async () => {
+    // Production shape: an enabled, observed query paused offline by the
+    // network layer when Refresh invalidates it. The hand-injected paused
+    // test below cannot pin this.
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: 0 } },
     });
@@ -2299,7 +2188,7 @@ describe('round-6 settings fixes', () => {
         'live-paused-probe',
       ])?.dataUpdatedAt;
       expect(client.getQueryState(['account', 'live-paused-probe'])?.status).toBe('success');
-      // Stubbed after the render, as in #22 above.
+      // Stubbed after the render.
       useCredentialStore.setState({ verify: jest.fn().mockResolvedValue('verified') });
 
       onlineManager.setOnline(false);
@@ -2338,12 +2227,9 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#6r7 (predicate unit, supplementary) reads a hand-injected paused fetchStatus as not refreshed', async () => {
-    // Supplementary ONLY: this seeds `enabled: false` and writes
-    // `fetchStatus: 'paused'` by hand, so it proves just the verdict
-    // predicate's reading of that field. The production pause (enabled
-    // probe paused offline by `onlineManager`) is pinned by the real-drive
-    // test directly above; do not treat this test as covering it.
+  it('(predicate unit, supplementary) reads a hand-injected paused fetchStatus as not refreshed', async () => {
+    // Supplementary only: pins just the verdict predicate's reading of a
+    // hand-injected paused status (see the real-drive test above).
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: 0 } },
     });
@@ -2369,7 +2255,7 @@ describe('round-6 settings fixes', () => {
       .getQueryCache()
       .find({ queryKey: ['account', 'paused-probe'], exact: true });
     seeded?.setState({ status: 'success', fetchStatus: 'paused' } as never);
-    // Stubbed after the render, as in #22 above.
+    // Stubbed after the render.
     useCredentialStore.setState({ verify: jest.fn().mockResolvedValue('verified') });
     await fireEvent.press(await waitFor(() => result.getByLabelText('Refresh account data')));
     await waitFor(() => expect(result.getByText(/some data could not be refreshed/)).toBeTruthy());
@@ -2377,7 +2263,7 @@ describe('round-6 settings fixes', () => {
     useCredentialStore.setState({ verify: originalVerify });
   });
 
-  it('#7r7 clears a stale refresh success note when verify rejects the key (invalid episode)', async () => {
+  it('clears a stale refresh success note when verify rejects the key (invalid episode)', async () => {
     const originalVerify = useCredentialStore.getState().verify;
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
@@ -2398,7 +2284,7 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#8r7 shows a visible failure line when an external link cannot open', async () => {
+  it('shows a visible failure line when an external link cannot open', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(false as never);
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
@@ -2417,7 +2303,7 @@ describe('round-6 settings fixes', () => {
     }
   });
 
-  it('#9r7+#10r7 FactList rows carry Available/Not available labels; static rows are one stop', async () => {
+  it('FactList rows carry Available/Not available labels; static rows are one stop', async () => {
     const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
     await fireEvent.press(await waitFor(() => result.getByLabelText('What your key can do')));
     expect(result.getByLabelText(/Not available: There is no endpoint/)).toBeTruthy();
@@ -2518,11 +2404,9 @@ describe('round-6 settings fixes', () => {
   });
 
   // Keep last in this file: suppression is process-lifetime and irreversible,
-  // so it must not leak into the tests above (#5 caption hedge).
-  it('#12/#20 states flush-on-lift for the suppressed theme choice, and never speaks it as a device failure', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+  // so it must not leak into the tests above .
+  it('states flush-on-lift for the suppressed theme choice, and never speaks it as a device failure', async () => {
+    const announceSpy = spyOnAnnounce();
     try {
       const result = await renderScreen(<SettingsScreen />, { tier: 'regular' });
       await waitFor(() =>
@@ -2545,7 +2429,7 @@ describe('round-6 settings fixes', () => {
       expect(result.getByText(/if you close the app first, it resets to System/)).toBeTruthy();
       expect(result.queryByText(/resets to System when you reconnect/)).toBeNull();
       expect(result.queryByText(/is remembered on this device/)).toBeNull();
-      // #20: wipe-caused suppression is not a device write failure and must
+      // wipe-caused suppression is not a device write failure and must
       // never be spoken as one ('Theme choice could not be saved…').
       const themeFailureSpeeches = announceSpy.mock.calls.filter(([msg]) =>
         String(msg).includes('Theme choice could not be saved')

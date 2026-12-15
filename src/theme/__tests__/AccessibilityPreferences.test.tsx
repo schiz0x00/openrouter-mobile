@@ -1,20 +1,9 @@
 /**
- * The provider's two OS accessibility reads — Reduce Motion and iOS Bold Text.
- *
- *   - Reduce Motion seeds optimistically `true` (no launch animation for
- *     users who enabled it), which is only safe with a deadline: a hung
- *     `isReduceMotionEnabled` must settle `false` at `BOOT_DEADLINE_MS`
- *     instead of pinning the whole session static, and a late answer must
- *     still land afterwards.
- *   - Bold Text mirrors the read + subscription (`useBoldText`): `ui/Text`
- *     bumps weights from it, so it must settle `true` when iOS says so,
- *     follow `boldTextChanged` live, and settle `false` (never crash) where
- *     the native manager does not exist — react-native-web has no
- *     `isBoldTextEnabled` at all, so the call throws synchronously there.
- *
- * Mocks are installed BEFORE `resetAccessibilityPreferencesForTests()` in
- * every test: the seam arms its fresh reads eagerly, so they capture the
- * mocks in place.
+ * The provider's two OS reads. Reduce Motion seeds `true` optimistically,
+ * so a hung read must settle `false` at `BOOT_DEADLINE_MS` (a late answer
+ * still lands). Bold Text settles `true`, follows `boldTextChanged` live,
+ * and settles `false` (never crashes) where the native manager is missing.
+ * Mocks are installed BEFORE `resetAccessibilityPreferencesForTests()`.
  */
 
 import { act, render } from '@testing-library/react-native';
@@ -89,8 +78,7 @@ async function flushTicks(count = 3): Promise<void> {
 afterEach(() => {
   jest.restoreAllMocks();
   jest.useRealTimers();
-  // Re-arm the preset's resolving reads so no deferred/throwing mock leaks
-  // its module cache into the next test.
+  // Re-arm resolving reads so no mock leaks into the next test.
   resetAccessibilityPreferencesForTests();
 });
 
@@ -115,17 +103,16 @@ describe('reduce-motion boot deadline', () => {
       await flushTicks();
       const reduceMotionText = () => String(r.getByTestId('reduce-motion').props.children);
 
-      // Unsettled: the optimistic seed holds (no launch animation), and the
-      // theme preference has answered by now, so the probe is rendered.
+      // Unsettled: the optimistic seed holds.
       expect(reduceMotionText()).toBe('true');
 
-      // The deadline settles the value itself — not only the first render.
+      // The deadline settles the value itself.
       await act(async () => {
         jest.advanceTimersByTime(BOOT_DEADLINE_MS);
       });
       expect(reduceMotionText()).toBe('false');
 
-      // A late OS answer still applies when the hung read finally settles.
+      // A late OS answer still applies.
       await act(async () => {
         resolveRead(true);
       });
@@ -167,9 +154,7 @@ describe('bold text', () => {
 
   it('settles false without crashing when the native manager is missing (web)', async () => {
     jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(false);
-    // react-native-web has no `isBoldTextEnabled`: the property access/call
-    // throws synchronously rather than rejecting. The provider swallows
-    // both shapes into the settled `false` default.
+    // No native manager (web): the call throws synchronously, not a rejection.
     jest.spyOn(AccessibilityInfo, 'isBoldTextEnabled').mockImplementation(() => {
       throw new TypeError('NativeAccessibilityManagerIOS is not available');
     });

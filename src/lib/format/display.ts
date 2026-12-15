@@ -1,24 +1,8 @@
 /**
- * The display-control strip set, as one shared range table.
- *
- * Two boundaries sanitise display/machine strings against invisible and
- * format characters that can visually reorder or spoof text: the API schema
- * boundary (`lib/api/schemas.ts` `DISPLAY_CONTROL_RE`) and the stored
- * credential-profile sanitiser (`lib/storage/vault.ts`), which restores a
- * label/`userId` from AsyncStorage at cold launch. Each used to carry a
- * hand-mirrored copy of the ranges, and the copies drifted: code points the
- * schema stripped (U+034F, U+115F/U+1160, U+17B4–U+17B5, U+2065, U+3164,
- * U+FFA0, U+FFF9–U+FFFB) survived the vault restore and rendered at launch.
- *
- * The ranges below are the single source both the regex and the per-code-
- * point predicate derive from, so the two representations — and the two
- * importing modules — cannot disagree. The set is exactly the schema
- * boundary's: C0/C1 controls, U+00AD, U+034F, U+061C, the fillers
- * U+115F/U+1160/U+3164/U+FFA0, U+17B4–U+17B5, U+180E, U+200B, the bidi marks
- * U+200E/U+200F, the line/paragraph separators U+2028–U+2029,
- * U+202A–U+202E, U+2060–U+2069 (contiguous — U+2065 included),
- * combining enclosing marks U+20D0–U+20FF, U+FEFF, the interlinear anchors
- * U+FFF9–U+FFFB, and the Unicode tags U+E0001/U+E0020–U+E007F.
+ * Invisible/format code points stripped from display strings so they cannot
+ * visually reorder or spoof text. One shared table feeds both the regex and
+ * the per-code-point predicate, so the schema boundary (`lib/api/schemas.ts`)
+ * and the vault restore (`lib/storage/vault.ts`) cannot drift apart.
  */
 const DISPLAY_STRIPPED_RANGES: readonly (readonly [number, number])[] = [
   [0x0000, 0x001f],

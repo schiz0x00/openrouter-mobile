@@ -1,17 +1,8 @@
 /**
- * The wipe-generation guard on optimistic mutations.
- *
- * `clearAllLocalData` waits a bounded 2s for in-flight mutations to settle
- * before clearing the cache. A mutation still pending at that bound lands its
- * `onSuccess`/`onError` *after* the clear, and without the generation guard
- * those handlers write account rows straight back into the emptied cache —
- * the exact resurrection the wipe exists to prevent. These tests hold a
- * mutation open past the bound, run the real wipe, and only then settle it.
- *
- * Real timers on purpose: the bound is a real 2s poll in `clearAll.ts`, so
- * each past-the-bound test takes ~2s. The positive control (a mutation
- * started *after* a wipe) settles immediately and proves the guard does not
- * block legitimate post-wipe writes.
+ * The wipe-generation guard: a mutation pending past the wipe's 2s settle
+ * bound must not resurrect rows when it settles after the clear. Real
+ * timers (the bound is a real poll); the post-wipe control proves the
+ * guard does not block legitimate writes.
  */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -40,11 +31,8 @@ function wrapper(client: QueryClient) {
 const openClients: QueryClient[] = [];
 
 function makeClient(): QueryClient {
-  // A generous `gcTime`, *not* 0: the seeded entries have no observers, so a
-  // zero gcTime collects them on the next tick — before the optimistic write
-  // the test asserts on. The timers this leaves behind are stopped by the
-  // `afterEach` below, which unmounts every client the test created (the
-  // same pattern as `clearAll.test.ts`).
+  // Generous gcTime (not 0, which would collect unobserved seeds on the
+  // next tick); the afterEach below unmounts every client created.
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false, gcTime: 60_000 },
@@ -56,12 +44,8 @@ function makeClient(): QueryClient {
 }
 
 afterEach(async () => {
-  // Unmount *before* clearing, explicitly: this hook can run ahead of the
-  // setup's cleanup `afterEach`, and clearing first destroys the queries
-  // while their observers are still mounted — the unmount that follows
-  // then reschedules a gc timer on each orphaned query, which no later
-  // clear can reach because it is no longer in the cache. That orphaned
-  // 60s timer is what kept this suite's worker alive past teardown.
+  // Unmount before clearing: clearing first orphans queries whose later
+  // unmount reschedules unreachable gc timers.
   await cleanup();
   while (openClients.length > 0) {
     const client = openClients.pop();
@@ -91,15 +75,19 @@ beforeEach(() => {
   jest.clearAllMocks();
 });
 
+function seedKeyRows(client: QueryClient, epoch: number) {
+  const listKey = queryKeys.apiKeys('management', epoch);
+  const oneKey = queryKeys.apiKey('hash_1', 'management', epoch);
+  client.setQueryData(listKey, [{ hash: 'hash_1', name: 'Before' }]);
+  client.setQueryData(oneKey, { hash: 'hash_1', name: 'Before' });
+  return { listKey, oneKey };
+}
+
 describe('wipe-generation guard', () => {
   it('does not resurrect key rows when an update settles after the wipe settle bound', async () => {
     const epoch = useCredentialStore.getState().epoch;
-    const listKey = queryKeys.apiKeys('management', epoch);
-    const oneKey = queryKeys.apiKey('hash_1', 'management', epoch);
     const client = makeClient();
-    const original = { hash: 'hash_1', name: 'Before' };
-    client.setQueryData(listKey, [original]);
-    client.setQueryData(oneKey, original);
+    const { listKey, oneKey } = seedKeyRows(client, epoch);
 
     const pending = deferred<never>();
     mockedOpenrouter.updateApiKey.mockImplementation(() => pending.promise);
@@ -117,17 +105,13 @@ describe('wipe-generation guard', () => {
     // The optimistic edit is in the cache before the wipe starts.
     expect(client.getQueryData(listKey)).toEqual([{ hash: 'hash_1', name: 'After' }]);
 
-    // The wipe bumps the generation and waits its bounded 2s for this
-    // mutation; the mutation is still pending, so the wipe reports it and
-    // clears the cache anyway.
+    // Wipe waits its bounded 2s, reports the pending mutation, clears anyway.
     const wipeResult = await clearAllLocalData(client);
     expect(wipeResult.ok).toBe(false);
     expect(wipeResult.errors.join(' ')).toMatch(/still finishing/i);
     expect(client.getQueryCache().getAll()).toHaveLength(0);
 
-    // The mutation settles *after* the bound and after the clear. Its
-    // `onSuccess` must not write the server record back, and its
-    // `onSettled` must not invalidate anything back into existence.
+    // Settling after the clear must not resurrect rows (onSuccess/onSettled).
     pending.resolve({ hash: 'hash_1', name: 'After' } as never);
     await act(async () => {
       await mutating;
@@ -165,8 +149,7 @@ describe('wipe-generation guard', () => {
     expect(wipeResult.ok).toBe(false);
     expect(client.getQueryCache().getAll()).toHaveLength(0);
 
-    // The failure lands after the bound and after the clear. The optimistic
-    // restore in `onError` must not write the pre-edit list back.
+    // Failure after the clear must not restore the optimistic list.
     pending.reject(new Error('network down'));
     await act(async () => {
       await mutating;
@@ -178,18 +161,13 @@ describe('wipe-generation guard', () => {
   }, 20_000);
 
   it('still writes cache data for a mutation started after the wipe', async () => {
-    // Positive control: the guard compares generations, it does not disable
-    // mutations. A mutation that starts after the wipe captures the new
-    // generation and must settle exactly as it did before the guard existed.
+    // Positive control: a post-wipe mutation captures the new generation.
     const epoch = useCredentialStore.getState().epoch;
-    const listKey = queryKeys.apiKeys('management', epoch);
-    const oneKey = queryKeys.apiKey('hash_1', 'management', epoch);
     const client = makeClient();
     const wipeResult = await clearAllLocalData(client);
     expect(wipeResult.ok).toBe(true);
 
-    client.setQueryData(listKey, [{ hash: 'hash_1', name: 'Before' }]);
-    client.setQueryData(oneKey, { hash: 'hash_1', name: 'Before' });
+    const { listKey, oneKey } = seedKeyRows(client, epoch);
     mockedOpenrouter.updateApiKey.mockResolvedValue({
       hash: 'hash_1',
       name: 'After',

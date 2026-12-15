@@ -1,27 +1,7 @@
 /**
- * `app-store/play-data-safety.md` is the literal transcription source for
- * the Play Console Data safety form, so every citation and quoted string
- * in it has to stay true of the built app. These tests are the drift
- * alarm (mirroring `privacy-nutrition-label.test.ts`):
- *
- *   - the evidence pointers (bearer-token line in `attempt()`, the
- *     Keystore `setItemAsync`/`WHEN_UNLOCKED_THIS_DEVICE_ONLY` range, the
- *     credential-profile key, the theme-preference key) still name the
- *     lines actually holding each claim — expected line numbers are
- *     derived from the source files, never hard-coded;
- *   - the §4 prominent-disclosure quotes match the `connect.tsx`
- *     literals verbatim, including the web ephemeral-storage variant
- *     (so "always shows" a single destination string cannot creep back);
- *   - the external-link row enumerates every production file that imports
- *     from `lib/external.ts`, and `Linking.openURL(` appears in production
- *     `src/` only inside `lib/external.ts` itself — so a new external-link
- *     surface cannot silently drift out of the form's evidence (the row
- *     was twice rewritten incomplete: it named only `openExternalOrSay`
- *     sites and missed the hook-based and direct `openExternal` callers).
- *
- * Jest's Node environment provides `fs`/`__dirname`/`require`; the app
- * tsconfig restricts `types` to `jest`, so the two globals used are
- * declared narrowly here, following the sibling test.
+ * `app-store/play-data-safety.md` must stay true of the built app: evidence
+ * line pointers are derived from sources, disclosure quotes match
+ * `connect.tsx` verbatim, and the external-link row enumerates importers.
  */
 
 declare const __dirname: string;

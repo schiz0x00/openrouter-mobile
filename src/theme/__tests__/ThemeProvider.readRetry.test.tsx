@@ -1,23 +1,7 @@
 /**
- * The stored theme preference read is deadline-bounded, and a read that
- * times out is *unknown* — retried on the next foreground.
- *
- * The boot deadline (1.5s) already cured the permanent splash a hung read
- * caused, but the read itself used to stay unbounded while every sibling
- * preference op carried the 5s `withPreferenceTimeout` race. Two shapes
- * were wrong:
- *
- *   - A read landing seconds after the deadline flipped the whole app
- *     palette mid-interaction with no bound at all on when.
- *   - Bounding without a retry would lock a deadline-released session
- *     into the wrong (`system`) palette for the whole session.
- *
- * So: the read races the 5s bound like the visibility read; a slow read
- * that lands *inside* its bound still late-applies (the user's stored
- * choice beats a session-long wrong palette); a timed-out read arms the
- * foreground retry (the `loadAppVisibility` unknown/retry contract),
- * generation-guarded so an explicit choice made meanwhile is never
- * clobbered.
+ * The stored-preference read is deadline-bounded (5s); a timed-out read is
+ * unknown and retried on the next foreground. A slow read landing inside
+ * its bound still late-applies. Explicit choices are never clobbered.
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -81,10 +65,8 @@ afterEach(() => {
 });
 
 test('a timed-out preference read retries on the next foreground and applies the stored choice', async () => {
-  // First read wedges (never settles); the retry reads the real stored
-  // value. With the 5s bound the wedged read settles as a *failed* read
-  // — unknown, not a settled "system" — and the next foreground retries
-  // it, applying the stored preference then.
+  // First read wedges; the bound settles it as failed/unknown, and the
+  // next foreground retries, applying the stored preference then.
   const originalGetItem = storageMock.getItem.getMockImplementation() as
     ((k: string) => Promise<string | null>) | undefined;
   storageMock.getItem.mockImplementation(async (k: string) =>
@@ -109,9 +91,8 @@ test('a timed-out preference read retries on the next foreground and applies the
     });
     expect(r.getByTestId('preference').props.children).toBe('system');
 
-    // …and the 5s bound settles the wedged read as failed/unknown. No
-    // answer has landed, so nothing flips yet — and no second read has
-    // been issued behind the user's back.
+    // The 5s bound settles the wedged read as unknown; nothing flips
+    // yet, and no second read is issued.
     await act(async () => {
       await jest.advanceTimersByTimeAsync(5_000 - BOOT_DEADLINE_MS);
     });
@@ -133,10 +114,8 @@ test('a timed-out preference read retries on the next foreground and applies the
 });
 
 test('a slow read landing inside its bound still late-applies after the boot deadline', async () => {
-  // The deliberate counterpart: bounding must not become "never apply a
-  // late stored preference this session". A healthy-but-slow read that
-  // lands after the 1.5s gate released `system` but before its 5s bound
-  // applies exactly as it always did — no foreground needed.
+  // Counterpart: a slow read landing inside its bound still late-applies
+  // after the boot deadline — no foreground needed.
   const originalGetItem = storageMock.getItem.getMockImplementation() as
     ((k: string) => Promise<string | null>) | undefined;
   let resolveRead: (value: string | null) => void = () => undefined;

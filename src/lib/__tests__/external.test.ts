@@ -1,13 +1,6 @@
 /**
- * `openExternal` exists to swallow both failure shapes of `Linking.openURL`:
- * a synchronous throw (RN URL validation on an empty/malformed URL) and an
- * asynchronous rejection (no browser / restricted work profile on Android),
- * plus an empty-URL guard before either is reached. Screen tests only ever
- * stub the happy path, so deleting the try/catch or the `.catch()` would
- * pass them — these tests pin each branch directly instead, including the
- * resolved boolean: `false` for every failure shape so callers can announce
- * the destination rather than leaving a silent dead tap, and `true` only
- * when a handler actually opened the URL.
+ * Pins each `openExternal` failure branch (sync throw, rejection, empty URL,
+ * `false` resolution) — screen tests only stub the happy path.
  */
 
 import { act, renderHook } from '@testing-library/react-native';
@@ -55,8 +48,7 @@ describe('openExternal', () => {
       await expect(openExternal(URL)).resolves.toBe(false);
       expect(openURL).toHaveBeenCalledWith(URL);
 
-      // Flush microtasks and the macrotask queue: a rejected promise with
-      // no `.catch()` handler surfaces as an unhandled rejection by then.
+      // Flush: an unhandled rejection would surface by now.
       await Promise.resolve();
       await new Promise((resolve) => setTimeout(resolve, 0));
       await Promise.resolve();
@@ -115,7 +107,7 @@ describe('openExternalOrSay', () => {
   });
 });
 
-/** A manually settled `Linking.openURL` promise, for mid-flight assertions. */
+/** Manually settled `Linking.openURL` promise, for mid-flight assertions. */
 function deferredOpen(): {
   promise: Promise<boolean>;
   resolve: (opened: boolean) => void;
@@ -139,8 +131,7 @@ describe('useOpenExternal', () => {
     await act(async () => {
       await result.current.open(URL, 'openrouter.ai/settings/keys', 'regular-row');
     });
-    // The destination is spoken; the noteKey (here a row identity, not the
-    // destination) is what a visible note keys itself to.
+    // Destination is spoken; noteKey (a row identity) keys the visible note.
     expect(say).toHaveBeenCalledWith(
       "Couldn't open that page — go to openrouter.ai/settings/keys yourself."
     );

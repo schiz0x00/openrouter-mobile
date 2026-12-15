@@ -1,23 +1,7 @@
 /**
- * Generation detail — decisive facts first.
- *
- * The screen used to bury its two answers at the bottom: the recorded
- * error rendered after stored content, waterfall, routing and more, and
- * the header never said why content was missing. Both copy actions also
- * sat after every section, and the provider waterfall collapsed into one
- * mega accessible element. These tests pin the restructured order:
- *
- *   - the header states the verdict in one line (failed after N attempts,
- *     or content not logged) derived from the content query;
- *   - the error section precedes the stored-content section, both up
- *     front under the header;
- *   - the generation id renders in mono over two lines with a 44pt copy
- *     button beside it, and the debug-summary copy lives in the header;
- *   - every copy success is announced to assistive technology;
- *   - the waterfall headline and each attempt are separate stops;
- *   - pull-to-refresh refetches BOTH the generation and its content;
- *   - cost prose carries no markdown backticks, its depth sits behind a
- *     disclosure, and explicit `Not reported` rows are kept.
+ * Generation detail tests: header verdict, section order (error before
+ * stored content), header copy actions, per-attempt accessibility stops,
+ * pull-to-refresh refetching both queries, and honest Not reported rows.
  */
 
 import * as Clipboard from 'expo-clipboard';
@@ -60,7 +44,7 @@ jest.mock('expo-clipboard', () => ({
 }));
 
 // The screen engages the shared ref-counted capture guard from `_layout`
-// (#18); importing it registers NetInfo/SplashScreen wiring at module
+//; importing it registers NetInfo/SplashScreen wiring at module
 // scope, so those native modules get the same lightweight doubles the
 // root-layout suite uses.
 jest.mock('expo-screen-capture', () => ({
@@ -296,7 +280,7 @@ describe('section order', () => {
     const waterfallAt = texts.indexOf('Provider waterfall');
     expect(errorAt).toBeGreaterThan(-1);
     // Error-only payload: no bare "Stored content" heading over nothing —
-    // the error section above owns the failure (#11).
+    // the error section above owns the failure.
     expect(contentAt).toBe(-1);
     expect(errorAt).toBeLessThan(waterfallAt);
   });
@@ -531,7 +515,7 @@ describe('copy failures are honest', () => {
   });
 });
 
-describe('header model line and clipboard registration (items 9/43)', () => {
+describe('header model line and clipboard registration', () => {
   it('shows the model slug as a selectable mono line under the Model overline', async () => {
     const result = await renderGeneration(STORED);
     const nodes = result.getAllByText(GENERATION.model);
@@ -594,7 +578,7 @@ describe('offline first load', () => {
   });
 });
 
-/* ------------------------------------------------ round-5 regression pins -- */
+/* ------------------------------------------------------- regression pins -- */
 
 async function renderWith(gen: object, content: object) {
   givenApi({ fetchGeneration: gen, fetchGenerationContent: content });
@@ -642,7 +626,7 @@ describe('cost tri-state (unknown is not "differs")', () => {
     );
   });
 
-  it('treats a non-BYOK upstream $0 as the absent sentinel, not a measured charge (#6)', async () => {
+  it('treats a non-BYOK upstream $0 as the absent sentinel, not a measured charge', async () => {
     const gen = {
       ...GENERATION,
       total_cost: 0,
@@ -659,7 +643,7 @@ describe('cost tri-state (unknown is not "differs")', () => {
     expect(result.getByText('No cache discount applied.')).toBeTruthy();
   });
 
-  it('invents no margin over a $0 sentinel upstream on a paid non-BYOK request (#6)', async () => {
+  it('invents no margin over a $0 sentinel upstream on a paid non-BYOK request', async () => {
     const gen = { ...GENERATION, upstream_inference_cost: 0 };
     const result = await renderWith(gen, STORED);
     await waitFor(() =>
@@ -668,7 +652,7 @@ describe('cost tri-state (unknown is not "differs")', () => {
     expect(result.queryByText('Difference')).toBeNull();
   });
 
-  it('bills a BYOK upstream charge to the user’s own key, with no margin wording (#6)', async () => {
+  it('bills a BYOK upstream charge to the user’s own key, with no margin wording', async () => {
     const gen = { ...GENERATION, is_byok: true };
     const result = await renderWith(gen, STORED);
     await waitFor(() =>
@@ -810,7 +794,7 @@ describe('entry gates', () => {
     setSearchParams({ id: `gen-${'a'.repeat(200)}` });
     const result = await renderScreen(<GenerationDetailScreen />);
     await waitFor(() => expect(result.getByText('That is not a generation id')).toBeTruthy());
-    // The stated format rule includes the length bound the id broke (#9).
+    // The stated format rule includes the length bound the id broke.
     expect(result.getByText(/max 128 characters/)).toBeTruthy();
     expect(fetchGeneration).not.toHaveBeenCalled();
   });
@@ -1094,12 +1078,12 @@ describe('copy confirmations and screen capture', () => {
     const result = await renderGeneration(STORED);
     await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
     // The shared guard actually engaged — the absence assertion alone passed
-    // identically when protection never ran (#21).
+    // identically when protection never ran.
     await waitFor(() => expect(mockedScreenCapture.preventScreenCaptureAsync).toHaveBeenCalled());
     expect(result.queryByText(/Screen capture could not be blocked/)).toBeNull();
   });
 
-  it('warns and announces when capture protection cannot engage (#18/#21)', async () => {
+  it('warns and announces when capture protection cannot engage', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -1148,7 +1132,7 @@ describe('copy confirmations and screen capture', () => {
   });
 });
 
-/* --------------------------------------- spillover: deferral, paused, copy -- */
+/* --------------------------------------- deferral, paused, copy -- */
 
 describe('heavy payload deferral', () => {
   it('mounts header and cheap sections first, payload after the deferred reveal', async () => {
@@ -1174,7 +1158,7 @@ describe('heavy payload deferral', () => {
       expect(result.getByText(/rest load when the screen settles/)).toBeTruthy();
       // …but the stored-content payload, the waterfall overflow and the
       // below-fold cheap sections are not: their settled SectionHeaders
-      // stand over skeleton placeholders until the reveal (#2).
+      // stand over skeleton placeholders until the reveal.
       expect(result.queryByText('Say hello')).toBeNull();
       expect(result.queryByLabelText(/attempt 9 of 12/)).toBeNull();
       expect(result.getByText('Cost')).toBeTruthy();
@@ -1234,7 +1218,7 @@ describe('paused post-error retry is not idle', () => {
       await fireEvent.press(result.getByLabelText('Try again'));
 
       await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
-      // One verdict (#1): the offline ErrorState already says it, so the
+      // One verdict: the offline ErrorState already says it, so the
       // waiting caption is suppressed — the announcement still lands.
       expect(
         result.queryByText(
@@ -1279,7 +1263,7 @@ describe('clipboard claim consistency and singular units', () => {
     };
     const result = await renderWith(gen, STORED);
     await waitFor(() => expect(result.getByText('Tools & media')).toBeTruthy());
-    // Unit composed into the value (#8): one spoken phrase, no orphan note.
+    // Unit composed into the value: one spoken phrase, no orphan note.
     expect(result.getByText('1 fetch')).toBeTruthy();
     expect(result.queryByText('fetche')).toBeNull();
     expect(result.getByLabelText('Fetches: 1 fetch')).toBeTruthy();
@@ -1289,9 +1273,9 @@ describe('clipboard claim consistency and singular units', () => {
   });
 });
 
-/* ------------------------------------------- round-6 regression pins -- */
+/* ------------------------------------------------------- regression pins -- */
 
-describe('credential gates (#7)', () => {
+describe('credential gates', () => {
   it('shows a retryable error while checking with a retained credential error', async () => {
     givenApi({ fetchGeneration: GENERATION, fetchGenerationContent: STORED });
     setSearchParams({ id: GEN_ID });
@@ -1335,7 +1319,7 @@ describe('credential gates (#7)', () => {
   });
 });
 
-describe('malformed id recovery (#5)', () => {
+describe('malformed id recovery', () => {
   it('goes back when the stack can go back (no pushed Activity loop)', async () => {
     setSearchParams({ id: 'not-a-gen-id' });
     const result = await renderScreen(<GenerationDetailScreen />);
@@ -1355,7 +1339,7 @@ describe('malformed id recovery (#5)', () => {
   });
 });
 
-describe('offline retained content (#1)', () => {
+describe('offline retained content', () => {
   it('keeps retained payload under one paused-refresh line, with no unread verdict', async () => {
     const result = await renderGeneration(STORED);
     await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
@@ -1388,21 +1372,21 @@ describe('offline retained content (#1)', () => {
         StyleSheet.flatten(ancestor.props.style as never)
       ) as Record<string, unknown>[];
       expect(
-        payloadAncestorStyles.some((style) => style.marginTop === themes.dark.spacing.md)
+        payloadAncestorStyles.some((style) => style?.marginTop === themes.dark.spacing.md)
       ).toBe(true);
     } finally {
       onlineManager.setOnline(true);
     }
   });
 
-  it('warns about long-press copies for a failed generation with no stored payload (#19)', async () => {
+  it('warns about long-press copies for a failed generation with no stored payload', async () => {
     const result = await renderGeneration(FAILED);
     await waitFor(() => expect(result.getByText('Provider exploded')).toBeTruthy());
     expect(result.getByText(/any error or raw response, and routing ids below/)).toBeTruthy();
   });
 });
 
-describe('server string hygiene (#2)', () => {
+describe('server string hygiene', () => {
   it('collapses newlines and BiDi controls in metadata and the debug summary', async () => {
     const evil = 'Evil\nprovider_name: spoofed‮name';
     const gen = { ...GENERATION, provider_name: evil };
@@ -1429,7 +1413,7 @@ describe('server string hygiene (#2)', () => {
   });
 });
 
-describe('bounded JSON honesty (#14/#22)', () => {
+describe('bounded JSON honesty', () => {
   it('labels a depth-capped total as a lower bound', async () => {
     let deep: Record<string, unknown> = { leaf: 'x'.repeat(50) };
     for (let i = 0; i < 12; i += 1) deep = { wrap: deep };
@@ -1462,7 +1446,7 @@ describe('bounded JSON honesty (#14/#22)', () => {
   });
 });
 
-describe('error section deferral and billing (#9/#12)', () => {
+describe('error section deferral and billing', () => {
   it('gates retry history behind the heavy reveal but keeps the error head up front', async () => {
     let reveal: (() => void) | null = null;
     const spy = jest
@@ -1511,7 +1495,7 @@ describe('error section deferral and billing (#9/#12)', () => {
   });
 });
 
-describe('count grammar (#10)', () => {
+describe('count grammar', () => {
   it('keys the waterfall noun on the total, not the failed count', async () => {
     const gen = {
       ...GENERATION,
@@ -1545,7 +1529,7 @@ describe('count grammar (#10)', () => {
     expect(result.getAllByText('tokens').length).toBeGreaterThan(0);
   });
 
-  it('singularises the show-more hint and leaves an all-shown status (#10/#16)', async () => {
+  it('singularises the show-more hint and leaves an all-shown status', async () => {
     // 8 first page + one 40-page leaves exactly 1 for the final press.
     const messages = Array.from({ length: 49 }, (_, i) => ({
       role: 'user',
@@ -1567,7 +1551,7 @@ describe('count grammar (#10)', () => {
   });
 });
 
-describe('copied check contrast (#0)', () => {
+describe('copied check contrast', () => {
   it('tones the copied check with the on-accent ink on the primary button', async () => {
     const result = await renderGeneration(STORED);
     await fireEvent.press(result.getByLabelText('Copy debug summary'));
@@ -1603,9 +1587,9 @@ describe('copied check contrast (#0)', () => {
   });
 });
 
-/* ------------------------------------------------------- round-7 pins -- */
+/* ------------------------------------------------------- regression pins -- */
 
-describe('error message tone (#0)', () => {
+describe('error message tone', () => {
   it('renders the recorded failure message in primary tone, not a danger wall', async () => {
     const result = await renderGeneration(FAILED);
     const message = await waitFor(() => result.getByText('Provider exploded'));
@@ -1617,7 +1601,7 @@ describe('error message tone (#0)', () => {
   });
 });
 
-describe('header honesty round 7 (#9/#12/#15)', () => {
+describe('header honesty', () => {
   it('shows Not reported instead of a bare dash when created_at is missing', async () => {
     const result = await renderWith({ ...GENERATION, created_at: null }, STORED);
     await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
@@ -1639,7 +1623,7 @@ describe('header honesty round 7 (#9/#12/#15)', () => {
   });
 });
 
-describe('cost and token copy round 7 (#6/#7/#13/#28)', () => {
+describe('cost and token copy', () => {
   it('does not blame BYOK exclusivity when a BYOK upstream cost simply was not sent', async () => {
     const gen = { ...GENERATION, is_byok: true, upstream_inference_cost: null };
     const result = await renderWith(gen, STORED);
@@ -1691,7 +1675,7 @@ describe('cost and token copy round 7 (#6/#7/#13/#28)', () => {
   });
 });
 
-describe('routing and attempt labels round 7 (#3/#16)', () => {
+describe('routing and attempt labels', () => {
   it('styles stacked routing fields like sibling fields (callout label, primary value)', async () => {
     const result = await renderWith({ ...GENERATION, request_id: 'req_abc123' }, STORED);
     const label = await waitFor(() => result.getByText('Request id'));
@@ -1719,7 +1703,7 @@ describe('routing and attempt labels round 7 (#3/#16)', () => {
   });
 });
 
-describe('message list round 7 (#14/#20)', () => {
+describe('message list', () => {
   it('counts only the next page in the show-more label', async () => {
     const messages = Array.from({ length: 120 }, (_, i) => ({
       role: 'user',
@@ -1749,7 +1733,7 @@ describe('message list round 7 (#14/#20)', () => {
   });
 });
 
-describe('error-card remedies and announcements round 7 (#11/#22/#25)', () => {
+describe('error-card remedies and announcements', () => {
   it('aligns the 401 body with the connect-a-different-key action', async () => {
     givenApi({ fetchGenerationContent: STORED });
     givenApiFailure(
@@ -1801,7 +1785,7 @@ describe('error-card remedies and announcements round 7 (#11/#22/#25)', () => {
   });
 });
 
-describe('disconnected copy hedge (#10)', () => {
+describe('disconnected copy hedge', () => {
   it('no longer states the exact-key rule categorically', async () => {
     givenApi({ fetchGeneration: GENERATION, fetchGenerationContent: STORED });
     setSearchParams({ id: GEN_ID });
@@ -1820,7 +1804,7 @@ describe('disconnected copy hedge (#10)', () => {
   });
 });
 
-describe('external exits announce failure (#5)', () => {
+describe('external exits announce failure', () => {
   it('says where to go when no browser handles the logs URL', async () => {
     const openSpy = jest.spyOn(Linking, 'openURL').mockResolvedValue(true as never);
     const announceSpy = jest
@@ -1849,7 +1833,7 @@ describe('external exits announce failure (#5)', () => {
   });
 });
 
-describe('recovery refetches both queries (#23)', () => {
+describe('recovery refetches both queries', () => {
   it('one retry gesture after a both-queries failure reveals the stored payload', async () => {
     givenApiFailure(
       'fetchGeneration',
@@ -1874,7 +1858,7 @@ describe('recovery refetches both queries (#23)', () => {
   });
 });
 
-describe('late and error-only reveal announcements (#24)', () => {
+describe('late and error-only reveal announcements', () => {
   it('announces the failure verdict when the heavy reveal finally lands', async () => {
     let reveal: (() => void) | null = null;
     const heavySpy = jest
@@ -1906,7 +1890,7 @@ describe('late and error-only reveal announcements (#24)', () => {
   });
 });
 
-describe('heavy reveal focus gate (#18)', () => {
+describe('heavy reveal focus gate', () => {
   it('defers the payload while unfocused and reveals it on refocus', async () => {
     setIsFocused(false);
     try {
@@ -1929,7 +1913,7 @@ describe('heavy reveal focus gate (#18)', () => {
   });
 });
 
-describe('capture deadline (#21)', () => {
+describe('capture deadline', () => {
   it('settles as protection-unavailable when the platform engage hangs', async () => {
     let releasePlatform: (() => void) | null = null;
     mockedScreenCapture.preventScreenCaptureAsync.mockImplementationOnce(
@@ -1967,7 +1951,7 @@ describe('capture deadline (#21)', () => {
   }, 15000);
 });
 
-describe('paused-waiting dedupe (#32)', () => {
+describe('paused-waiting dedupe', () => {
   it('announces the offline wait exactly once when both queries pause together', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -2000,7 +1984,7 @@ describe('paused-waiting dedupe (#32)', () => {
   });
 });
 
-describe('server-id schema degradation (#30)', () => {
+describe('server-id schema degradation', () => {
   it('parses a generation whose server id is empty or garbage as degraded, not failed', () => {
     for (const badId of ['', 'not-a-generation-id', 'gen-']) {
       const parsed = generationSchema.safeParse({ data: { id: badId } });
@@ -2013,7 +1997,7 @@ describe('server-id schema degradation (#30)', () => {
   });
 });
 
-/* ------------------------------ spillover round 7: skeleton scaling -- */
+/* ------------------------------ skeleton font scaling -- */
 
 describe('skeleton heights scale with fontScale', () => {
   it('sizes the first-load hero on scaled token line boxes, not raw dp literals', async () => {
@@ -2060,16 +2044,16 @@ describe('skeleton heights scale with fontScale', () => {
   });
 });
 
-/* ------------------------------------------- round-8 pins (fix-4 lane) -- */
+/* ------------------------------------------- pinned regressions -- */
 
-describe('round-8 generation detail fixes', () => {
-  it('renders the clipboard warning as a titled Note (#0)', async () => {
+describe('generation detail regressions', () => {
+  it('renders the clipboard warning as a titled Note', async () => {
     const result = await renderGeneration(STORED);
     await waitFor(() => expect(result.getByText('Copying text from this screen')).toBeTruthy());
     expect(result.getByText(/are not registered: they will not/)).toBeTruthy();
   });
 
-  it('stacks identifier routing fields in mono with copyable values (#2)', async () => {
+  it('stacks identifier routing fields in mono with copyable values', async () => {
     const workspaceId = 'f47ac10b-58cc-4372-a567-0e02b2c3d479';
     const result = await renderWith({ ...GENERATION, workspace_id: workspaceId }, STORED);
     await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
@@ -2079,7 +2063,7 @@ describe('round-8 generation detail fixes', () => {
     expect([themes.dark.colors.text, themes.light.colors.text]).toContain(valueStyle.color);
   });
 
-  it('caps long stacked routing values at 900 with an honest note, not 256 (#9)', async () => {
+  it('caps long stacked routing values at 900 with an honest note, not 256', async () => {
     const agent = `UA-${'a'.repeat(998)}`;
     const result = await renderWith({ ...GENERATION, user_agent: agent }, STORED);
     await waitFor(() =>
@@ -2087,7 +2071,7 @@ describe('round-8 generation detail fixes', () => {
     );
   });
 
-  it('renders a 1500-char error message to the 900 cap with its total (#9)', async () => {
+  it('renders a 1500-char error message to the 900 cap with its total', async () => {
     const result = await renderWith(GENERATION, {
       ...FAILED,
       error: { ...FAILED.error, message: 'E'.repeat(1500) },
@@ -2097,7 +2081,7 @@ describe('round-8 generation detail fixes', () => {
     );
   });
 
-  it('folds the clipped suffix into the retry-row spoken label (#17)', async () => {
+  it('folds the clipped suffix into the retry-row spoken label', async () => {
     const result = await renderWith(GENERATION, {
       ...FAILED,
       error: {
@@ -2112,7 +2096,7 @@ describe('round-8 generation detail fixes', () => {
     );
   });
 
-  it('shows Not reported, never a dash-age pair, for an impossible created_at (#10)', async () => {
+  it('shows Not reported, never a dash-age pair, for an impossible created_at', async () => {
     const result = await renderWith(
       { ...GENERATION, created_at: '2026-02-31T12:00:00.000Z' },
       STORED
@@ -2123,7 +2107,7 @@ describe('round-8 generation detail fixes', () => {
     expect(result.getAllByText('Not reported').length).toBeGreaterThan(0);
   });
 
-  it('renders a content-less tool-call message as JSON, never "undefined" (#8)', async () => {
+  it('renders a content-less tool-call message as JSON, never "undefined"', async () => {
     const result = await renderWith(GENERATION, {
       input: {
         messages: [
@@ -2146,11 +2130,11 @@ describe('round-8 generation detail fixes', () => {
     await waitFor(() => expect(result.getByText(/tool_calls/)).toBeTruthy());
     expect(result.getByText(/get_weather/)).toBeTruthy();
     expect(result.queryByText(/"undefined"/)).toBeNull();
-    // The message head carries a line cap so role + count cannot collide (#1).
+    // The message head carries a line cap so role + count cannot collide.
     expect(result.getByText('Message 1 · assistant').props.numberOfLines).toBe(2);
   });
 
-  it('treats an all-null output object as nothing stored everywhere (#18)', async () => {
+  it('treats an all-null output object as nothing stored everywhere', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2170,14 +2154,14 @@ describe('round-8 generation detail fixes', () => {
     }
   });
 
-  it('shows no bare Stored content heading for an error-only generation (#11)', async () => {
+  it('shows no bare Stored content heading for an error-only generation', async () => {
     const result = await renderGeneration(FAILED);
     await waitFor(() => expect(result.getByText('Provider exploded')).toBeTruthy());
     expect(result.queryByText('Stored content')).toBeNull();
     expect(result.getByText('Generation error')).toBeTruthy();
   });
 
-  it('offers Retry beside logs on the 404 card and re-runs the read (#12)', async () => {
+  it('offers Retry beside logs on the 404 card and re-runs the read', async () => {
     givenApiFailure('fetchGeneration', new ApiError({ kind: 'not_found', message: 'Not found.' }));
     givenApi({ fetchGenerationContent: STORED });
     setSearchParams({ id: GEN_ID });
@@ -2190,7 +2174,7 @@ describe('round-8 generation detail fixes', () => {
     expect(result.getByLabelText('Open your logs on openrouter.ai')).toBeTruthy();
   });
 
-  it('announces a generic generation failure on mount, replacing the skeleton (#14)', async () => {
+  it('announces a generic generation failure on mount, replacing the skeleton', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2209,7 +2193,7 @@ describe('round-8 generation detail fixes', () => {
     }
   });
 
-  it('announces a generic content failure when the content read settles (#14)', async () => {
+  it('announces a generic content failure when the content read settles', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2228,7 +2212,7 @@ describe('round-8 generation detail fixes', () => {
     }
   });
 
-  it('moves focus to the first new message on every show-more press (#15)', async () => {
+  it('moves focus to the first new message on every show-more press', async () => {
     // `findNodeHandle` returns null for these composite Text refs under the
     // test renderer, so map the ref node to its text content and assert the
     // focus tag names the first newly revealed message's body.
@@ -2290,7 +2274,7 @@ describe('round-8 generation detail fixes', () => {
     }
   });
 
-  it('shows a visible Copy failed state and warns when the clipboard refuses (#16)', async () => {
+  it('shows a visible Copy failed state and warns when the clipboard refuses', async () => {
     const result = await renderGeneration(STORED);
     mockedClipboard.setStringAsync.mockRejectedValueOnce(new Error('refused'));
     await fireEvent.press(result.getByLabelText('Copy debug summary'));
@@ -2304,7 +2288,7 @@ describe('round-8 generation detail fixes', () => {
     );
   });
 
-  it('stops the bounded-JSON walk past the output cap as a lower bound (#5)', async () => {
+  it('stops the bounded-JSON walk past the output cap as a lower bound', async () => {
     const result = await renderWith(GENERATION, {
       input: { blob: 'A'.repeat(5000), other: 'B'.repeat(5000) },
       output: { completion: 'ok', reasoning: null },
@@ -2314,7 +2298,7 @@ describe('round-8 generation detail fixes', () => {
   });
 });
 
-/* ------------------------- spillover round 8: saturation, regions, gate -- */
+/* ------------------------- saturation, regions, epoch gate -- */
 
 describe('extreme magnitudes saturate instead of rendering as absent', () => {
   it('clamps token totals, the cost spread and output speed at Number.MAX_VALUE', async () => {
@@ -2501,7 +2485,7 @@ describe('deferred content skeleton never co-mounts with the error skeleton', ()
   });
 });
 
-/* --------------------------- final-round pins (fix-5 lane) -- */
+/* --------------------------- pinned regressions (cont.) -- */
 
 const CHIP_BG_TONES: Record<string, string> = {};
 for (const t of [themes.dark, themes.light]) {
@@ -2522,7 +2506,7 @@ function chipToneOf(node: { parent: unknown }): string | undefined {
   return undefined;
 }
 
-describe('final round: chip severity follows reported-ness (#0)', () => {
+describe('chip severity follows reported-ness', () => {
   it('tones the header provider chip neutral when no provider was reported', async () => {
     const result = await renderWith({ ...GENERATION, provider_name: null }, STORED);
     await waitFor(() => expect(result.getByText('Provider not reported')).toBeTruthy());
@@ -2566,7 +2550,7 @@ describe('final round: chip severity follows reported-ness (#0)', () => {
   });
 });
 
-describe('final round: clipped annotations stay out of selectable copies (#6)', () => {
+describe('clipped annotations stay out of selectable copies', () => {
   it('keeps the main error copy provider-only, caption separate', async () => {
     const result = await renderWith(GENERATION, {
       ...FAILED,
@@ -2598,7 +2582,7 @@ describe('final round: clipped annotations stay out of selectable copies (#6)', 
   });
 });
 
-describe('final round: length-promoted stacked fields (#7)', () => {
+describe('length-promoted stacked fields', () => {
   it('stacks a long origin and finish reason; short values stay inline', async () => {
     const longOrigin = 'o'.repeat(60);
     const longFinish = 'f'.repeat(60);
@@ -2616,7 +2600,7 @@ describe('final round: length-promoted stacked fields (#7)', () => {
   });
 });
 
-describe('final round: honest small copy (#9/#11)', () => {
+describe('honest small copy', () => {
   it('defines time-to-first-byte as the first byte, not the first token', async () => {
     const result = await renderGeneration(STORED);
     await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
@@ -2626,7 +2610,7 @@ describe('final round: honest small copy (#9/#11)', () => {
   });
 });
 
-describe('final round: missing-key payload is nothing stored (#12)', () => {
+describe('missing-key payload is nothing stored', () => {
   it('shows the Not recorded verdict for an empty {} content payload', async () => {
     const result = await renderWith(GENERATION, {});
     await waitFor(() =>
@@ -2636,7 +2620,7 @@ describe('final round: missing-key payload is nothing stored (#12)', () => {
   });
 });
 
-describe('final round: copy disclosure covers every routing id (#5)', () => {
+describe('copy disclosure covers every routing id', () => {
   it('warns when the only routing value is external_user and nothing is stored', async () => {
     const gen = { ...GENERATION, upstream_id: null, external_user: 'user@example.com' };
     const result = await renderWith(gen, { input: null, output: null, error: null });
@@ -2653,7 +2637,7 @@ describe('final round: copy disclosure covers every routing id (#5)', () => {
   });
 });
 
-describe('final round: waterfall headline after-winner note (#15)', () => {
+describe('waterfall headline after-winner note', () => {
   it('states later attempts are listed when the first attempt served', async () => {
     const gen = {
       ...GENERATION,
@@ -2673,7 +2657,7 @@ describe('final round: waterfall headline after-winner note (#15)', () => {
   });
 });
 
-describe('final round: error-card kind switch announces (#13)', () => {
+describe('error-card kind switch announces', () => {
   it('announces a 500 after a 404 retry swaps the card branch', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -2705,7 +2689,7 @@ describe('final round: error-card kind switch announces (#13)', () => {
   });
 });
 
-describe('final round: header copy epoch guard (#14)', () => {
+describe('header copy epoch guard', () => {
   it('clears a copy that lands after a credential epoch change, without announcing', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -2763,7 +2747,7 @@ describe('final round: header copy epoch guard (#14)', () => {
   });
 });
 
-describe('final round: Android show-more focus successor (#4)', () => {
+describe('Android show-more focus successor', () => {
   it('announces the first new message instead of the iOS-only focus stub', async () => {
     const originalOS = Platform.OS;
     Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
@@ -2800,7 +2784,7 @@ describe('final round: Android show-more focus successor (#4)', () => {
     }
   });
 
-  it('mounts no srOnly waiting regions natively (#3)', async () => {
+  it('mounts no srOnly waiting regions natively', async () => {
     const result = await renderGeneration(STORED);
     await waitFor(() => expect(result.getByText('Say hello')).toBeTruthy());
     expect(result.queryByTestId('generation-record-waiting-live-region')).toBeNull();

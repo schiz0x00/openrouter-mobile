@@ -1,12 +1,6 @@
 /**
- * Management-gate copy contracts.
- *
- * The gate renders each capability's title followed by its body in one card,
- * so the body must explain the concrete loss without restating the headline
- * or leaning on developer vocabulary ("account-admin surface", "analytics
- * route", "query engine") the user has no model for. These pins keep a
- * future copy edit from reintroducing either failure. The `credits.balance`
- * entry stays verbatim: the spec names that exact sentence.
+ * Management-gate copy contracts: bodies explain the concrete loss without
+ * restating the headline or using developer jargon. `credits.balance` is verbatim.
  */
 
 import { MANAGEMENT_REQUIRED_COPY, MANAGEMENT_REQUIRED_STATE, modelPageUrl } from '../capabilities';
@@ -20,9 +14,7 @@ describe('MANAGEMENT_REQUIRED_COPY', () => {
   });
 
   it('names the gated Activity feature, not the whole screen', () => {
-    // Regular keys hold `generation.detail`, so the lookup above this gate
-    // works for them; an "Activity needs a Management key" headline
-    // contradicted that working lookup.
+    // Regular keys hold generation.detail, so the headline names the feature.
     expect(MANAGEMENT_REQUIRED_COPY['activity.rollup'].title).toBe(
       '30-day history needs a Management key'
     );
@@ -38,9 +30,7 @@ describe('MANAGEMENT_REQUIRED_COPY', () => {
   });
 
   it('scopes the analytics absolute to the gated feature, not the regular key', () => {
-    // REGULAR includes `generation.detail`, so "can only see its own usage
-    // and limits" contradicted the working generation lookup; the body now
-    // scopes the loss to this account-wide analytics.
+    // The loss is scoped to account-wide analytics (regular keys keep generation.detail).
     const { body } = MANAGEMENT_REQUIRED_COPY['analytics.query'];
     expect(body).not.toMatch(/can only see/i);
     expect(body).toMatch(/look up individual generations/);
@@ -48,9 +38,7 @@ describe('MANAGEMENT_REQUIRED_COPY', () => {
   });
 
   it('states the activity window as previous 30 completed days, not rolling 30 days', () => {
-    // `/activity` returns the last 30 completed UTC days (today is never
-    // in it), matching every other surface's "Last/Previous 30 completed
-    // days" header — "your last 30 days" implied today was included.
+    // `/activity` returns the last 30 completed UTC days (today excluded).
     expect(MANAGEMENT_REQUIRED_COPY['activity.rollup'].body).toBe(
       'Your previous 30 completed days of requests by day, model and provider are only available to a Management key. A regular key cannot read them.'
     );
@@ -88,10 +76,7 @@ describe('modelPageUrl', () => {
     expect(modelPageUrl('a'.repeat(256))).toBe(`https://openrouter.ai/${'a'.repeat(256)}`);
   });
 
-  // The same invalid corpus `openrouterModelId.test.ts` pins for
-  // `isSafeIdentifier`/`encodeModelId`: the page URL must refuse exactly what
-  // the fetch encoders refuse, returning `null` (link disabled) instead of
-  // filtering segments into a different model's path.
+  // Same invalid corpus as `openrouterModelId.test.ts` pins for the fetch encoders.
   const INVALID: [string, string][] = [
     ['empty', ''],
     ['a double slash', 'a//b'],

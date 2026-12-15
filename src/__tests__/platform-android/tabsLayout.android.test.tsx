@@ -1,22 +1,9 @@
 /**
- * Android boot of the tab layout — the `(tabs)/_layout` font-scale branch
- * under a `Platform.OS === 'android'` that was already in place when the
- * layout module loaded, as it is in a real Android process.
- *
- * The existing `tabsLayout.test.tsx` mutates `Platform.OS` on the shared
- * react-native module after import (the repo pattern for render-time reads).
- * This suite instead `jest.doMock`s react-native *before* requiring the
- * layout, so the layout's own `Platform` import binds to an Android fake
- * at load and its font scale reads from the fake's `Dimensions.get('window')`:
- * `labelVisibilityMode` falls back to `selected` only
- * on Android past the 1.3x font-scale cap (five always-on labels ellipsize a
- * ~72dp slot on a 360dp phone), and `minimizeBehavior` stays `never` (the
- * iOS-only shrink-to-fit bar). At exactly 1.3x the cap has not been passed,
- * so every label stays on screen (`labeled`).
- *
- * The native-tabs host is mocked as a props capture, exactly as in
- * `tabsLayout.test.tsx`: the contract under test is the props the layout
- * hands the host, and the real Material bar needs a native runtime.
+ * Android boot of the tab layout with `Platform.OS === 'android'` at module
+ * load (unlike `tabsLayout.test.tsx`, which mutates after import): labels
+ * fall back to `selected` only past the 1.3x font-scale cap, and
+ * `minimizeBehavior` stays `never` (iOS-only). The native-tabs host is a
+ * props capture, as in `tabsLayout.test.tsx`.
  */
 
 import React from 'react';
@@ -55,7 +42,10 @@ jest.mock('expo-router/unstable-native-tabs', () => {
   const ReactMock = require('react') as typeof React;
   const { Text: RNText } = require('react-native') as typeof import('react-native');
 
-  function NativeTabs(props: CapturedNativeTabsProps & { children?: React.ReactNode }) {
+  const captureStore = (): {
+    nativeTabsProps?: CapturedNativeTabsProps;
+    nativeIcons: CapturedIconProps[];
+  } => {
     const store = globalThis as unknown as {
       __platformAndroidTabsCapture?: {
         nativeTabsProps?: CapturedNativeTabsProps;
@@ -63,7 +53,11 @@ jest.mock('expo-router/unstable-native-tabs', () => {
       };
     };
     store.__platformAndroidTabsCapture ??= { nativeIcons: [] };
-    store.__platformAndroidTabsCapture.nativeTabsProps = props;
+    return store.__platformAndroidTabsCapture;
+  };
+
+  function NativeTabs(props: CapturedNativeTabsProps & { children?: React.ReactNode }) {
+    captureStore().nativeTabsProps = props;
     return ReactMock.createElement(ReactMock.Fragment, null, props.children);
   }
   NativeTabs.Trigger = Object.assign(
@@ -73,14 +67,7 @@ jest.mock('expo-router/unstable-native-tabs', () => {
       Label: (props: { children?: React.ReactNode }) =>
         ReactMock.createElement(RNText, null, props.children),
       Icon: (props: CapturedIconProps) => {
-        const store = globalThis as unknown as {
-          __platformAndroidTabsCapture?: {
-            nativeTabsProps?: CapturedNativeTabsProps;
-            nativeIcons: CapturedIconProps[];
-          };
-        };
-        store.__platformAndroidTabsCapture ??= { nativeIcons: [] };
-        store.__platformAndroidTabsCapture.nativeIcons.push(props);
+        captureStore().nativeIcons.push(props);
         return null;
       },
     }
@@ -92,14 +79,9 @@ jest.mock('expo-router/unstable-native-tabs', () => {
 let mockFontScaleValue = 2;
 
 /**
- * Pins the fake's font scale and fires the matching `Dimensions` change:
- * the layout's scale comes from the shared `useDisplayFontScale` store,
- * whose module-level cache seeds once at load — a bare
- * `mockFontScaleValue` assignment after that seed, or while a previous
- * tree is still subscribed, would never reach the mounted bar, while the
- * change payload is the store's live input. Before the first mount the
- * change reaches no listener and the store's subscribe-time
- * `Dimensions.get('window')` re-sync reads the pinned value instead.
+ * Pins the fake's font scale and fires the matching `Dimensions` change —
+ * the layout's scale store seeds once at load, so a bare assignment after
+ * that would never reach the mounted bar.
  */
 function setMockFontScale(value: number) {
   mockFontScaleValue = value;
@@ -108,14 +90,9 @@ function setMockFontScale(value: number) {
 }
 
 /**
- * Android react-native, registered before the layout is required below.
- *
- * The fake is `Object.create(actual)` with only `Platform`/`Dimensions`
- * overridden: every other export still resolves through the real module's
- * lazy getters, so no native-backed getter is evaluated by the fake itself
- * (spreading the actual exports would evaluate all of them). `Platform.OS`
- * is `'android'` from the first read inside the layout — a module-load
- * android boot, not a post-import mutation of the shared module.
+ * Android react-native fake, registered before the layout loads:
+ * `Object.create(actual)` with only `Platform`/`Dimensions` overridden, so
+ * no other lazy getter is evaluated by the fake itself.
  */
 jest.doMock('react-native', () => {
   const actual = jest.requireActual<typeof import('react-native')>('react-native');

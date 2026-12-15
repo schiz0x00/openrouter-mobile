@@ -1,20 +1,9 @@
 /**
- * The credential-epoch guard on optimistic mutations.
- *
- * The wipe guard (see `wipeGeneration.test.tsx`) stops a mutation settling
- * after a local-data wipe from resurrecting rows. This suite pins the twin
- * hazard: a mutation still in flight when the *credential* swaps. Its settle
- * handlers used to read the hook body's `epoch`/`listKey` — which TanStack
- * refreshes on re-render, so a mid-flight swap silently retargeted them —
- * writing the previous account's optimistic snapshot or server record under
- * the new account's epoch keys, where the new account's queries would then
- * serve them within staleTime with no refetch. The handlers now skip every
- * cache write and invalidation whose captured epoch is no longer live.
- *
- * The counts test pins the companion gap: assignment writes and guardrail
- * deletion now invalidate the bulk `guardrailAssignmentCounts` query in the
- * hook layer (its root key matches neither the guardrail list nor a
- * per-guardrail assignment prefix).
+ * Credential-epoch guard on optimistic mutations: a mutation still in
+ * flight when the credential swaps must not write the previous account's
+ * optimistic snapshot or server record under the new account's epoch keys.
+ * Also pins bulk assignment-count folding (no full collection refetch on
+ * assignment writes/deletion).
  */
 
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -98,6 +87,23 @@ async function swapEpoch() {
   });
 }
 
+/** Swaps the epoch, settles the in-flight mutation, and flushes. */
+async function settleAfterSwap(mutating: Promise<unknown>, settle: () => void) {
+  await swapEpoch();
+  settle();
+  await act(async () => {
+    await mutating;
+  });
+  await flush();
+}
+
+function invalidateCallsWith(client: QueryClient, queryKey: readonly unknown[]) {
+  const spy = client.invalidateQueries as unknown as jest.Mock;
+  return spy.mock.calls.filter(
+    (call) => JSON.stringify(call[0]?.queryKey) === JSON.stringify(queryKey)
+  );
+}
+
 beforeEach(() => {
   jest.clearAllMocks();
   useCredentialStore.setState({ epoch: EPOCH_BEFORE, status: 'connected' });
@@ -129,17 +135,12 @@ describe('useUpdateApiKey across a credential swap', () => {
     await flush();
     expect(client.getQueryData(listBefore)).toEqual([{ hash: 'hash_1', name: 'Optimistic' }]);
 
-    await swapEpoch();
-    pending.resolve({ hash: 'hash_1', name: 'ServerRecord' } as never);
-    await act(async () => {
-      await mutating;
-    });
-    await flush();
+    await settleAfterSwap(mutating, () =>
+      pending.resolve({ hash: 'hash_1', name: 'ServerRecord' } as never)
+    );
 
-    // Nothing landed under the new account's keys…
     expect(client.getQueryData(listAfter)).toBeUndefined();
     expect(client.getQueryData(oneAfter)).toBeUndefined();
-    // …and the old account's entries still hold only the optimistic patch.
     expect(client.getQueryData(oneBefore)).toEqual({ hash: 'hash_1', name: 'Optimistic' });
     expect(client.getQueryData(listBefore)).toEqual([{ hash: 'hash_1', name: 'Optimistic' }]);
   });
@@ -167,17 +168,11 @@ describe('useUpdateApiKey across a credential swap', () => {
     });
     await flush();
 
-    await swapEpoch();
-    pending.reject(new Error('network down'));
-    await act(async () => {
-      await mutating;
-    });
-    await flush();
+    await settleAfterSwap(mutating, () => pending.reject(new Error('network down')));
 
-    // The pre-edit snapshot was not restored under the new account's keys…
     expect(client.getQueryData(listAfter)).toBeUndefined();
     expect(client.getQueryData(oneAfter)).toBeUndefined();
-    // …nor under the old ones: the superseded mutation settles silently.
+    // The superseded mutation settles silently: no restore anywhere.
     expect(client.getQueryData(listBefore)).toEqual([{ hash: 'hash_1', name: 'Optimistic' }]);
   });
 
@@ -225,12 +220,9 @@ describe('useUpdateByokCredential across a credential swap', () => {
     });
     await flush();
 
-    await swapEpoch();
-    pending.resolve({ id: 'byok_1', name: 'ServerRecord' } as never);
-    await act(async () => {
-      await mutating;
-    });
-    await flush();
+    await settleAfterSwap(mutating, () =>
+      pending.resolve({ id: 'byok_1', name: 'ServerRecord' } as never)
+    );
 
     expect(client.getQueryData(listAfter)).toBeUndefined();
     expect(client.getQueryData(listBefore)).toEqual({
@@ -261,12 +253,9 @@ describe('useUpdateGuardrail across a credential swap', () => {
     });
     await flush();
 
-    await swapEpoch();
-    pending.resolve({ id: 'gr_1', name: 'ServerRecord' } as never);
-    await act(async () => {
-      await mutating;
-    });
-    await flush();
+    await settleAfterSwap(mutating, () =>
+      pending.resolve({ id: 'gr_1', name: 'ServerRecord' } as never)
+    );
 
     expect(client.getQueryData(listAfter)).toBeUndefined();
     expect(client.getQueryData(listBefore)).toEqual({
@@ -277,13 +266,6 @@ describe('useUpdateGuardrail across a credential swap', () => {
 });
 
 describe('assignment counts invalidation', () => {
-  function invalidateCallsWith(client: QueryClient, queryKey: readonly unknown[]) {
-    const spy = client.invalidateQueries as unknown as jest.Mock;
-    return spy.mock.calls.filter(
-      (call) => JSON.stringify(call[0]?.queryKey) === JSON.stringify(queryKey)
-    );
-  }
-
   it('an assignment write folds the returned delta into the cached bulk counts, invalidating neither counts nor the guardrail list', async () => {
     const client = makeClient();
     jest.spyOn(client, 'invalidateQueries');
@@ -307,9 +289,7 @@ describe('assignment counts invalidation', () => {
       keyCount: 7,
       memberCount: 7,
     });
-    // Neither the two full collection walks nor the (count-free) guardrail
-    // list refetch on a tap any more; only the touched side's assignment
-    // list is invalidated on settle — the sibling walk cannot have changed.
+    // Only the touched side's assignment list invalidates on settle.
     expect(invalidateCallsWith(client, countsKey)).toHaveLength(0);
     expect(
       invalidateCallsWith(client, queryKeys.guardrails('management', EPOCH_BEFORE))
@@ -346,9 +326,6 @@ describe('assignment counts invalidation', () => {
       await result.current.mutateAsync('gr_1');
     });
 
-    // The deleted guardrail's entry is removed and subtracted from the
-    // totals locally; the two account-wide walks are not re-fired to
-    // relearn an absence.
     expect(client.getQueryData(countsKey)).toEqual({
       byGuardrailId: { gr_2: { keyCount: 1, memberCount: 1 } },
       keyCount: 1,
@@ -377,12 +354,7 @@ describe('assignment counts invalidation', () => {
     });
     await flush();
 
-    await swapEpoch();
-    pending.resolve(1 as never);
-    await act(async () => {
-      await mutating;
-    });
-    await flush();
+    await settleAfterSwap(mutating, () => pending.resolve(1 as never));
 
     expect(
       invalidateCallsWith(client, queryKeys.guardrailAssignmentCounts('management', EPOCH_AFTER))
@@ -498,19 +470,20 @@ describe('member guardrail assignments (useAssignMembers/useUnassignMembers)', (
       expect.any(AbortSignal)
     );
     expect(client.getQueryData(membersKey(EPOCH_BEFORE))).toEqual({ data: [], totalCount: 2 });
-    const calls = (key: readonly unknown[]) =>
-      invalidateSpy.mock.calls.filter(
-        (c) => JSON.stringify(c[0]?.queryKey) === JSON.stringify(key)
-      );
-    // No guardrail-list or counts refetch on settle any more: the returned
-    // delta folds into the cached counts in `onSuccess` (absent here, so a
-    // no-op), and only the touched side's assignment list invalidates.
-    expect(calls(queryKeys.guardrails('management', EPOCH_BEFORE))).toHaveLength(0);
-    expect(calls(queryKeys.guardrailAssignments('management', 'gr_1', EPOCH_BEFORE))).toHaveLength(
-      0
-    );
-    expect(calls(membersKey(EPOCH_BEFORE))).toHaveLength(1);
-    expect(calls(queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE))).toHaveLength(0);
+    // Only the touched side's assignment list invalidates on settle.
+    expect(
+      invalidateCallsWith(client, queryKeys.guardrails('management', EPOCH_BEFORE))
+    ).toHaveLength(0);
+    expect(
+      invalidateCallsWith(
+        client,
+        queryKeys.guardrailAssignments('management', 'gr_1', EPOCH_BEFORE)
+      )
+    ).toHaveLength(0);
+    expect(invalidateCallsWith(client, membersKey(EPOCH_BEFORE))).toHaveLength(1);
+    expect(
+      invalidateCallsWith(client, queryKeys.guardrailAssignmentCounts('management', EPOCH_BEFORE))
+    ).toHaveLength(0);
     expect(
       invalidateSpy.mock.calls.some((c) =>
         JSON.stringify(c[0]?.queryKey).includes(String(EPOCH_AFTER))
@@ -537,11 +510,9 @@ describe('settleOrPaused', () => {
   });
 
   it('resolves via the cache subscription when a query pauses mid-flight', async () => {
-    // The doc-comment case: the pull started online (fetching, task never
-    // settles) and the connection drops mid-flight. The synchronous check
-    // cannot see it — only the subscription listener can. Deleting the
-    // `subscribe` call must turn this red (the spinner would hang until
-    // reconnect in production).
+    // The connection dropped mid-flight: only the subscription listener can
+    // see the pause (the synchronous check cannot). Deleting `subscribe`
+    // must turn this red.
     let listener: (() => void) | undefined;
     const unsubscribe = jest.fn();
     let fetchStatus = 'fetching';
@@ -556,7 +527,6 @@ describe('settleOrPaused', () => {
     };
     const never = new Promise(() => undefined);
     const settling = settleOrPaused(fakeClient as never, [never]).then(() => 'resolved');
-    // Subscription registered synchronously, nothing paused yet.
     expect(typeof listener).toBe('function');
     fetchStatus = 'paused';
     listener?.();

@@ -1,19 +1,8 @@
 /**
- * The shared chart font-scale store (`useChartFontScale`):
- *   - returns the system Dynamic Type scale clamped to `[1, 2]` (non-finite
- *     reads as 1);
- *   - subscribers are notified only when the *clamped* value changes — a
- *     width-only dimension change (rotation, foldable posture, web resize
- *     drag) and a raw change beyond the clamp both notify nobody;
- *   - one native `Dimensions` subscription serves every subscriber, opened
- *     by the first and removed by the last;
- *   - the first subscriber after everyone has unmounted reads the scale
- *     fresh, so a Dynamic Type change while no chart was mounted cannot
- *     leave a stale snapshot behind.
- *
- * Behavioural twin of the `RankedBars shared font-scale subscription`
- * suite (which proves the same store end-to-end through the rows); this
- * file pins the store itself, now that it lives in its own module.
+ * The shared `useChartFontScale` store: clamps to `[1, 2]` (non-finite reads
+ * as 1), notifies only when the clamped value changes, serves every
+ * subscriber from one native subscription, and re-reads fresh for the first
+ * subscriber after everyone unmounts.
  */
 
 import { act, render } from '@testing-library/react-native';
@@ -22,9 +11,8 @@ import { Dimensions, Text as RNText } from 'react-native';
 
 import { useChartFontScale } from '../useChartFontScale';
 
-// Render-count probe (the RankedBars suite's leading-mock pattern): every
-// Probe body execution is one recorded call, so "notified nobody" below is
-// an exact call-count assertion, not a lifecycle guess.
+// Render-count probe: every Probe body execution is one recorded call, so
+// "notified nobody" below is an exact call-count assertion.
 const probeRender = jest.fn();
 
 function Probe() {
@@ -33,11 +21,7 @@ function Probe() {
   return <RNText>{`scale:${fontScale}`}</RNText>;
 }
 
-/**
- * The initial read comes from `Dimensions.get('window')` (the first
- * subscriber reads it fresh); later changes arrive as `change` event
- * payloads via `Dimensions.set` — the levers the chart suites use.
- */
+/** Initial reads come from `Dimensions.get`; later changes via `Dimensions.set`. */
 function mockWindowFontScale(fontScale: number) {
   return jest
     .spyOn(Dimensions, 'get')
@@ -80,8 +64,7 @@ describe('useChartFontScale', () => {
       expect(getByText('scale:1')).toBeTruthy();
       const afterMount = probeRender.mock.calls.length;
 
-      // Width-only change (rotation / foldable / web resize drag): the
-      // font scale cannot have changed, so nobody re-renders.
+      // Width-only change: the font scale cannot have changed, so nobody re-renders.
       await act(async () => {
         setDims(520, 1);
       });
@@ -95,15 +78,14 @@ describe('useChartFontScale', () => {
       expect(getByText('scale:1.6')).toBeTruthy();
       expect(probeRender.mock.calls.length).toBeGreaterThan(afterMount);
 
-      // …including one that lands beyond the clamp (1.6 -> 3 reads as 2)…
+      // …including one that lands beyond the clamp (1.6 → 3 reads as 2)…
       await act(async () => {
         setDims(360, 3);
       });
       expect(getByText('scale:2')).toBeTruthy();
       const afterClamp = probeRender.mock.calls.length;
 
-      // …but a further raw change that clamps to the same value (3 -> 2.5,
-      // both 2) notifies nobody: the snapshot is the clamped primitive.
+      // …but a raw change clamping to the same value (3 → 2.5, both 2) notifies nobody.
       await act(async () => {
         setDims(360, 2.5);
       });
@@ -154,8 +136,8 @@ describe('useChartFontScale', () => {
       expect(first.getByText('scale:1')).toBeTruthy();
       await first.unmount();
 
-      // Dynamic Type changed while no chart was mounted. The next first
-      // subscriber must not resurrect the stale cached 1.
+      // Scale changed while nothing was mounted: the next first subscriber
+      // must not resurrect the stale cached 1.
       spy.mockImplementation(
         () => ({ width: 360, height: 800, scale: 2, fontScale: 1.8 }) as never
       );

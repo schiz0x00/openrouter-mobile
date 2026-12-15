@@ -1,23 +1,4 @@
-/**
- * BYOK screen — the credential list and its delete confirmation.
- *
- * The screen's job is to not understate the blast radius of an upstream
- * provider key, so the assertions below are about claims rather than layout:
- *
- *   - `null` on `allowed_models`, `allowed_api_key_hashes` and
- *     `allowed_user_ids` is documented "no restriction", not "unknown". A row
- *     that shows nothing for it reads as an unremarkable credential, when it is
- *     the one any OpenRouter key can spend.
- *   - the header states the page it was given as a *page*. "/byok" reports
- *     `total_count`, so printing "1 credential" for an account with 40 hides
- *     the other 39 from the person deciding whether the account is contained.
- *   - a `DELETE` that the server refuses has to say so where it was fired
- *     from — the sheet — and must not follow the user to the next credential,
- *     which is a different key with a different consequence if deleted.
- *
- * The rows come from the `{ data, total_count }` list envelope, so these tests
- * also pin the shape the hook parses.
- */
+// BYOK screen — the credential list and its delete confirmation.
 
 import { act, fireEvent } from '@testing-library/react-native';
 import { onlineManager } from '@tanstack/react-query';
@@ -45,8 +26,8 @@ import {
 jest.mock('expo-screen-capture', () => ({
   preventScreenCaptureAsync: jest.fn(async () => undefined),
   allowScreenCaptureAsync: jest.fn(async () => undefined),
-  // The create `Sheet`'s `secure` primitive engages app-switcher protection
-  // alongside capture prevention while the provider key is revealed.
+  // The create `Sheet`'s `secure` primitive engages app-switcher protection alongside capture
+  // prevention while the provider key is revealed.
   enableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
   disableAppSwitcherProtectionAsync: jest.fn(async () => undefined),
 }));
@@ -60,7 +41,7 @@ const clipboardMock = Clipboard as unknown as {
   setStringAsync: jest.Mock<Promise<boolean>, [string]>;
 };
 
-/** An unremarkable credential: no allowlists, so it is unrestricted. */
+// An unremarkable credential: no allowlists, so it is unrestricted.
 const OPENAI = {
   id: 'bk_1',
   provider: 'openai',
@@ -88,7 +69,7 @@ const ANTHROPIC = {
   sort_order: 2,
 };
 
-/** A credential restricted on every axis that matters to the row label. */
+// A credential restricted on every axis that matters to the row label.
 const RESTRICTED = {
   ...OPENAI,
   allowed_models: ['openai/gpt-5', 'anthropic/claude-sonnet-4'],
@@ -116,14 +97,7 @@ beforeEach(() => {
   });
 });
 
-/**
- * Presses the Delete button of the row at `index`.
- *
- * The rows are sorted by `sort_order`, so the index is stable: 0 is the openai
- * credential and 1 the anthropic one. Written as a helper rather than a bare
- * `getAllByText('Delete')[index]` so an index that no longer exists fails with
- * the list it looked in, instead of a press on `undefined`.
- */
+// Presses the Delete button of the row at `index`.
 async function pressDelete(result: { getAllByText: (text: string) => unknown[] }, index: number) {
   const buttons = result.getAllByText('Delete');
   const button = buttons[index];
@@ -133,7 +107,7 @@ async function pressDelete(result: { getAllByText: (text: string) => unknown[] }
 
 type ScreenResult = Awaited<ReturnType<typeof renderScreen>>;
 
-/** Opens the create sheet and lands on the credential form for OpenAI. */
+// Opens the create sheet and lands on the credential form for OpenAI.
 async function openCreateForm(result: ScreenResult) {
   await fireEvent.press(result.getByText('Add a credential'));
   await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
@@ -147,7 +121,7 @@ async function typeSecret(result: ScreenResult, secret = 'sk-proj-test') {
 
 type TreeNode = { props?: Record<string, unknown>; children?: unknown[]; type?: unknown };
 
-/** Depth-first walk of the test-renderer tree (the removed findAllByType API). */
+// Depth-first walk of the test-renderer tree (the removed findAllByType API).
 function walk(node: unknown, visit: (node: TreeNode) => void): void {
   if (!node || typeof node !== 'object') return;
   const current = node as TreeNode;
@@ -155,7 +129,7 @@ function walk(node: unknown, visit: (node: TreeNode) => void): void {
   (Array.isArray(current.children) ? current.children : []).forEach((child) => walk(child, visit));
 }
 
-/** Simulates Android hardware back on whichever sheet Modal is visible. */
+// Simulates Android hardware back on whichever sheet Modal is visible.
 async function pressHardwareBack(result: ScreenResult) {
   let onRequestClose: (() => void) | undefined;
   walk(result.root, (node) => {
@@ -184,16 +158,47 @@ function submitDisabled(result: ScreenResult): boolean {
   return state?.disabled === true;
 }
 
+function refreshControlOf(result: ScreenResult) {
+  return (
+    result.getByTestId('byok-list').props as {
+      refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+    }
+  ).refreshControl;
+}
+
+function flattenedStyle(
+  nodeStyle: unknown,
+  state: object = { pressed: false, hovered: false, focused: false }
+): object {
+  const resolved =
+    typeof nodeStyle === 'function' ? (nodeStyle as (s: object) => unknown)(state) : nodeStyle;
+  return StyleSheet.flatten((resolved ?? {}) as never) as Record<string, unknown>;
+}
+
+function walkStyles(root: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  walk(root, (node) => {
+    const style = (node.props as { style?: unknown } | undefined)?.style;
+    if (style) {
+      try {
+        out.push(flattenedStyle(style) as Record<string, unknown>);
+      } catch {
+        // Style functions needing richer state are skipped.
+      }
+    }
+  });
+  return out;
+}
+
 describe('an account whose credentials page is short', () => {
   it('reports the page against the total the route returned', async () => {
-    // 40 is what the account has; the page is not the account, and a header
-    // that says "1 credential" is a false all-clear on the one screen that
-    // enumerates what can act with somebody else's provider keys.
+    // 40 is what the account has; the page is not the account, and a header that says "1
+    // credential" is a false all-clear on the one screen that enumerates what can act with.
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 40 } });
     const result = await renderScreen(<ByokScreen />);
 
-    // Anchored to the header line: the shortfall Notice ("Showing 1 of 40
-    // credentials") also matches the unanchored pattern and there are two.
+    // Anchored to the header line: the shortfall Notice ("Showing 1 of 40 credentials") also
+    // matches the unanchored pattern and there are two.
     await waitFor(() => expect(result.getByText(/^1 of 40 credentials ·/)).toBeTruthy());
     expect(result.getByText('Showing 1 of 40 credentials')).toBeTruthy();
     expect(result.getByText('Load more credentials')).toBeTruthy();
@@ -214,8 +219,8 @@ describe('a credential with no allowlist', () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
     const result = await renderScreen(<ByokScreen />);
 
-    // No standalone "No restrictions" chip (#2): the caption alone carries
-    // the fact and its scope consequence, so an exact-text chip is absent.
+    // No standalone "No restrictions" chip: the caption alone carries the fact and its scope
+    // consequence, so an exact-text chip is absent.
     await waitFor(() =>
       expect(
         result.getByText(
@@ -224,8 +229,8 @@ describe('a credential with no allowlist', () => {
       ).toBeTruthy()
     );
     expect(result.queryByText('No restrictions')).toBeNull();
-    // The caption spells out what that means in terms of who can use it; a
-    // chip alone would be a label with no consequence attached.
+    // The caption spells out what that means in terms of who can use it; a chip alone would be a
+    // label with no consequence attached.
     expect(
       result.getByText(
         'No restrictions — usable by any key that can reach this scope, any user, on any model'
@@ -244,25 +249,25 @@ describe('a delete the server refuses', () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
 
-    // The rows are sorted by `sort_order`, so the first Delete belongs to the
-    // openai credential and the second to the anthropic one.
+    // The rows are sorted by `sort_order`, so the first Delete belongs to the openai credential and
+    // the second to the anthropic one.
     await pressDelete(result, 0);
     await waitFor(() =>
       expect(result.getByText('Delete Work laptop · openai · sk-…9f2 · Global?')).toBeTruthy()
     );
-    // An ordinary credential (no Required / BYOK-only flag) falls back to
-    // OpenRouter credit on removal — it must not claim failures (#4).
+    // An ordinary credential (no Required / BYOK-only flag) falls back to OpenRouter credit on
+    // removal — it must not claim failures.
     expect(result.getByText('Requests will route via OpenRouter credit')).toBeTruthy();
     expect(result.queryByText('Requests will start failing, not switching')).toBeNull();
     await fireEvent.press(result.getByText('Delete permanently'));
 
-    // The sheet is the only place `remove.error` is rendered, and it stays
-    // open on failure — so silence here would be a press that did nothing.
+    // The sheet is the only place `remove.error` is rendered, and it stays open on failure — so
+    // silence here would be a press that did nothing.
     await waitFor(() =>
       expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
     );
 
-    // Give up on this one. The sheet closes, the mutation record does not.
+    // Give up on this one.
     await fireEvent.press(result.getByText('Keep it'));
     await waitFor(() =>
       expect(result.queryByText('Delete Work laptop · openai · sk-…9f2 · Global?')).toBeNull()
@@ -273,8 +278,8 @@ describe('a delete the server refuses', () => {
     await waitFor(() =>
       expect(result.getByText('Delete CI runner · anthropic · sk-ant-…77c · Global?')).toBeTruthy()
     );
-    // An error about the *previous* credential, above this one's confirmation,
-    // is read as this one's — and this one is a different key.
+    // An error about the *previous* credential, above this one's confirmation, is read as this
+    // one's — and this one is a different key.
     expect(result.queryByText('OpenRouter returned a server error.')).toBeNull();
   });
 });
@@ -305,9 +310,8 @@ describe('a toggle the server refuses', () => {
 
     await fireEvent.press(result.getByText('Disable'));
 
-    // The optimistic flip rolls back, and the failure is said out loud above
-    // the list — a Disable that silently undoes itself on a leaked provider
-    // key reads as a dead tap.
+    // The optimistic flip rolls back, and the failure is said out loud above the list — a Disable
+    // that silently undoes itself on a leaked provider key reads as a dead tap.
     await waitFor(() => expect(result.getByText("Couldn't change this credential")).toBeTruthy());
     expect(
       result.getByText(
@@ -317,8 +321,8 @@ describe('a toggle the server refuses', () => {
     expect(result.getByText('Disable')).toBeTruthy();
     expect(result.queryByText('Enable')).toBeNull();
 
-    // Retry replays the same toggle (still failing here), and a fresh toggle
-    // attempt clears the stale error instead of leaving it above the list.
+    // Retry replays the same toggle (still failing here), and a fresh toggle attempt clears the
+    // stale error instead of leaving it above the list.
     await fireEvent.press(result.getByLabelText('Retry'));
     await waitFor(() =>
       expect(
@@ -331,12 +335,8 @@ describe('a toggle the server refuses', () => {
   });
 
   it('disables every row toggle while one toggle is in flight', async () => {
-    // Stateful server rows (the delete-pagination pattern below): the
-    // resolved update mutates the store the fetch reads, so the post-settle
-    // refetch echoes `disabled: true` instead of flipping the row back to
-    // the static fixture — which previously pinned the wrong final state
-    // ("both read Disable") and would have masked a broken success-path
-    // cache write.
+    // Stateful server rows (the delete-pagination pattern below): the resolved update mutates the
+    // store the fetch reads, so the post-settle refetch echoes `disabled: true`.
     const serverRows = [{ ...OPENAI }, { ...ANTHROPIC }];
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(async () => ({
       data: serverRows.map((row) => ({ ...row })),
@@ -357,10 +357,8 @@ describe('a toggle the server refuses', () => {
     const stateOf = (label: RegExp) =>
       (result.getByLabelText(label).props as { accessibilityState?: { disabled?: boolean } })
         .accessibilityState?.disabled;
-    // Single flight (#16): while the first toggle runs, EVERY row's toggle
-    // is disabled — a second mutate() on the shared observer would detach
-    // the first and swallow its rollback. Labels are per-credential now,
-    // so match by prefix.
+    // Single flight: while the first toggle runs, EVERY row's toggle is disabled — a second
+    // mutate() on the shared observer would detach the first and swallow its rollback.
     await waitFor(() => expect(stateOf(/^Enable /)).toBe(true));
     expect(stateOf(/^Disable /)).toBe(true);
     await fireEvent.press(result.getByLabelText(/^Disable CI runner/));
@@ -371,19 +369,18 @@ describe('a toggle the server refuses', () => {
       if (first) first.disabled = true;
       resolveUpdate({ ...OPENAI, disabled: true });
     });
-    // Settled: the toggled row persists reading "Enable" against the
-    // stateful server echo, the other row still reads "Disable", and
-    // neither toggle is busy any more.
+    // Settled: the toggled row persists reading "Enable" against the stateful server echo, the
+    // other row still reads "Disable", and neither toggle is busy any more.
     await waitFor(() => expect(result.getByLabelText(/^Enable Work laptop/)).toBeTruthy());
     expect(result.getByLabelText(/^Disable CI runner/)).toBeTruthy();
-    // The server response is authoritative on settle (refetchType: 'none'):
-    // one row reads Enable, the other Disable — never both Disable.
+    // The server response is authoritative on settle (refetchType: 'none'): one row reads Enable,
+    // the other Disable — never both Disable.
     expect(result.getAllByLabelText(/^Disable /)).toHaveLength(1);
     expect(result.getByLabelText(/^Enable /)).toBeTruthy();
     expect(result.queryByLabelText(/^Disable Work laptop/)).toBeNull();
     expect(result.queryByLabelText(/^Enable CI runner/)).toBeNull();
-    // The Enable label appears with the optimistic flip, before the toggle
-    // settles — so the not-busy check waits for the settle itself.
+    // The Enable label appears with the optimistic flip, before the toggle settles — so the
+    // not-busy check waits for the settle itself.
     await waitFor(() => {
       for (const node of [
         result.getByLabelText(/^Enable Work laptop/),
@@ -398,11 +395,8 @@ describe('a toggle the server refuses', () => {
   });
 
   it('leaves a successfully disabled row reading Enable after settle and refresh', async () => {
-    // The success-path pin (#69): the update mutates the server store and
-    // the fetch returns it, so neither the hook's `onSuccess` cache write
-    // nor the post-settle refetch can be masked by a static fixture that
-    // still says `disabled: false`. A regression in either would flip the
-    // row back to "Disable" here.
+    // The success-path pin: the update mutates the server store and the fetch returns it, so
+    // neither the hook's `onSuccess` cache write nor the post-settle refetch can be.
     const serverRows = [{ ...OPENAI }, { ...ANTHROPIC }];
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(async () => ({
       data: serverRows.map((row) => ({ ...row })),
@@ -420,8 +414,8 @@ describe('a toggle the server refuses', () => {
 
     await fireEvent.press(result.getByLabelText(/Disable Work laptop/));
 
-    // Settled success: this row now reads Enable (and is no longer busy),
-    // the untouched row still reads Disable.
+    // Settled success: this row now reads Enable (and is no longer busy), the untouched row still
+    // reads Disable.
     await waitFor(() => expect(result.getByLabelText(/^Enable Work laptop/)).toBeTruthy());
     expect(serverRows[0]?.disabled).toBe(true);
     expect(serverRows[1]?.disabled).toBe(false);
@@ -437,8 +431,8 @@ describe('a toggle the server refuses', () => {
       ).toBe(false)
     );
 
-    // A pull-to-refresh refetch echoes the mutated server row: the toggle
-    // persists through it rather than reverting to the pre-toggle state.
+    // A pull-to-refresh refetch echoes the mutated server row: the toggle persists through it
+    // rather than reverting to the pre-toggle state.
     const refreshControl = result.getByTestId('byok-list').props.refreshControl as {
       props: { onRefresh: () => void };
     };
@@ -481,8 +475,8 @@ describe('creating a credential', () => {
 
       await fireEvent.press(result.getByText('Add a credential'));
       await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
-      // Opening the picker with an empty search announces nothing — the
-      // full-catalogue count is not news.
+      // Opening the picker with an empty search announces nothing — the full-catalogue count is not
+      // news.
       expect(spy).not.toHaveBeenCalledWith(expect.stringContaining('providers match'));
 
       await fireEvent.changeText(result.getByLabelText('Search providers'), 'open');
@@ -537,11 +531,6 @@ describe('creating a credential', () => {
     await typeSecret(result);
 
     // The three Behaviour switches, by their merged label+detail names.
-    // The setters previously never executed in this suite (Fallback was
-    // only read mid-submit, for its disabled state), and every create
-    // assertion used a subset omitting the flags — so a swapped
-    // `is_fallback`/`is_required`/`is_byok_only` body field, or a
-    // mis-wired ToggleRow, shipped green while changing routing.
     for (const label of [/^Fallback,/, /^Required,/, /^BYOK only,/]) {
       const toggle = result.getByLabelText(label);
       expect(toggle.props.accessibilityState).toMatchObject({ checked: false });
@@ -581,8 +570,8 @@ describe('creating a credential', () => {
 
     expect(result.getByText('Reading workspaces…')).toBeTruthy();
     expect(result.queryByText(/This account has no workspaces/)).toBeNull();
-    // Global needs no roster (#18): the submit stays enabled, and the
-    // Workspace segment renders disabled-with-reason until the roster lands.
+    // Global needs no roster: the submit stays enabled, and the Workspace segment renders
+    // disabled-with-reason until the roster lands.
     expect(submitDisabled(result)).toBe(false);
     const workspaceOption = result.getByLabelText('Workspace');
     expect(workspaceOption.props.accessibilityState).toMatchObject({ disabled: true });
@@ -611,8 +600,8 @@ describe('creating a credential', () => {
       expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
     );
     expect(result.queryByText(/This account has no workspaces/)).toBeNull();
-    // The roster failure blocks only a workspace-scoped submit (#18): the
-    // default global credential sends no workspace_id and goes through.
+    // The roster failure blocks only a workspace-scoped submit: the default global credential sends
+    // no workspace_id and goes through.
     expect(submitDisabled(result)).toBe(false);
     await fireEvent.press(result.getByLabelText('Add credential'));
     await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
@@ -637,8 +626,6 @@ describe('creating a credential', () => {
     await typeSecret(result);
 
     // Scrim tap on a dirty form confirms instead of discarding the pasted key.
-    // The scrim is hidden from assistive technology by design, so the query
-    // has to opt into hidden elements to reach it.
     await fireEvent.press(
       result.getByTestId('byok-create-sheet-scrim', { includeHiddenElements: true })
     );
@@ -653,8 +640,8 @@ describe('creating a credential', () => {
       'sk-proj-test'
     );
 
-    // Hardware back on the form step returns to the provider picker with the
-    // typed key retained; a second back (through the picker) asks to discard.
+    // Hardware back on the form step returns to the provider picker with the typed key retained; a
+    // second back (through the picker) asks to discard.
     await pressHardwareBack(result);
     await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
     await fireEvent.press(result.getByText('OpenAI'));
@@ -679,8 +666,8 @@ describe('a restricted credential row', () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
 
-    // The visible restriction text sits inside the grouped identity node, so
-    // it must be in the label or a screen-reader user can never reach it.
+    // The visible restriction text sits inside the grouped identity node, so it must be in the
+    // label or a screen-reader user can never reach it.
     expect(result.getByLabelText(/Models: 2 allowed/)).toBeTruthy();
     expect(
       result.getByLabelText(/allowed models: openai\/gpt-5, anthropic\/claude-sonnet-4/)
@@ -720,8 +707,8 @@ describe('loading more pages', () => {
 describe('a delete that already converged server-side', () => {
   it('closes the sheet and drops the row instead of reporting failure', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI, ANTHROPIC], totalCount: 2 } });
-    // A lost success response surfaces as not_found on a retry: the record is
-    // already gone, so the delete converged.
+    // A lost success response surfaces as not_found on a retry: the record is already gone, so the
+    // delete converged.
     givenApiFailure(
       'deleteByokCredential',
       new ApiError({ kind: 'not_found', message: 'The credential was not found.' })
@@ -735,8 +722,7 @@ describe('a delete that already converged server-side', () => {
     );
     await fireEvent.press(result.getByText('Delete permanently'));
 
-    // Same cleanup as success: sheet closed, no error for a deletion that
-    // happened.
+    // Same cleanup as success: sheet closed, no error for a deletion that happened.
     await waitFor(() =>
       expect(result.queryByText('Delete Work laptop · openai · sk-…9f2 · Global?')).toBeNull()
     );
@@ -806,8 +792,8 @@ describe('pagination state after a mutation', () => {
     );
     await fireEvent.press(result.getByText('Delete permanently'));
 
-    // The refetched first page (total 1) is sole authority: no phantom
-    // "1 of 2" shortfall and no dead Load-more fetching an empty page.
+    // The refetched first page (total 1) is sole authority: no phantom "1 of 2" shortfall and no
+    // dead Load-more fetching an empty page.
     await waitFor(() =>
       expect(result.getByText('1 credential · 1 provider · 1 unrestricted')).toBeTruthy()
     );
@@ -825,9 +811,8 @@ describe('pagination state after a mutation', () => {
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
 
     await fireEvent.press(result.getByText('Load more credentials'));
-    // Empty page + totalCount 2 with 1 loaded: exhaustion is NOT established
-    // (known total 2 > loaded 1) — Load more stalls honestly instead of
-    // replacing itself with "no further" while the shortfall says more exist.
+    // Empty page + totalCount 2 with 1 loaded: exhaustion is NOT established (known total 2 >
+    // loaded 1) — Load more stalls honestly instead of replacing itself with "no.
     await waitFor(() =>
       expect(
         result.getByText("Load more didn't return new credentials — refresh to reconcile.")
@@ -841,8 +826,8 @@ describe('pagination state after a mutation', () => {
     await fireEvent.press(result.getByLabelText('Add credential'));
     await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
 
-    // The create reconciles pagination, so Load more is offered again
-    // instead of stranding the shortfall.
+    // The create reconciles pagination, so Load more is offered again instead of stranding the
+    // shortfall.
     await waitFor(() => expect(result.getByText('Load more credentials')).toBeTruthy());
     expect(result.queryByText('OpenRouter returned no further credentials.')).toBeNull();
   });
@@ -876,9 +861,8 @@ describe('creating while a create is in flight', () => {
       disabled: true,
     });
 
-    // Stepping back is blocked: the typed secret stays on the form step with
-    // its provider, rather than landing on a picker where a different
-    // provider could be chosen under the retained secret.
+    // Stepping back is blocked: the typed secret stays on the form step with its provider, rather
+    // than landing on a picker where a different provider could be chosen under the.
     await fireEvent.press(providerButton());
     expect(result.getByTestId('byok-secret')).toBeTruthy();
     expect(result.queryByText('Choose a provider')).toBeNull();
@@ -902,8 +886,8 @@ describe('provider filter pills are radios with counts (item 33)', () => {
       });
       const result = await renderScreen(<ByokScreen />);
       await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
-      // Pill display names ride the secondary providers read, which can
-      // land a beat after the credentials (slug fallback meanwhile).
+      // Pill display names ride the secondary providers read, which can land a beat after the
+      // credentials (slug fallback meanwhile).
       await waitFor(() => expect(result.getByText('OpenAI · 1')).toBeTruthy());
 
       const radios = result.getAllByRole('radio');
@@ -953,10 +937,8 @@ describe('capture protection unavailable', () => {
   });
 
   it('marks the create sheet secure while the provider key is revealed', async () => {
-    // `secure={form.reveal}` on the create Sheet: the primitive remounts the
-    // Android dialog `FLAG_SECURE` and engages app-switcher protection, so
-    // the already-open dialog window is protected — not only the activity
-    // window `toggleReveal`'s own prevent sets a flag on.
+    // `secure={form.reveal}` on the create Sheet: the primitive remounts the Android dialog
+    // `FLAG_SECURE` and engages app-switcher protection, so the already-open dialog.
     const enable = ScreenCapture.enableAppSwitcherProtectionAsync as unknown as jest.Mock;
     enable.mockClear();
     givenApi({ fetchProviders: PROVIDER_CATALOGUE });
@@ -971,11 +953,8 @@ describe('capture protection unavailable', () => {
   });
 
   it('restores focus to the secret field after the reveal toggle (#0)', async () => {
-    // The Sheet's secure gate blanks the body and remounts the Modal on
-    // reveal, recreating the secret TextInput — without a restore, a user
-    // who tapped Show mid-typing loses keyboard focus (and the caret) to
-    // the body. The toggle snapshots the focused field and the post-commit
-    // effect refocuses the recreated input.
+    // The Sheet's secure gate blanks the body and remounts the Modal on reveal, recreating the
+    // secret TextInput — without a restore, a user who tapped Show mid-typing loses.
     const focusSpy = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
       .mockImplementation(() => {});
@@ -1068,24 +1047,13 @@ describe('the delete sheet restates the credential scope (#38)', () => {
 });
 
 describe('offline pull-to-refresh (item 16)', () => {
-  function refreshControlOf(result: ScreenResult) {
-    // The RefreshControl rides the FlatList now (`Screen scroll={false}`
-    // renders no ScrollView of its own), not the screen root.
-    return (
-      result.getByTestId('byok-list').props as {
-        refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
-      }
-    ).refreshControl;
-  }
-
   it('clears the refresh spinner while offline and the paused read resumes on reconnect', async () => {
     givenApi({ fetchByokCredentials: { data: [OPENAI], totalCount: 1 } });
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
 
-    // Offline, `handleRefresh`'s refetches pause and never settle; the
-    // spinner must clear via `settleOrPaused` instead of spinning until
-    // reconnect — and the paused read must then resume on its own.
+    // Offline, `handleRefresh`'s refetches pause and never settle; the spinner must clear via
+    // `settleOrPaused` instead of spinning until reconnect — and the paused read must.
     onlineManager.setOnline(false);
     try {
       await act(async () => {
@@ -1108,9 +1076,8 @@ describe('the credential list is virtualized', () => {
 
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
     const list = result.getByTestId('byok-list');
-    // The screen root is a plain View (`scroll={false}`, so Screen renders no
-    // ScrollView of its own) and the rows render through the `byok-list`
-    // FlatList inside it — not every credential mounted through a map.
+    // The screen root is a plain View (`scroll={false}`, so Screen renders no ScrollView of its
+    // own) and the rows render through the `byok-list` FlatList inside it — not every.
     expect(result.getByTestId('byok-screen').type).toBe('View');
     expect(list.type).toBe('RCTScrollView');
     expect(result.getByText('CI runner')).toBeTruthy();
@@ -1130,9 +1097,8 @@ describe('the credential list is virtualized', () => {
   });
 
   it('sends the no-key Connect button to Connect with the management intent', async () => {
-    // `/byok` is Management-key-only, so the gate's Connect button must say
-    // so: Connect reads `intent` to lead with the Management-key entry
-    // instead of the regular-key flow this screen cannot use.
+    // `/byok` is Management-key-only, so the gate's Connect button must say so: Connect reads
+    // `intent` to lead with the Management-key entry instead of the regular-key flow.
     const result = await renderScreen(<ByokScreen />, { tier: null });
     await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
 
@@ -1165,15 +1131,8 @@ describe('web refresh on the scroll={false} branch (item 18)', () => {
 });
 
 describe('row memoization', () => {
-  // `CredentialRow` is memoized on the promise that opening the create sheet
-  // or another row's toggle settling does not re-render every card. The
-  // callbacks it receives used to depend on the whole mutation result
-  // objects — fresh identities every render — so the memo never bailed and
-  // the whole visible window re-rendered behind the sheet animation.
-  //
-  // The pin is the other row's Disable button host press closure: it is
-  // recreated iff that row's Button re-renders, so identity across the
-  // action is "the row did not render".
+  // `CredentialRow` is memoized on the promise that opening the create sheet or another row's
+  // toggle settling does not re-render every card.
 
   async function renderTwoRows() {
     givenApi({
@@ -1182,8 +1141,8 @@ describe('row memoization', () => {
       updateByokCredential: { ...OPENAI, disabled: true },
     });
     const result = await renderScreen(<ByokScreen />);
-    // Wait for the provider catalogue to land (titles resolve from slugs) so
-    // the captured row is past its last legitimate re-render.
+    // Wait for the provider catalogue to land (titles resolve from slugs) so the captured row is
+    // past its last legitimate re-render.
     await waitFor(() => expect(result.getByLabelText(/Disable CI runner, Anthropic/)).toBeTruthy());
     return result;
   }
@@ -1203,9 +1162,8 @@ describe('row memoization', () => {
     const disableBefore = result.getByLabelText(/Disable CI runner, Anthropic/).props.onPress;
 
     await fireEvent.press(result.getByLabelText(/Disable Work laptop/));
-    // The toggle runs its whole optimistic-flip/settle cycle behind the
-    // two pending flips; the settled cache write leaves the toggled row
-    // reading "Enable" while the untouched row still reads "Disable".
+    // The toggle runs its whole optimistic-flip/settle cycle behind the two pending flips; the
+    // settled cache write leaves the toggled row reading "Enable" while the untouched.
     await waitFor(() => expect(mockedOpenrouter.updateByokCredential).toHaveBeenCalled());
     await waitFor(() => expect(result.getByLabelText(/^Enable Work laptop/)).toBeTruthy());
     expect(result.getAllByLabelText(/^Disable /)).toHaveLength(1);
@@ -1287,10 +1245,8 @@ describe('a pasted secret leaves the clipboard on submit (#30)', () => {
 
 describe('epoch remount isolation (#31)', () => {
   it('drops loaded-extra pages when the credential epoch changes', async () => {
-    // Ported from the guardrails twin: pages appended by Load more live in
-    // screen state, which the in-flight epoch guard cannot reach — only
-    // the epoch-keyed remount drops them. Without it, account A's pages
-    // render under account B.
+    // Ported from the guardrails twin: pages appended by Load more live in screen state, which the
+    // in-flight epoch guard cannot reach — only the epoch-keyed remount drops them.
     (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
       async (params?: { offset?: number }) =>
         params?.offset ? { data: [ANTHROPIC], totalCount: 2 } : { data: [OPENAI], totalCount: 2 }
@@ -1386,8 +1342,8 @@ describe('a failed pull-to-refresh keeps loaded pages (#23)', () => {
       refreshControl.props.onRefresh();
     });
 
-    // The refetch failed, so the already-loaded second page survives
-    // instead of collapsing back to a lone first page.
+    // The refetch failed, so the already-loaded second page survives instead of collapsing back to
+    // a lone first page.
     await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
     expect(result.getByText('Work laptop')).toBeTruthy();
   });
@@ -1410,12 +1366,12 @@ describe('an extra-page toggle failure reconciles instead of asserting (#6)', ()
     );
     await fireEvent.press(result.getAllByText('Disable')[1] as never);
 
-    // Row-gone pinned copy (#10): no previous state is on screen to point
-    // at — the credential was dropped with the extras.
+    // Row-gone pinned copy: no previous state is on screen to point at — the credential was dropped
+    // with the extras.
     await waitFor(() => expect(result.getByText(/no longer shown/)).toBeTruthy());
     expect(result.queryByText(/still shows the previous state/)).toBeNull();
-    // The extra row is dropped so it converges via refetch/Load more,
-    // rather than holding a locally-rolled-back state as truth.
+    // The extra row is dropped so it converges via refetch/Load more, rather than holding a
+    // locally-rolled-back state as truth.
     await waitFor(() => expect(result.queryByText('CI runner')).toBeNull());
     expect(result.getByLabelText('Retry')).toBeTruthy();
   });
@@ -1438,8 +1394,8 @@ describe('an extra-page toggle failure reconciles instead of asserting (#6)', ()
     await waitFor(() => expect(result.queryByText('CI runner')).toBeNull());
     expect(result.getByText(/no longer shown/)).toBeTruthy();
 
-    // Retry now succeeds: the restore walk re-fetches the extra page, the
-    // row reappears, and the replayed toggle leaves it reading Enable.
+    // Retry now succeeds: the restore walk re-fetches the extra page, the row reappears, and the
+    // replayed toggle leaves it reading Enable.
     (mockedOpenrouter.updateByokCredential as jest.Mock).mockResolvedValue({
       ...ANTHROPIC,
       disabled: true,
@@ -1454,27 +1410,6 @@ describe('production-pass pins', () => {
   const STRONG_BORDERS = ['#2A3336', '#C9C9CE'];
   const SELECTED_FILLS = ['#1C2A0B', '#EEF3DB'];
 
-  function flattenedStyle(nodeStyle: unknown, state: object = { pressed: false }): object {
-    const resolved =
-      typeof nodeStyle === 'function' ? (nodeStyle as (s: object) => unknown)(state) : nodeStyle;
-    return StyleSheet.flatten((resolved ?? {}) as never) as Record<string, unknown>;
-  }
-
-  function walkStyles(root: unknown): Record<string, unknown>[] {
-    const out: Record<string, unknown>[] = [];
-    walk(root, (node) => {
-      const style = (node.props as { style?: unknown } | undefined)?.style;
-      if (style) {
-        try {
-          out.push(flattenedStyle(style) as Record<string, unknown>);
-        } catch {
-          // Style functions needing richer state are skipped.
-        }
-      }
-    });
-    return out;
-  }
-
   it('keeps sheet action bases at the Keys widths so 360dp stays one line (#0)', async () => {
     givenApi({
       fetchByokCredentials: { data: [OPENAI], totalCount: 1 },
@@ -1483,12 +1418,8 @@ describe('production-pass pins', () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
     await openCreateForm(result);
-    // Scoped to the two sheet actions themselves: each Button's `style`
-    // (the `flexBasis`) lands on its scaling wrapper — the box the parent
-    // lays out — reached by climbing from the labelled host Pressable.
-    // The old whole-tree walk passed on any unrelated node's 112/168
-    // anywhere in the tree, and its `toMatchObject({})` Cancel matcher
-    // matched every object, so a regressed sheet basis shipped green.
+    // Scoped to the two sheet actions themselves: each Button's `style` (the `flexBasis`) lands on
+    // its scaling wrapper — the box the parent lays out — reached by climbing from.
     const flexBasisOf = (label: string): unknown => {
       let node: unknown = result.getByLabelText(label);
       while (node && typeof node === 'object') {
@@ -1686,7 +1617,7 @@ describe('production-pass pins', () => {
     await waitFor(() => expect(result.getByText('Alpha workspace')).toBeTruthy());
     await fireEvent.press(result.getByText('Alpha workspace'));
     await waitFor(() => expect(result.getByText('Selected')).toBeTruthy());
-    // Selected workspace row carries the selected fill (#5).
+    // Selected workspace row carries the selected fill.
     const radio = result
       .getAllByRole('radio')
       .find(
@@ -1737,11 +1668,8 @@ describe('production-pass pins', () => {
         disabled: true,
       })
     );
-    // While the mutation is in flight the row is functionally disabled
-    // (the radio announces it) and must now read disabled too: disabled-tone
-    // title/value and no selected wash, instead of staying full-strength
-    // and tappable-looking. The tones are visual only — the inner row
-    // carries no `disabled`, so no second accessibility stop appears.
+    // While the mutation is in flight the row is functionally disabled (the radio announces it) and
+    // must now read disabled too: disabled-tone title/value and no selected wash.
     const DISABLED_TEXT = ['#636F70', '#83838B'];
     const titleStyle = flattenedStyle(
       (result.getByText('Alpha workspace').props as { style?: unknown }).style
@@ -1827,8 +1755,8 @@ describe('production-pass pins', () => {
     await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
     expect(result.queryByText(/some rows loaded earlier/)).toBeNull();
 
-    // Let the extras clock tick behind, then refetch page 1 alone (the
-    // foreground-refetch shape that used to advance the stamp over extras).
+    // Let the extras clock tick behind, then refetch page 1 alone (the foreground-refetch shape
+    // that used to advance the stamp over extras).
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 30));
     });
@@ -1906,8 +1834,8 @@ describe('production-pass pins', () => {
     await openCreateForm(result);
     await fireEvent.press(result.getByLabelText('Workspace'));
     await waitFor(() => expect(result.getByText('Workspace 1')).toBeTruthy());
-    // Only the first page-size slice mounts; the rest sit behind Show more
-    // instead of remounting every row per form keystroke.
+    // Only the first page-size slice mounts; the rest sit behind Show more instead of remounting
+    // every row per form keystroke.
     expect(result.getByText('Workspace 20')).toBeTruthy();
     expect(result.queryByText('Workspace 21')).toBeNull();
     expect(result.queryByText('Workspace 25')).toBeNull();
@@ -1934,8 +1862,8 @@ describe('production-pass pins', () => {
     await fireEvent.press(result.getByLabelText('Workspace'));
     await waitFor(() => expect(result.getByText('Workspace 1')).toBeTruthy());
 
-    // Page 20 → 40 → 60 → 80 → 100 (the cap): the mount count never exceeds
-    // the window, and the remainder is named instead of paged further.
+    // Page 20 → 40 → 60 → 80 → 100 (the cap): the mount count never exceeds the window, and the
+    // remainder is named instead of paged further.
     for (let page = 0; page < 4; page += 1) {
       await fireEvent.press(result.getByText(/Show more workspaces/));
     }
@@ -1944,9 +1872,8 @@ describe('production-pass pins', () => {
     expect(result.queryByText(/Show more workspaces/)).toBeNull();
     expect(result.getByText('30 more — refine search.')).toBeTruthy();
 
-    // The caption is now followable (#3): a real workspace search filters
-    // the full roster before slicing, so row 101 is reachable and pickable
-    // (and announces checked on Android via `checked:selected`, #14).
+    // The caption is now followable: a real workspace search filters the full roster before
+    // slicing, so row 101 is reachable and pickable (and announces checked on Android via.
     await fireEvent.changeText(result.getByLabelText('Search workspaces'), 'Workspace 101');
     await waitFor(() => expect(result.getByText('Workspace 101')).toBeTruthy());
     await fireEvent.press(result.getByText('Workspace 101'));
@@ -2005,8 +1932,8 @@ describe('production-pass pins', () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText(/OpenAI · sk-/)).toBeTruthy());
 
-    // Fail every cached read's refetch: credentials, workspace names and
-    // provider names each keep their cached data and raise one notice.
+    // Fail every cached read's refetch: credentials, workspace names and provider names each keep
+    // their cached data and raise one notice.
     const failure = new ApiError({
       kind: 'server',
       message: 'OpenRouter returned a server error.',
@@ -2021,19 +1948,16 @@ describe('production-pass pins', () => {
       await client?.refetchQueries({ queryKey: ['providers', 'public'], exact: true });
     });
 
-    // One "Retry" per read, but rotor/buttons lists must never present
-    // three identical buttons that re-run three different reads.
+    // One "Retry" per read, but rotor/buttons lists must never present three identical buttons that
+    // re-run three different reads.
     await waitFor(() => expect(result.getByLabelText('Retry credentials')).toBeTruthy());
     expect(result.getByLabelText('Retry workspace names')).toBeTruthy();
     expect(result.getByLabelText('Retry provider names')).toBeTruthy();
     // Cached content survives all three failures.
     expect(result.getByText(/OpenAI · sk-/)).toBeTruthy();
 
-    // Each retry is wired to its own read (#22): pressing it gains exactly
-    // that fetcher a call and leaves its siblings untouched. Counts are
-    // reset immediately before each press so the deliberate refetch
-    // failures above (which raised the notices) do not pollute the check.
-    // The mocks still reject, so each notice survives to be pressed again.
+    // Each retry is wired to its own read: pressing it gains exactly that fetcher a call and leaves
+    // its siblings untouched.
     const fetchers = {
       'Retry credentials': mockedOpenrouter.fetchByokCredentials as jest.Mock,
       'Retry workspace names': mockedOpenrouter.fetchWorkspaces as jest.Mock,
@@ -2217,14 +2141,8 @@ describe('web announcements and paused retries', () => {
     });
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
-    // Strict `aria-checked` reads only (#21): the old helper fell back to
-    // `accessibilityState.selected` (FilterPill sets no `checked`), so
-    // dropping the hand-wired web spread — which RNW needs because it drops
-    // `accessibilityState` from the DOM — kept this green. This renderer
-    // strips `aria-*` before the host node, so read the prop where the
-    // spread actually lands: the composite Pressable's props, reached by
-    // walking the fiber chain (the `Button.test.tsx` flatPressableStyle
-    // pattern). The assertions below require the literal true/false prop.
+    // This renderer strips `aria-*` before the host node, so read the prop where the spread
+    // actually lands: the composite Pressable's props, reached by walking the fiber chain.
     const all = result.getByRole('radio', { name: 'All providers, 2 credentials' });
     const openai = result.getByRole('radio', { name: 'OpenAI, 1 credential' });
     const ariaChecked = (node: { props: Record<string, unknown> }): unknown => {
@@ -2266,11 +2184,8 @@ describe('web announcements and paused retries', () => {
 
   it('routes confirmations through the shared web announcer only (#17)', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    // The shared `announce()` owns the web singleton region and never calls
-    // `announceForAccessibility` on web — so a screen-local region (the old
-    // `byok-live-region`, mounted twice) would double/triple-speak. Pin:
-    // no local live region is mounted, and the native announcer is not
-    // called for the confirmation on web.
+    // Pin: no local live region is mounted, and the native announcer is not called for the
+    // confirmation on web.
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -2304,8 +2219,8 @@ describe('web announcements and paused retries', () => {
     onlineManager.setOnline(false);
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
-    // Paused contract: retry disabled, no in-flight spinner (`busy` false)
-    // — spinning forever in airplane mode read as "progressing" (#16).
+    // Paused contract: retry disabled, no in-flight spinner (`busy` false) — spinning forever in
+    // airplane mode read as "progressing".
     await waitFor(() =>
       expect(result.getByLabelText('Try again').props.accessibilityState).toMatchObject({
         disabled: true,
@@ -2328,32 +2243,6 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     sort_order: 3,
   };
 
-  function flatStyle(nodeStyle: unknown, state: object = { pressed: false }): object {
-    const resolved =
-      typeof nodeStyle === 'function' ? (nodeStyle as (s: object) => unknown)(state) : nodeStyle;
-    return StyleSheet.flatten((resolved ?? {}) as never) as Record<string, unknown>;
-  }
-
-  function allStyles(root: unknown): Record<string, unknown>[] {
-    const out: Record<string, unknown>[] = [];
-    walk(root, (node) => {
-      const style = (node.props as { style?: unknown } | undefined)?.style;
-      if (style) {
-        try {
-          out.push(
-            flatStyle(style, { pressed: false, hovered: false, focused: false }) as Record<
-              string,
-              unknown
-            >
-          );
-        } catch {
-          // Style functions needing richer state are skipped.
-        }
-      }
-    });
-    return out;
-  }
-
   it('keeps the allowed-models expander outside the accessible identity node at 44pt (#0)', async () => {
     givenApi({
       fetchByokCredentials: {
@@ -2365,10 +2254,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     await waitFor(() => expect(result.getByText('+2 more')).toBeTruthy());
 
     const expander = result.getByLabelText('Show all 4 allowed models');
-    // No ancestor may be the grouped identity node (the one whose label
-    // carries the full allowed-models list): inside it the expander
-    // collapses into the parent stop on iOS. Start at the parent — the
-    // expander's own host is legitimately `accessible`.
+    // No ancestor may be the grouped identity node (the one whose label carries the full
+    // allowed-models list): inside it the expander collapses into the parent stop on iOS.
     let insideIdentityNode = false;
     let cursor: unknown = (expander as { parent?: unknown }).parent;
     while (cursor && typeof cursor === 'object') {
@@ -2382,11 +2269,10 @@ describe('gauntlet round 7 pins (fix-3)', () => {
       cursor = (cursor as { parent?: unknown }).parent;
     }
     expect(insideIdentityNode).toBe(false);
-    // 44pt box (the host style is already resolved by Pressable, so the
-    // pressed/hover/focus branches are pinned by the FilterPill-parity
-    // callback in code, not observable post-resolve here).
+    // 44pt box (the host style is already resolved by Pressable, so the pressed/hover/focus
+    // branches are pinned by the FilterPill-parity callback in code, not observable.
     expect(
-      flatStyle(expander.props.style, { pressed: false, hovered: false, focused: false })
+      flattenedStyle(expander.props.style, { pressed: false, hovered: false, focused: false })
     ).toMatchObject({ minHeight: 44 });
     // Behaviour is unchanged: expanding still reveals the full list.
     await fireEvent.press(expander);
@@ -2404,12 +2290,12 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     await fireEvent.press(result.getByText('Add a credential'));
     await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
     // Provider picker Surface clips row fills to its rounded corners.
-    expect(allStyles(result.root).some((style) => style.overflow === 'hidden')).toBe(true);
+    expect(walkStyles(result.root).some((style) => style.overflow === 'hidden')).toBe(true);
 
     await fireEvent.press(result.getByText('OpenAI'));
     await waitFor(() => expect(result.getByTestId('byok-secret')).toBeTruthy());
     const providerButton = result.getByLabelText(/Tap to change/);
-    const buttonStyle = flatStyle(providerButton.props.style, {
+    const buttonStyle = flattenedStyle(providerButton.props.style, {
       pressed: false,
       hovered: false,
       focused: false,
@@ -2417,8 +2303,6 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     expect(STRONG_BORDERS).toContain(buttonStyle.borderColor);
 
     // BYOK-only detail is about THIS credential's requests, not the provider.
-    // (The visible detail sits in an accessibility-hidden container, so pin
-    // it via the switch's merged label — label + detail.)
     expect(
       result.getByLabelText(/BYOK only, Requests routed to this credential must be backed by/)
     ).toBeTruthy();
@@ -2428,7 +2312,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     await waitFor(() => expect(result.getByLabelText('Workspace')).toBeTruthy());
     await fireEvent.press(result.getByLabelText('Workspace'));
     await waitFor(() => expect(result.getByText('Alpha workspace')).toBeTruthy());
-    expect(allStyles(result.root).some((style) => style.overflow === 'hidden')).toBe(true);
+    expect(walkStyles(result.root).some((style) => style.overflow === 'hidden')).toBe(true);
   });
 
   it('reserves the workspace trailing slot and mounts no duplicate inner stop (#4/#18)', async () => {
@@ -2444,8 +2328,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     await fireEvent.press(result.getByLabelText('Workspace'));
     await waitFor(() => expect(result.getByText('Beta workspace')).toBeTruthy());
 
-    // Every unselected row carries the reserved 16pt trailing placeholder
-    // in its subtree, so selecting a row cannot reflow title/value sideways.
+    // Every unselected row carries the reserved 16pt trailing placeholder in its subtree, so
+    // selecting a row cannot reflow title/value sideways.
     for (const label of ['Alpha workspace, alpha', 'Beta workspace, beta'] as const) {
       const radio = result.getByLabelText(label);
       let hasReservedSlot = false;
@@ -2464,7 +2348,7 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     const radioNames = result
       .getAllByRole('radio')
       .map((node) => (node.props as { accessibilityLabel?: string }).accessibilityLabel);
-    // Same-named workspaces stay distinguishable to SR by slug (#12).
+    // Same-named workspaces stay distinguishable to SR by slug.
     expect(radioNames).toContain('Alpha workspace, alpha');
     expect(radioNames).toContain('Beta workspace, beta');
   });
@@ -2521,8 +2405,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     await waitFor(() => expect(result.getByText('CI runner')).toBeTruthy());
 
     await fireEvent.press(result.getAllByText('Disable')[1] as never);
-    // The authoritative record (new name included) replaces the optimistic
-    // guess; the row now reads Enable instead of Disable.
+    // The authoritative record (new name included) replaces the optimistic guess; the row now reads
+    // Enable instead of Disable.
     await waitFor(() => expect(result.getByText('Server renamed')).toBeTruthy());
     expect(result.queryByText('CI runner')).toBeNull();
     expect(result.getAllByText('Enable')).toHaveLength(1);
@@ -2540,10 +2424,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     const secondKey = 'sk-bbbb-secret-2222';
     expect(secondKey).toHaveLength(firstKey.length);
     await typeSecret(result, firstKey);
-    // Select-all + paste the corrected key: equal length, delta 0 — the old
-    // growth->1 registration test missed exactly this replacement. A real
-    // paste means the clipboard holds the new value at paste time (#17):
-    // the sheet confirms the genuine re-paste against the clipboard async.
+    // A real paste means the clipboard holds the new value at paste time: the sheet confirms the
+    // genuine re-paste against the clipboard async.
     clipboardMock.getStringAsync.mockImplementation(async () => secondKey);
     await fireEvent.changeText(result.getByTestId('byok-secret'), secondKey);
     await act(async () => {
@@ -2564,9 +2446,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
         if (refreshPhase)
           return new Promise((_, reject) => {
             rejectRefreshFetch = reject;
-            // A real fetch honours the abort signal — the toggle's
-            // `cancelQueries` aborts the in-flight refetch before its
-            // optimistic write, which is the ordering the fix relies on.
+            // A real fetch honours the abort signal — the toggle's `cancelQueries` aborts the
+            // in-flight refetch before its optimistic write, which is the ordering the fix relies
             signal?.addEventListener?.('abort', () => reject(new Error('aborted')));
           });
         return { data: [OPENAI], totalCount: 2 };
@@ -2589,9 +2470,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
     await act(async () => {
       refreshControl().props.onRefresh();
     });
-    // Toggle the first-page row while the refresh fetch is still in flight:
-    // the mutation writes the list cache (advancing its clock) — the old
-    // succeeded test read that as "refresh landed".
+    // Toggle the first-page row while the refresh fetch is still in flight: the mutation writes the
+    // list cache (advancing its clock) — the old succeeded test read that as.
     await fireEvent.press(result.getAllByText('Disable')[0] as never);
     await waitFor(() => expect(result.getAllByText('Enable')).toHaveLength(1));
 
@@ -2601,8 +2481,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
       );
     });
     await waitFor(() => expect(refreshControl().props.refreshing).toBe(false));
-    // The refetch itself failed, so the snapshot must be restored despite
-    // the mutation's cache write.
+    // The refetch itself failed, so the snapshot must be restored despite the mutation's cache
+    // write.
     expect(result.getByText('CI runner')).toBeTruthy();
     expect(result.getByText('Work laptop')).toBeTruthy();
   });
@@ -2629,8 +2509,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
       await waitFor(() => expect(result.queryByText('CI runner')).toBeNull());
       expect(result.getByText(/no longer shown/)).toBeTruthy();
 
-      // The restore walk now fails mid-flight (deferred so the disabled
-      // state can be observed before rejecting).
+      // The restore walk now fails mid-flight (deferred so the disabled state can be observed
+      // before rejecting).
       let rejectWalk: (error: unknown) => void = () => {};
       (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(
         async (params?: { offset?: number }) => {
@@ -2653,8 +2533,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
           new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
         );
       });
-      // Reload failure announced; the not-found outcome is NOT claimed and
-      // the pinned Retry survives, re-enabled for another attempt.
+      // Reload failure announced; the not-found outcome is NOT claimed and the pinned Retry
+      // survives, re-enabled for another attempt.
       await waitFor(() =>
         expect(spy).toHaveBeenCalledWith(expect.stringContaining("Couldn't reload that credential"))
       );
@@ -2727,8 +2607,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
       await fireEvent.press(result.getByText('Anthropic · 1'));
       await waitFor(() => expect(result.queryByText('Work laptop')).toBeNull());
 
-      // The filtered provider vanishes elsewhere; OpenAI + Google remain, so
-      // the pill row (and its All pill) stays mounted with nothing visible.
+      // The filtered provider vanishes elsewhere; OpenAI + Google remain, so the pill row (and its
+      // All pill) stays mounted with nothing visible.
       (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockResolvedValue({
         data: [OPENAI, GOOGLE],
         totalCount: 2,
@@ -2737,10 +2617,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
       await act(async () => {
         await client?.refetchQueries({ queryKey: ['byok', 'management', 1], exact: true });
       });
-      // The orphaned filter clears itself (#10): the selected provider is
-      // gone, so the list returns to unfiltered with the landing
-      // announcement and focus on the always-mounted All pill — there is
-      // no filtered-empty state left for a manual Clear filter to rescue.
+      // The orphaned filter clears itself: the selected provider is gone, so the list returns to
+      // unfiltered with the landing announcement and focus on the always-mounted All.
       announceSpy.mockClear();
       focusSpy.mockClear();
       await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
@@ -2776,10 +2654,8 @@ describe('gauntlet round 7 pins (fix-3)', () => {
       await act(async () => {
         await client?.refetchQueries({ queryKey: ['byok', 'management', 1], exact: true });
       });
-      // Only one provider remains, so the rail unmounts and the landing is
-      // not armed (#10): the orphaned filter clears, the unfiltered list
-      // returns, and no stale "0 shown" announcement (in either grammar)
-      // fires for a filter that no longer exists.
+      // Only one provider remains, so the rail unmounts and the landing is not armed: the orphaned
+      // filter clears, the unfiltered list returns, and no stale "0 shown".
       await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
       expect(spy).not.toHaveBeenCalledWith('0 of 1 credentials shown');
       expect(spy).not.toHaveBeenCalledWith('0 of 1 credential shown');
@@ -2814,9 +2690,8 @@ describe('gauntlet round 8 pins (fix-1)', () => {
   it('suppresses the intro notice when the loaded list is empty (#0)', async () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('No provider credentials')).toBeTruthy());
-    // The educational block sits above the FlatList empty slot; with
-    // nothing visible it burying the recovery CTA below the fold was the
-    // defect — the empty state itself stays.
+    // The educational block sits above the FlatList empty slot; with nothing visible it burying the
+    // recovery CTA below the fold was the defect — the empty state itself stays.
     expect(result.queryByText('Your provider keys, held by OpenRouter')).toBeNull();
     expect(result.queryByText(/Providers include OpenAI, Anthropic and Google/)).toBeNull();
   });
@@ -2831,8 +2706,8 @@ describe('gauntlet round 8 pins (fix-1)', () => {
         result.getByText('No allowlists — currently disabled, so no key can use it until enabled')
       ).toBeTruthy()
     );
-    // The aggregate header warning must not claim the disabled credential
-    // "can be spent by any key"; it qualifies the disabled state instead.
+    // The aggregate header warning must not claim the disabled credential "can be spent by any
+    // key"; it qualifies the disabled state instead.
     expect(result.queryByText(/can be spent by any key/)).toBeNull();
     expect(result.getByText(/currently disabled, so no key can spend/)).toBeTruthy();
   });
@@ -2917,8 +2792,8 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    // Correct one character by typing: the field now holds the corrected
-    // value, but the system clipboard still holds the first paste.
+    // Correct one character by typing: the field now holds the corrected value, but the system
+    // clipboard still holds the first paste.
     await fireEvent.changeText(result.getByTestId('byok-secret'), 'sk-firstpastf');
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -2961,12 +2836,11 @@ describe('gauntlet round 8 pins (fix-1)', () => {
     const result = await renderScreen(<ByokScreen />);
     await openCreateForm(result);
     await typeSecret(result);
-    // Dispatch the press without awaiting the handler's async tail (the
-    // connect suite's deferred-engage pattern): fireEvent returns after
-    // dispatch while toggleReveal still awaits the engage.
+    // Dispatch the press without awaiting the handler's async tail (the connect suite's
+    // deferred-engage pattern): fireEvent returns after dispatch while toggleReveal still.
     await fireEvent.press(result.getByLabelText('Show the provider key'));
-    // Typing during the engage masks + releases — the exact signal the
-    // catch branch must respect instead of flipping reveal back on.
+    // Typing during the engage masks + releases — the exact signal the catch branch must respect
+    // instead of flipping reveal back on.
     await fireEvent.changeText(result.getByTestId('byok-secret'), 'sk-proj-test2');
     await act(async () => {
       rejectPrevent(new Error('unavailable'));
@@ -3120,14 +2994,6 @@ describe('gauntlet round 9 pins (fix-0)', () => {
   const flat = (style: unknown): Record<string, unknown> =>
     (StyleSheet.flatten(style as never) ?? {}) as Record<string, unknown>;
 
-  function refreshControlOf(result: ScreenResult) {
-    return (
-      result.getByTestId('byok-list').props as {
-        refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
-      }
-    ).refreshControl;
-  }
-
   it('gates the ordering heading and footnote on a list existing (#1)', async () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('No provider credentials')).toBeTruthy());
@@ -3188,7 +3054,7 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     const labels = result.getAllByRole('radio').map((r) => r.props.accessibilityLabel);
     expect(labels).toContain('All providers, 2 credentials shown, of 40 total');
     expect(labels).toContain('OpenAI, 1 credential shown, of 40 total');
-    // TalkBack checked state rides alongside selected (#14).
+    // TalkBack checked state rides alongside selected.
     const all = result.getByRole('radio', {
       name: 'All providers, 2 credentials shown, of 40 total',
     });
@@ -3196,8 +3062,8 @@ describe('gauntlet round 9 pins (fix-0)', () => {
   });
 
   it('caps the provider picker at 100 rows and names the remainder (#7)', async () => {
-    // Zero-padded names: the picker sorts by display name, so unpadded
-    // numbers would interleave ("Provider 101" beside "Provider 10").
+    // Zero-padded names: the picker sorts by display name, so unpadded numbers would interleave
+    // ("Provider 101" beside "Provider 10").
     const catalogue = Array.from({ length: 130 }, (_, index) => ({
       slug: `p${String(index + 1).padStart(3, '0')}`,
       name: `Provider ${String(index + 1).padStart(3, '0')}`,
@@ -3237,8 +3103,8 @@ describe('gauntlet round 9 pins (fix-0)', () => {
       refreshControlOf(result)?.props.onRefresh?.();
     });
     await waitFor(() => expect(refreshControlOf(result)?.props.refreshing).toBe(false));
-    // Both secondaries were fetched seconds ago — inside their staleTime,
-    // so the pull re-reads only the headline credentials.
+    // Both secondaries were fetched seconds ago — inside their staleTime, so the pull re-reads only
+    // the headline credentials.
     expect(mockedOpenrouter.fetchProviders).not.toHaveBeenCalled();
     expect(mockedOpenrouter.fetchWorkspaces).not.toHaveBeenCalled();
   });
@@ -3273,8 +3139,8 @@ describe('gauntlet round 9 pins (fix-0)', () => {
       resolveRefresh({ data: [OPENAI], totalCount: 2 });
     });
     await waitFor(() => expect(refreshControlOf(result)?.props.refreshing).toBe(false));
-    // The mid-refresh Load more never appended its page past the refresh
-    // drop: no missing-middle gap, no stalled state.
+    // The mid-refresh Load more never appended its page past the refresh drop: no missing-middle
+    // gap, no stalled state.
     expect(result.queryByText('CI runner')).toBeNull();
     expect(result.getByText('Load more credentials')).toBeTruthy();
   });
@@ -3313,8 +3179,8 @@ describe('gauntlet round 9 pins (fix-0)', () => {
       );
       await fireEvent.press(result.getAllByText('Disable')[1] as never);
       await waitFor(() => expect(result.queryByText('CI runner')).toBeNull());
-      // The server ignores offset and reports no total: every walk page is
-      // the already-known first page. The walk must stop, not loop.
+      // The server ignores offset and reports no total: every walk page is the already-known first
+      // page.
       (mockedOpenrouter.fetchByokCredentials as jest.Mock).mockImplementation(async () => ({
         data: [{ ...OPENAI }],
         totalCount: null,
@@ -3457,8 +3323,8 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     const result = await renderScreen(<ByokScreen />);
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
     await openCreateForm(result);
-    // A typed prefix, then a pasted segment: the field value is the
-    // concatenation, but the clipboard holds only the segment.
+    // A typed prefix, then a pasted segment: the field value is the concatenation, but the
+    // clipboard holds only the segment.
     clipboardMock.getStringAsync.mockImplementation(async () => 'sk-secretsegment');
     await fireEvent.changeText(result.getByTestId('byok-secret'), 'prefix-');
     await fireEvent.changeText(result.getByTestId('byok-secret'), 'prefix-sk-secretsegment');
@@ -3470,8 +3336,8 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     clipboardMock.setStringAsync.mockClear();
     await fireEvent.press(result.getByLabelText('Add credential'));
     await waitFor(() => expect(result.queryByTestId('byok-secret')).toBeNull());
-    // Cleared via the first-pasted (actual clipboard) value, not the
-    // submitted concatenation the clipboard never held.
+    // Cleared via the first-pasted (actual clipboard) value, not the submitted concatenation the
+    // clipboard never held.
     expect(clipboardMock.setStringAsync).toHaveBeenCalledWith('');
   });
 
@@ -3486,9 +3352,8 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     const blob = `sk-${'x'.repeat(9000)}`;
     clipboardMock.getStringAsync.mockImplementation(async () => blob);
     await fireEvent.changeText(result.getByTestId('byok-secret'), blob);
-    // Let the async paste confirmation land, then discard the form: the
-    // clear must recognize the full clipboard blob (field holds only its
-    // 8192-char prefix) and blank it.
+    // Let the async paste confirmation land, then discard the form: the clear must recognize the
+    // full clipboard blob (field holds only its 8192-char prefix) and blank it.
     await act(async () => {
       await Promise.resolve();
     });
@@ -3509,8 +3374,8 @@ describe('gauntlet round 9 pins (fix-0)', () => {
     await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
     await fireEvent.press(result.getByText('Add a credential'));
     await waitFor(() => expect(result.getByText('Choose a provider')).toBeTruthy());
-    // The static chevron's stroke path is in the mounted tree (a SymbolView
-    // font-load glyph would render no such path).
+    // The static chevron's stroke path is in the mounted tree (a SymbolView font-load glyph would
+    // render no such path).
     let chevrons = 0;
     walk(result.root, (node) => {
       if (node.props?.d === 'M9 4.5L16.5 12L9 19.5') chevrons += 1;
@@ -3545,8 +3410,8 @@ describe('gauntlet round 9 pins (fix-0)', () => {
       refreshControlOf(result)?.props.onRefresh?.();
     });
     await waitFor(() => expect(refreshControlOf(result)?.props.refreshing).toBe(false));
-    // While the wait runs the retry's name spells it ("…try again in …")
-    // and it is disabled — the `disabledUntil` wiring on the notice.
+    // While the wait runs the retry's name spells it ("…try again in …") and it is disabled — the
+    // `disabledUntil` wiring on the notice.
     await waitFor(() => expect(result.getByLabelText(/Retry credentials/)).toBeTruthy());
     expect(result.getByLabelText(/Retry credentials/).props.accessibilityState).toMatchObject({
       disabled: true,

@@ -1,19 +1,8 @@
 /**
- * Pull-to-refresh on an Android tab — RefreshControl presence, under a
- * `Platform.OS === 'android'` boot (same `jest.doMock` fake as the tabs and
- * connect suites in this folder: the screen module binds the android
- * `Platform` at load, and the shared module is mutated for the render so
- * the already-cached `Screen` chrome reads android too).
- *
- * The Models tab is the interesting case because it owns its list: the
- * screen renders `scroll={false}` (so `Screen` attaches no refresh control
- * of its own) and puts a `RefreshControl` on its `FlatList` directly. On
- * Android that control is the pull gesture — there is no web ghost Refresh
- * button to fall back on — and invoking it must refetch the catalog. The
- * pinned-controls block also pins the android inset contract: inside
- * native tabs Android pads the content top itself (`edgeTop - top === 0`),
- * so the block owes only its own breathing step, unlike iOS where the full
- * status-bar inset lands there.
+ * Pull-to-refresh on an Android tab, under a `Platform.OS === 'android'`
+ * boot: the Models tab owns its list (`scroll={false}`), so it puts a
+ * `RefreshControl` on its `FlatList` directly — on Android that control
+ * is the pull gesture, with no web ghost Refresh button to fall back on.
  */
 
 import React from 'react';
@@ -22,10 +11,8 @@ import { Platform, RefreshControl, StyleSheet } from 'react-native';
 import { ScreenChromeProvider } from '../../components/ui';
 import { givenApi, mockedOpenrouter, renderScreen, resetApi, waitFor } from '../../testing/screen';
 
-/**
- * Android react-native, registered before the models screen is required
- * below (Object.create(actual) fake — see the tabs suite in this folder).
- */
+// Android react-native, registered before the models screen is required
+// below, so the screen's Platform import binds to the android fake.
 jest.doMock('react-native', () => {
   const actual = jest.requireActual<typeof import('react-native')>('react-native');
   const androidPlatform = { ...actual.Platform, OS: 'android' as const };
@@ -34,7 +21,6 @@ jest.doMock('react-native', () => {
   return fake;
 });
 
-// Required (not imported) after the doMock above, so the screen's Platform import binds to the android fake:
 const ModelsScreen = require('../../app/(tabs)/models')
   .default as typeof import('../../app/(tabs)/models').default;
 
@@ -94,14 +80,9 @@ describe('models tab pull-to-refresh on android (platform-android)', () => {
       refreshing?: boolean;
       onRefresh?: () => void;
     }>;
-    // The FlatList element is the memoized `ModelsRefreshControl`
-    // descendant (it reads the Screen-published Retry-After gate from
-    // inside `Screen`, which the screen root cannot); it forwards
-    // refreshing/onRefresh to the platform control it renders. Presence
-    // is the contract: the rendered control IS the platform
-    // RefreshControl (identity, not a lookalike), wired to refetch —
-    // found by walking the list's fiber subtree (RNTL 14 exposes no
-    // by-type query; the colocated models suite uses the same walk).
+    // The rendered control must be the platform RefreshControl itself,
+    // wired to refetch — found by walking the list's fiber subtree
+    // (RNTL 14 exposes no by-type query).
     expect(wrapper).toBeTruthy();
     type FiberLike = {
       type?: unknown;
@@ -145,8 +126,8 @@ describe('models tab pull-to-refresh on android (platform-android)', () => {
     );
     await waitFor(() => expect(result.getByText(/2 models in the catalog/)).toBeTruthy());
 
-    // Android native tabs: edgeTop === top === harness inset (47), so the
-    // pinned block adds only spacing.sm (8) — the iOS branch would be 47 + 8.
+    // Android native tabs pad the content top itself, so the pinned block
+    // adds only spacing.sm (8) — the iOS branch would be 47 + 8.
     const pinned = flatStyleOf(result.getByTestId('models-pinned-controls'));
     expect(pinned.paddingTop).toBe(8);
   });

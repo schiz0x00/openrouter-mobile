@@ -1,16 +1,7 @@
 /**
- * Accessibility regression pins (Wave 5 test closure).
- *
- * These pin the contracts assistive-technology users actually depend on,
- * against the Wave 1–4 primitives, so a later restyle cannot silently drop
- * them: radiogroup/radio semantics, busy/disabled state, a single switch
- * stop, `header` roles on the tab titles, search-result announcements,
- * 44pt effective target heights (and the width floor where a control
- * declares one), and the no-cap meter rendering no track.
- *
- * Pins only — no production behaviour is defined here. Screens are rendered
- * through the shared harness with the API stubbed at the module boundary,
- * exactly as the per-screen suites do.
+ * Accessibility pins: radio/switch semantics, busy/disabled state, `header`
+ * roles, search announcements, 44pt touch targets, and the no-cap meter.
+ * Screens render through the shared harness with the API stubbed.
  */
 
 import { AccessibilityInfo } from 'react-native';
@@ -41,6 +32,36 @@ import {
 const EMPTY_ANALYTICS = {
   data: { data: [], metadata: { query_time_ms: 1, row_count: 0, truncated: false } },
 };
+
+const GPT_4O_MODEL = {
+  id: 'openai/gpt-4o',
+  canonical_slug: 'openai/gpt-4o',
+  name: 'GPT-4o',
+  created: 1_700_000_000,
+  context_length: 128_000,
+  pricing: { prompt: 0.0000025, completion: 0.00001 },
+};
+
+/** Pre-order walk of a rendered tree (instances or `toJSON()` output). */
+function walkTree(node: unknown, visit: (node: unknown) => void): void {
+  if (typeof node === 'string') {
+    visit(node);
+    return;
+  }
+  if (!node || typeof node !== 'object') return;
+  visit(node);
+  const children = (node as { children?: unknown }).children;
+  if (Array.isArray(children)) children.forEach((child) => walkTree(child, visit));
+}
+
+/** Visible text nodes in tree (visual / VoiceOver swipe) order. */
+function textsInOrder(result: Awaited<ReturnType<typeof renderScreen>>): string[] {
+  const texts: string[] = [];
+  walkTree(result.toJSON(), (node) => {
+    if (typeof node === 'string') texts.push(node);
+  });
+  return texts;
+}
 
 const KEY_FIXTURE = {
   label: 'sk-or-v1-test…test',
@@ -141,49 +162,16 @@ describe('tab screen headings', () => {
     await waitFor(() => expect(findHeading(result, 'Settings')).toBeTruthy());
   });
 
-  /** Visible text nodes in tree (visual / VoiceOver swipe) order. */
-  function textsInOrder(result: Awaited<ReturnType<typeof renderScreen>>): string[] {
-    const texts: string[] = [];
-    const walk = (node: unknown): void => {
-      if (typeof node === 'string') {
-        texts.push(node);
-        return;
-      }
-      if (node && typeof node === 'object' && 'children' in node) {
-        const children = (node as { children?: unknown }).children;
-        if (Array.isArray(children)) children.forEach(walk);
-      }
-    };
-    walk(result.toJSON());
-    return texts;
-  }
-
   it('Models leads with its title, ahead of the pinned search controls', async () => {
-    givenApi({
-      fetchModels: [
-        {
-          id: 'openai/gpt-4o',
-          canonical_slug: 'openai/gpt-4o',
-          name: 'GPT-4o',
-          created: 1_700_000_000,
-          context_length: 128_000,
-          pricing: { prompt: 0.0000025, completion: 0.00001 },
-        },
-      ],
-    });
+    givenApi({ fetchModels: [GPT_4O_MODEL] });
     const result = await renderScreen(<ModelsScreen />);
     const heading = await waitFor(() => findHeading(result, 'Models'));
 
-    // Tree order, by instance: the heading instance must precede the search
-    // field instance (whose placeholder is a prop, not a text node).
+    // By instance: the heading must precede the search field (a prop, not text).
     const order: unknown[] = [];
-    const walkInstances = (node: unknown): void => {
-      if (!node || typeof node !== 'object') return;
-      order.push(node);
-      const children = (node as { children?: unknown[] }).children;
-      if (Array.isArray(children)) children.forEach(walkInstances);
-    };
-    walkInstances(result.root);
+    walkTree(result.root, (node) => {
+      if (typeof node !== 'string') order.push(node);
+    });
     expect(order.indexOf(heading)).toBeGreaterThan(-1);
     expect(order.indexOf(heading)).toBeLessThan(order.indexOf(result.getByTestId('models-search')));
   });
@@ -248,14 +236,7 @@ describe('tab screen headings', () => {
 
 describe('search announcements', () => {
   const CATALOG = [
-    {
-      id: 'openai/gpt-4o',
-      canonical_slug: 'openai/gpt-4o',
-      name: 'GPT-4o',
-      created: 1_700_000_000,
-      context_length: 128_000,
-      pricing: { prompt: 0.0000025, completion: 0.00001 },
-    },
+    GPT_4O_MODEL,
     {
       id: 'acme/vision-1',
       canonical_slug: 'acme/vision-1',
@@ -309,25 +290,20 @@ describe('search announcements', () => {
 });
 
 describe('effective touch targets', () => {
-  // Height only, and named so: flattened styles cannot measure the rendered
-  // width of auto-width controls (`Button` sizes to its label, a
-  // `Segmented` option is `flex: 1` of its track), so these assertions prove
-  // a 44pt height floor, not a full 44pt target. Width is pinned only where
-  // a style declares the floor — see `expectDeclaredMinTouchTargetWidth`.
+  // Height only: flattened styles cannot measure auto widths (`Button` sizes
+  // to its label, `Segmented` options are `flex: 1`), so a 44pt height floor
+  // is what is proved; width is pinned only where a style declares it.
   it('primary controls present at least 44pt of height', async () => {
     const buttonResult = await renderScreen(<Button label="Continue" onPress={jest.fn()} />);
     expectMinTouchTargetHeight(buttonResult.getByRole('button', { name: 'Continue' }));
 
-    // The small variant's 36pt box is brought to an effective 44pt by its
-    // hitSlop — the geometry a finger gets, which is what is pinned here.
+    // The small variant's 36pt box reaches an effective 44pt via hitSlop.
     const smallResult = await renderScreen(
       <Button label="Details" onPress={jest.fn()} size="sm" />
     );
     expectMinTouchTargetHeight(smallResult.getByRole('button', { name: 'Details' }));
 
-    // The real multi-option track, not a lone flex:1 option occupying the
-    // whole width: sharing is at least exercised structurally, and every
-    // segment carries the height floor.
+    // The real multi-option track: every segment carries the height floor.
     const segmentedResult = await renderScreen(
       <Segmented
         options={[
@@ -349,9 +325,7 @@ describe('effective touch targets', () => {
   });
 
   it('a control that declares a width floor presents at least 44pt of it', async () => {
-    // `IconButton`'s default size declares `width: 44` — a floor a
-    // flattened style can honestly measure, unlike `Button`'s
-    // label-sized auto width or `Segmented`'s `flex: 1` share.
+    // `IconButton` declares `width: 44`, a floor flattened styles can measure.
     const result = await renderScreen(
       <IconButton label="Close" onPress={jest.fn()} testID="close-button">
         <></>

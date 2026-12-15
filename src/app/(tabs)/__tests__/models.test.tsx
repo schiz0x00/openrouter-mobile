@@ -1,26 +1,6 @@
 /**
- * Models tab — the public catalog.
- *
- * The screen has two "nothing to show" states that read completely differently
- * to a user, and they used to be the same one:
- *
- *   - **Nothing was read.** A failed first request left the header claiming
- *     "0 models in the catalog" directly above the error — a statement about
- *     the catalog made by a request that never came back, and the one number on
- *     the screen a reader would take as fact.
- *   - **A search matched nothing.** The empty state told them to clear the
- *     search, which is a real fix because they did search.
- *
- * An empty *answer* from the route is a third state and gets its own copy
- * rather than borrowing the search wording plus a button that clears a filter
- * nobody applied.
- *
- * The Wave-2 contracts pinned below: whitespace-AND search over name/id/
- * vendor/modalities/parameters, the free-only filter, scroll-to-top on sort
- * and search clear/submit, the unit stated once (not per row), trimmed price
- * formatting, vendor-only subtitles when the context is unknown, one
- * provider-icons subscription for the whole list, and the debounced
- * result-count announcement.
+ * Models tab tests: never-read vs empty-answer vs all-unusable vs no-match
+ * states, search/sort/free filtering, row price labels, refresh, focus, large type.
  */
 
 import { onlineManager } from '@tanstack/react-query';
@@ -37,10 +17,16 @@ import {
 } from 'react-native';
 
 import ModelsScreen, {
+  blendedPerMillion,
+  compareModels,
+  isCatalogModelId,
+  modelDisplayName,
   pillStyle,
   priceColumnWidthForFontScale,
+  pricePerMillion,
   resolveIconsRetryEpoch,
   truncatedSearchEcho,
+  usableCatalogModels,
   vendorOf,
 } from '../models';
 import { ScreenChromeProvider } from '../../../components/ui';
@@ -63,9 +49,7 @@ import {
   waitFor,
 } from '../../../testing/screen';
 
-// Wrap the real hook in a counting mock: the screen must subscribe to the
-// provider icons itself exactly once per render and hand the map to every
-// row, never letting each VendorLogo subscribe on its own (performance#6).
+// Counting mock: the screen must subscribe to provider icons once, not per row.
 // `requireActual` keeps every other query hook (`useModels` included) real.
 jest.mock('../../../hooks/queries', () => {
   const actual = jest.requireActual(
@@ -124,6 +108,25 @@ const TEXT_ONLY = {
 
 const CATALOG = [MODEL, VISION_FREE, VISION_PRO, TEXT_ONLY];
 
+/** Render with the standard catalog and wait for its count line. */
+async function renderCatalog() {
+  givenApi({ fetchModels: CATALOG });
+  const result = await renderScreen(<ModelsScreen />);
+  await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+  return result;
+}
+
+function setWebPlatform(): void {
+  Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+}
+
+function expectTryAgainState(
+  result: Awaited<ReturnType<typeof renderScreen>>,
+  state: { disabled: boolean; busy: boolean }
+): void {
+  expect(result.getByLabelText('Try again').props.accessibilityState).toMatchObject(state);
+}
+
 beforeEach(() => {
   resetApi();
   givenApi({ fetchModels: [] });
@@ -143,17 +146,14 @@ describe('a catalog that was never read', () => {
   });
 
   it('shows no column header above the loading rows', async () => {
-    // While no read has answered (`countLine === null`) the In/Out column
-    // header must not label empty space above the skeletons — it appears
-    // only once there are real rows for it to label (#4 models half).
+    // No column header above the skeletons until a read has answered.
     (mockedOpenrouter.fetchModels as jest.Mock).mockImplementation(() => new Promise(() => {}));
     const result = await renderScreen(<ModelsScreen />);
 
     expect(result.getByText('Loading the public catalog')).toBeTruthy();
     expect(result.queryByText(/Per 1M tokens/)).toBeNull();
     expect(result.getByLabelText('Loading the public catalog')).toBeTruthy();
-    // Every skeleton row reserves the real row's chevron lane (#2), so
-    // the price block does not jump 28dp left when the data lands.
+    // Every skeleton row reserves the real row's chevron lane.
     expect(result.getAllByTestId('skeleton-chevron-placeholder')).toHaveLength(6);
   });
 });
@@ -175,8 +175,7 @@ describe('a catalog that answered with nothing', () => {
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText('The catalog came back empty')).toBeTruthy());
 
-    // A hanging refetch: the button must read as working (busy), not as a
-    // live button a second tap could fire into the in-flight refresh guard.
+    // A hanging refetch: the button must read busy, not as a live button.
     (mockedOpenrouter.fetchModels as jest.Mock).mockImplementation(() => new Promise(() => {}));
     await act(async () => {
       fireEvent.press(result.getByLabelText('Try again'));
@@ -193,20 +192,13 @@ describe('a catalog that answered with nothing', () => {
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText('The catalog came back empty')).toBeTruthy());
 
-    // Offline the refetch pauses (`fetchStatus: 'paused'`, not fetching):
-    // a live-looking button would invite a tap that goes nowhere, so it
-    // disables without a spinner — paused, not busy.
+    // Offline the refetch pauses: disabled without a spinner (paused, not busy).
     onlineManager.setOnline(false);
     try {
       await act(async () => {
         fireEvent.press(result.getByLabelText('Try again'));
       });
-      await waitFor(() =>
-        expect(result.getByLabelText('Try again').props.accessibilityState).toMatchObject({
-          disabled: true,
-          busy: false,
-        })
-      );
+      await waitFor(() => expectTryAgainState(result, { disabled: true, busy: false }));
     } finally {
       onlineManager.setOnline(true);
     }
@@ -218,9 +210,7 @@ describe('a catalog that answered with nothing', () => {
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText('The catalog came back empty')).toBeTruthy());
 
-    // The retained empty answer refetches into a 429 naming a wait:
-    // `handleRefresh` refuses silently for the duration, so the button
-    // must read disabled rather than live-looking-but-dead (#5).
+    // A 429 naming a wait: the button reads disabled, not live-looking-but-dead.
     (mockedOpenrouter.fetchModels as jest.Mock).mockRejectedValue(
       new ApiError({
         kind: 'server',
@@ -231,12 +221,7 @@ describe('a catalog that answered with nothing', () => {
     await act(async () => {
       fireEvent.press(result.getByLabelText('Try again'));
     });
-    await waitFor(() =>
-      expect(result.getByLabelText('Try again').props.accessibilityState).toMatchObject({
-        disabled: true,
-        busy: false,
-      })
-    );
+    await waitFor(() => expectTryAgainState(result, { disabled: true, busy: false }));
     expect(result.getByText('The catalog came back empty')).toBeTruthy();
   });
 });
@@ -251,14 +236,11 @@ describe('a search that matched nothing', () => {
 
     await waitFor(() => expect(result.getByText('No models match “zzz”')).toBeTruthy());
     expect(result.queryByText('The catalog came back empty')).toBeNull();
-    // The suggested capability must be a token the index actually holds:
-    // the image modality indexes as "image", never "vision" (a name
-    // substring only), so advising "vision" sent readers to zero results.
+    // The suggested capability must be an indexed token ("image" modality, not "vision").
     expect(result.getByText(/capability like “image” or “tools”/)).toBeTruthy();
     expect(result.queryByText(/capability like “vision”/)).toBeNull();
 
-    // Clearing the search brings the catalog back rather than leaving the
-    // empty state up: the fix the empty state offers has to work.
+    // Clearing brings the catalog back.
     await fireEvent.press(result.getByText('Clear search and filters'));
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
   });
@@ -266,13 +248,9 @@ describe('a search that matched nothing', () => {
 
 describe('catalog search', () => {
   it('matches every whitespace token (AND), across capability fields', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
-    // "vision" alone is a name substring; "image" exists only in the
-    // modalities and "tools" only in supported_parameters. AND semantics
-    // over all of them leaves exactly the two vision-capable models.
+    // "image"/"tools" exist only in modalities/parameters; AND semantics keep the two.
     await userEvent.type(await result.findByTestId('models-search'), 'image tools');
 
     await waitFor(() => expect(result.getByText('Vision Pro')).toBeTruthy());
@@ -296,9 +274,7 @@ describe('catalog search', () => {
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText(/1 model in the catalog/)).toBeTruthy());
 
-    // The first eight tokens all match this model; the ninth ("zzz")
-    // must exclude it. The old `.slice(0, 8)` dropped the ninth and
-    // showed the model under a count line claiming a full match (#13).
+    // The ninth token ("zzz") must exclude the model, not be silently dropped.
     await userEvent.type(
       await result.findByTestId('models-search'),
       'alpha bravo charlie delta echo foxtrot golf hotel zzz'
@@ -308,9 +284,7 @@ describe('catalog search', () => {
   });
 
   it('survives non-array modalities/parameters from a seed instead of throwing while searching', async () => {
-    // Defence-in-depth: restore revalidation stops these shapes from disk,
-    // but in-memory writers bypass it. Spreading a number used to throw
-    // inside `searchHaystack` on the first keystroke that built the index.
+    // In-memory seeds bypass restore revalidation; spreading a number used to throw here.
     givenApi({
       fetchModels: [
         {
@@ -323,8 +297,7 @@ describe('catalog search', () => {
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText(/1 model in the catalog/)).toBeTruthy());
 
-    // The surviving string entry (`text`, output) still indexes; the
-    // non-array/non-string entries simply contribute no search terms.
+    // Only real string entries of real arrays index as search terms.
     await userEvent.type(await result.findByTestId('models-search'), 'text');
     await waitFor(() => expect(result.getByText('Vision Pro')).toBeTruthy());
 
@@ -334,9 +307,7 @@ describe('catalog search', () => {
   });
 
   it('survives a non-string name from a seed while sorting and searching', async () => {
-    // `usableCatalogModels` validates only the id, so a numeric name
-    // reaches both `modelDisplayName` (sort/render) and `searchHaystack`
-    // (first search keystroke) — neither may call `.trim` on it.
+    // A numeric name reaches sort/render and search; neither may call .trim on it.
     givenApi({
       fetchModels: [{ ...MODEL, name: 42 as never }, VISION_PRO],
     });
@@ -349,12 +320,9 @@ describe('catalog search', () => {
   });
 
   it('matches multi-word queries against the id, not only as one substring', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
-    // "gpt 4o" is not a substring of "GPT-4o" or "openai/gpt-4o"; tokenised
-    // AND matching is what makes it findable.
+    // Tokenised AND matching makes "gpt 4o" findable.
     await userEvent.type(await result.findByTestId('models-search'), 'gpt 4o');
 
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
@@ -365,12 +333,8 @@ describe('catalog search', () => {
 
 describe('free only', () => {
   it('hints the suffix filter, not a zero price', async () => {
-    // The filter is `isFreeVariant(m.id)` alone — it never inspects price,
-    // so a priced `:free` row stays listed (and shows its real price).
-    // The hint must not promise "priced at zero".
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    // The filter is the `:free` suffix alone; the hint must not promise a zero price.
+    const result = await renderCatalog();
 
     const pill = result.getByLabelText('Free only');
     expect(pill.props.accessibilityHint).toBe('Show only free-variant models (:free)');
@@ -378,9 +342,7 @@ describe('free only', () => {
   });
 
   it('narrows the catalog to :free variants and back', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
     await fireEvent.press(result.getByLabelText('Free only'));
 
@@ -397,9 +359,7 @@ describe('free only', () => {
 });
 
 describe('scrolling back to the top', () => {
-  // The list ref is internal to the screen, so the scroll contract is pinned
-  // at the prototype its ref points through: a sort change, a search clear
-  // and a search submit must each call it with the top offset, unanimated.
+  // The list ref is internal, so pin the scroll contract at its prototype.
   const prototype = FlatList.prototype as unknown as {
     scrollToOffset: (params: { offset: number; animated?: boolean }) => void;
   };
@@ -414,9 +374,7 @@ describe('scrolling back to the top', () => {
   });
 
   it('scrolls to the top when the sort changes', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
     scrollSpy.mockClear();
 
     await fireEvent.press(result.getByLabelText('Price'));
@@ -425,9 +383,7 @@ describe('scrolling back to the top', () => {
   });
 
   it('scrolls to the top when the search is cleared', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
     await userEvent.type(await result.findByTestId('models-search'), 'gpt');
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
@@ -440,13 +396,8 @@ describe('scrolling back to the top', () => {
   });
 
   it('scrolls to the top when the settled search term narrows the results', async () => {
-    // The search field is pinned, so it can be typed in at any scroll depth.
-    // Settling on a term that shrinks the list must return the viewport to
-    // the first matches — not strand it clamped at the bottom of the
-    // shrunken list, above the footer and below every match.
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    // Settling on a term that shrinks the list must return the viewport to the matches.
+    const result = await renderCatalog();
     scrollSpy.mockClear();
 
     await userEvent.type(await result.findByTestId('models-search'), 'vision');
@@ -456,9 +407,7 @@ describe('scrolling back to the top', () => {
   });
 
   it('scrolls to the top when the search is submitted', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
     scrollSpy.mockClear();
 
     await fireEvent(result.getByTestId('models-search'), 'submitEditing', {
@@ -477,8 +426,7 @@ describe('rows', () => {
 
     // Exactly one "per 1M" in the whole tree: the section header.
     expect(result.getAllByText(/per 1M/i, { includeHiddenElements: true })).toHaveLength(1);
-    // Rates are trimmed (`$2.5 / $10`), not banded account money
-    // (`$2.50 / $10.00`) — visual#45.
+    // Rates are trimmed ($2.5 / $10), not banded account money ($2.50 / $10.00).
     expect(result.getByText('In $2.5')).toBeTruthy();
     expect(result.getByText('Out $10')).toBeTruthy();
   });
@@ -496,9 +444,7 @@ describe('rows', () => {
   });
 
   it('strips the tilde from ~-prefixed vendors in subtitles, keeping the ~/ edge intact', async () => {
-    // `vendorOf` is shared with the detail screen's nav titles; the logo
-    // lookup already strips `~`, and this was the one consumer that did
-    // not, rendering a raw `~/…` (#7).
+    // vendorOf strips `~` (shared with detail titles); the `~/latest` edge stays intact.
     expect(vendorOf('~openai/gpt-4o')).toBe('openai');
     expect(vendorOf('~anthropic/claude')).toBe('anthropic');
     expect(vendorOf('openai/gpt-4o')).toBe('openai');
@@ -528,8 +474,7 @@ describe('rows', () => {
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText('Priced Free')).toBeTruthy());
 
-    // The suffix alone never makes a row "Free" — only a blended price of
-    // exactly zero does.
+    // Only a blended price of exactly zero makes a row "Free", not the suffix.
     expect(result.getByText('In $1')).toBeTruthy();
     expect(result.getByText('Out $2')).toBeTruthy();
     expect(result.queryByText('Free')).toBeNull();
@@ -582,9 +527,7 @@ describe('rows', () => {
           id: 'acme/overridden:free',
           canonical_slug: 'acme/overridden:free',
           name: 'Overridden',
-          // Mirrors the detail screen's zero-base + priced-override fixture:
-          // matching requests reprice above $0, so an unqualified "Free"
-          // would overclaim.
+          // Matching requests reprice above $0, so an unqualified "Free" would overclaim.
           pricing: {
             prompt: 0,
             completion: 0,
@@ -614,8 +557,7 @@ describe('rows', () => {
             prompt: 0,
             completion: 0,
             web_search: 0.01,
-            // Conditional (a token threshold), so some requests really do
-            // pay the $0 base rate and both qualifiers are true (#9).
+            // Conditional (token threshold): some requests really pay the $0 base.
             overrides: [{ prompt: 0.00000012, completion: 0.00000048, min_prompt_tokens: 272000 }],
           },
         },
@@ -624,8 +566,7 @@ describe('rows', () => {
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText('Both Qualified')).toBeTruthy());
 
-    // List/detail agreement (#7): token-adjacent charges apply even at the
-    // base rate, so both qualifiers stack (per token / at base rate).
+    // Both qualifiers stack: token charges apply even at the base rate.
     expect(result.getByText('per token')).toBeTruthy();
     expect(result.getByText('at base rate')).toBeTruthy();
     expect(result.getByLabelText(/free per token at base rate/)).toBeTruthy();
@@ -642,9 +583,7 @@ describe('rows', () => {
           pricing: {
             prompt: 0,
             completion: 0,
-            // No condition at all: this reprices *every* request, so no
-            // request pays the $0 base rate and "Free at base rate" would
-            // advertise a free tier that never occurs (#9).
+            // No condition: reprices every request, so "Free at base rate" never occurs.
             overrides: [{ prompt: 0.00000012, completion: 0.00000048 }],
           },
         },
@@ -669,8 +608,7 @@ describe('rows', () => {
           id: 'acme/condition-only:free',
           canonical_slug: 'acme/condition-only:free',
           name: 'Condition Only',
-          // `min_prompt_tokens` alone names when, not what; `prompt: -1` is
-          // the not-priced sentinel. Neither carries a price.
+          // Condition-only and the -1 sentinel carry no price.
           pricing: {
             prompt: 0,
             completion: 0,
@@ -700,11 +638,7 @@ describe('rows', () => {
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText('Text One')).toBeTruthy());
 
-    // The known side's published figure is the callout line; the missing
-    // side is the muted one-line caption — no "Incomplete price" heading
-    // hiding the one number the route did publish, and no wrapped
-    // "output not priced" caption spiking the row taller than its
-    // neighbours. The spelled-out sentence lives in the spoken label.
+    // Known side as callout, missing side as muted dash; full sentence in the spoken label.
     expect(result.getByText('In $2.5')).toBeTruthy();
     expect(result.getByText('Out —')).toBeTruthy();
     expect(result.queryByText('output not priced')).toBeNull();
@@ -756,15 +690,13 @@ describe('rows', () => {
     });
     const result = await renderScreen(<ModelsScreen />);
 
-    // Only the three usable rows count — the header never claims the six
-    // dropped ones (#16 list half).
+    // Only usable rows count in the header.
     await waitFor(() => expect(result.getByText(/3 models in the catalog/)).toBeTruthy());
     expect(result.getByText('GPT-4o')).toBeTruthy();
     for (const dropped of ['Empty Id Row', 'Blank Id Row', 'Gap Row', 'Traversal Row', 'Dot Row']) {
       expect(result.queryByText(dropped)).toBeNull();
     }
-    // A blank published name falls back to the id instead of rendering an
-    // empty row title.
+    // Blank names fall back to the id instead of rendering an empty title.
     expect(result.getByText('acme/blank-name')).toBeTruthy();
     expect(result.getByText('acme/spaces-name')).toBeTruthy();
   });
@@ -772,16 +704,13 @@ describe('rows', () => {
 
 describe('filtered-empty copy with both filters active', () => {
   it('names Free only alongside the search term', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
     await fireEvent.press(result.getByLabelText('Free only'));
     await userEvent.type(await result.findByTestId('models-search'), 'gpt');
 
     await waitFor(() => expect(result.getByText('No free models match “gpt”')).toBeTruthy());
-    // Neither remedy alone suffices when the term matches nothing in the
-    // full catalog, so the copy must name clearing both (#8).
+    // Copy must name clearing both search and Free only.
     expect(
       result.getByText(
         /Clearing both search and Free only \(button below\) shows the full catalog again/
@@ -797,9 +726,7 @@ describe('clear-search focus restoration', () => {
   it('returns focus to the search field when the clear button unmounts itself', async () => {
     const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
     try {
-      givenApi({ fetchModels: CATALOG });
-      const result = await renderScreen(<ModelsScreen />);
-      await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+      const result = await renderCatalog();
       expect(result.getByPlaceholderText('Search models')).toBeTruthy();
 
       await userEvent.type(await result.findByTestId('models-search'), 'gpt');
@@ -830,9 +757,7 @@ describe('provider icons', () => {
     await waitFor(() => expect(result.getByText(/6 models in the catalog/)).toBeTruthy());
     await waitFor(() => expect(result.getByText('Model 5')).toBeTruthy());
 
-    // The screen renders a handful of times while its two queries settle;
-    // per-row subscription would multiply that by six rows. Fewer calls
-    // than rows is the separation the hoist exists for.
+    // Per-row subscription would multiply calls by row count; fewer than rows proves the hoist.
     const calls = mockedUseProviderIconsWithMeta.mock.calls.length;
     expect(calls).toBeGreaterThan(0);
     expect(calls).toBeLessThan(many.length);
@@ -846,14 +771,13 @@ function flatStyleOf(
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
 }
 
-describe('provider-icons retry epoch (#1)', () => {
+describe('provider-icons retry epoch', () => {
   it('holds the epoch on an identical-map success and advances it on a map change or error recovery', () => {
     const icons = { openai: 'https://example/openai.svg' };
     const changedIcons = { openai: 'https://example/openai-v2.svg' };
     const prev = { icons, hasError: false, epoch: 100 };
 
-    // Steady-state pull: same map identity, newer stamp — the rows must
-    // not see a new retryKey, or every cell re-renders on every pull.
+    // Same map, newer stamp: hold. Changed map or error recovery: advance.
     expect(resolveIconsRetryEpoch(prev, { icons, hasError: false, epoch: 200 })).toBe(100);
     // A changed map can resolve different candidates: advance.
     expect(resolveIconsRetryEpoch(prev, { icons: changedIcons, hasError: false, epoch: 200 })).toBe(
@@ -878,9 +802,7 @@ describe('result-count announcement', () => {
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
     try {
-      givenApi({ fetchModels: CATALOG });
-      const result = await renderScreen(<ModelsScreen />);
-      await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+      const result = await renderCatalog();
 
       await userEvent.type(await result.findByTestId('models-search'), 'vision');
 
@@ -895,16 +817,10 @@ describe('result-count announcement', () => {
 
 describe('the pinned block and its freshness line', () => {
   it('mounts the ticking FreshnessNote, with the count as its own caption', async () => {
-    // The age used to be a static `formatLastUpdated` fragment of the title
-    // caption, frozen at "just now" for the session. The note owns its own
-    // tick, so mounting it (separate from the count caption) is what lets
-    // the age escalate while the tab sits open.
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    // The note owns its tick, so the age escalates while the tab sits open.
+    const result = await renderCatalog();
 
-    // The note's accessible name is the visible age text (label-in-name);
-    // the absolute-time toggle rides in its hint.
+    // The note's accessible name is the visible age text.
     const freshness = result
       .getAllByRole('button')
       .find((node) => node.props.accessibilityHint === 'Show the exact time');
@@ -916,21 +832,14 @@ describe('the pinned block and its freshness line', () => {
   });
 
   it('keeps the list out of automatic content-inset adjustment', async () => {
-    // The pinned block above the list (not this scroll view) is what must
-    // clear the iOS top inset under Screen's chrome contract; an automatic
-    // inset here would leave a dead band under the pinned controls.
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    // The pinned block, not this scroll view, clears the top inset.
+    const result = await renderCatalog();
 
     expect(result.getByTestId('models-list').props.contentInsetAdjustmentBehavior).toBe('never');
   });
 
   it('pads the pinned block by the top inset the column did not spend (iOS native tabs)', async () => {
-    // On iOS native tabs Screen pads the column by 0 and credits the inset
-    // to the first scroll view. The pinned block is not a scroll view, so
-    // without this padding it would render under the status bar. The
-    // harness safe area reports a 47pt top inset.
+    // iOS native tabs: column pads 0, so the pinned block owes the full top inset (47pt).
     givenApi({ fetchModels: CATALOG });
     const result = await renderScreen(
       <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
@@ -940,17 +849,14 @@ describe('the pinned block and its freshness line', () => {
     await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
 
     const pinned = flatStyleOf(result.getByTestId('models-pinned-controls'));
-    // iOS: full 47pt inset + the block's own 8pt top step. Other platforms
-    // already have the column padded by Screen, so only the step applies.
+    // iOS: full inset + own step; elsewhere only the step (column already padded).
     expect(pinned.paddingTop).toBe(Platform.OS === 'ios' ? 47 + 8 : 8);
   });
 });
 
 describe('wide-screen width cap', () => {
   it('caps the list content and the pinned controls at 640, centred', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
     const content = StyleSheet.flatten(
       result.getByTestId('models-list').props.contentContainerStyle as never
@@ -966,7 +872,7 @@ describe('wide-screen width cap', () => {
   });
 });
 
-describe('web refresh on the scroll={false} branch (item 18)', () => {
+describe('web refresh on the scroll={false} branch', () => {
   const originalOS = Platform.OS;
 
   afterEach(() => {
@@ -974,15 +880,11 @@ describe('web refresh on the scroll={false} branch (item 18)', () => {
   });
 
   it('renders the Screen web Refresh button on web and pressing it refetches', async () => {
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    setWebPlatform();
+    const result = await renderCatalog();
     (mockedOpenrouter.fetchModels as jest.Mock).mockClear();
 
-    // The web Refresh button names the data's age (`refreshTitle` from
-    // `dataUpdatedAt`) once a read has answered, so it announces
-    // "Refresh, Updated …" rather than a bare, dateless "Refresh".
+    // The web Refresh button names the data's age once a read has answered.
     expect(result.getByTestId('screen-web-refresh').props.accessibilityLabel).toMatch(
       /^Refresh, Updated /
     );
@@ -993,8 +895,7 @@ describe('web refresh on the scroll={false} branch (item 18)', () => {
   });
 });
 
-describe('sort comparators (#176)', () => {
-  const { compareModels } = jest.requireActual('../models') as typeof import('../models');
+describe('sort comparators', () => {
   const base = { canonical_slug: 'x/y', created: 0, context_length: null } as unknown as Record<
     string,
     unknown
@@ -1011,9 +912,7 @@ describe('sort comparators (#176)', () => {
     ).toEqual(['a/big', 'a/small', 'a/none']);
   });
   it('price cheapest first, unpriced last, name tiebreak', () => {
-    // Numeric per-token rates, as the schema's price transform delivers them
-    // (string rates would be `null` to `pricePerMillion` and every row would
-    // tie at Infinity, passing the order for the wrong reason).
+    // Numeric per-token rates, as the schema delivers them (strings would null out).
     const cheap = m({
       id: 'a/cheap',
       name: 'Cheap',
@@ -1058,21 +957,13 @@ describe('sort comparators (#176)', () => {
     ).toEqual(['a/alpha', 'a/beta', 'a/half']);
   });
   it('overflowing per-million prices are null, never Infinity', () => {
-    const { pricePerMillion, blendedPerMillion } = jest.requireActual(
-      '../models'
-    ) as typeof import('../models');
     expect(pricePerMillion(1e303)).toBeNull();
     expect(
       blendedPerMillion(m({ pricing: { prompt: 1e302, completion: 1e302 } }) as never)
     ).toBeNull();
   });
   it('negative per-token prices are null, never a negative price', () => {
-    const { pricePerMillion, blendedPerMillion } = jest.requireActual(
-      '../models'
-    ) as typeof import('../models');
-    // The `-1` "not priced" sentinel (or any bogus negative) reaching the
-    // list via a seed/other writer must read as unknown, mirroring the
-    // detail screen's `safePricePerMillion` — never −$1,000,000 per 1M.
+    // The -1 sentinel (or any negative) reads as unknown, never a negative price.
     expect(pricePerMillion(-1)).toBeNull();
     expect(pricePerMillion(-0.0000025)).toBeNull();
     expect(pricePerMillion(0)).toBe(0);
@@ -1088,10 +979,7 @@ describe('sort comparators (#176)', () => {
   });
 });
 
-describe('catalog row usability (#16 list half)', () => {
-  const { isCatalogModelId, modelDisplayName, usableCatalogModels } = jest.requireActual(
-    '../models'
-  ) as typeof import('../models');
+describe('catalog row usability', () => {
   const row = (over: Record<string, unknown>) =>
     ({ canonical_slug: 'x/y', created: 0, context_length: null, ...over }) as never;
 
@@ -1124,10 +1012,7 @@ describe('catalog row usability (#16 list half)', () => {
   });
 
   it('rejects ids carrying invisible format characters, contiguous ranges included', () => {
-    // Mirrors `isSafeIdentifier`: U+200B–U+200F and U+2060–U+206F are whole
-    // ranges, so a zero-width space / joiner or a word joiner drops the row
-    // here exactly as the fetch path rejects it — not only the BiDi members
-    // (U+200E/U+200F, U+2066–U+2069) the old literal set named.
+    // Invisible format ranges (U+200B-200F, U+2060-206F) drop the row, like the fetch path.
     for (const bad of [
       'acme/mo​del',
       'acme/mo‌del',
@@ -1142,8 +1027,7 @@ describe('catalog row usability (#16 list half)', () => {
   });
 
   it('rejects non-string ids and drops null/number rows instead of throwing', () => {
-    // In-memory seeds and other writers bypass the schema and restore
-    // revalidation: `typeof` guards run before any `.split`/`.id` access.
+    // Seeds bypass schema/restore validation: typeof guards run before any access.
     for (const bad of [undefined, null, 42, {}, []] as never[]) {
       expect(isCatalogModelId(bad)).toBe(false);
     }
@@ -1179,17 +1063,13 @@ describe('catalog row usability (#16 list half)', () => {
   });
 
   it('treats a non-string name as absent instead of throwing on `.trim`', () => {
-    // A numeric/object name from a seed or another writer: optional
-    // chaining does not guard a missing method on a non-string receiver.
+    // A non-string name has no .trim to call.
     expect(modelDisplayName(row({ id: 'a/one', name: 42 }))).toBe('a/one');
     expect(modelDisplayName(row({ id: 'a/one', name: { text: 'One' } }))).toBe('a/one');
   });
 
   it('rejects ids with unpaired surrogates, which throw URIError when encoded', () => {
-    // A lone surrogate passes every character-class check but makes
-    // `encodeURIComponent` throw — the tap handler and the detail page
-    // URL both build one. A well-formed pair (an astral character) is a
-    // legitimate id character and stays accepted.
+    // A lone surrogate throws when percent-encoded; a well-formed pair stays accepted.
     expect(isCatalogModelId('a/\uD800')).toBe(false);
     expect(isCatalogModelId('a/\uDC00x')).toBe(false);
     expect(isCatalogModelId('a/\uD800x')).toBe(false);
@@ -1200,10 +1080,7 @@ describe('catalog row usability (#16 list half)', () => {
   });
 
   it('dedupes duplicate valid ids first-wins instead of key-colliding', () => {
-    // Live server drift or a schema-valid restored payload can repeat an
-    // id: duplicates would collide as FlatList keys, inflate the count
-    // and overwrite the first twin's search haystack. First wins, which
-    // is also the twin `useModel`'s `find()` would seed the detail with.
+    // Duplicate ids would key-collide and inflate counts; first wins (like useModel's find).
     const kept = usableCatalogModels([
       row({ id: 'a/one', name: 'First' }),
       row({ id: 'a/one', name: 'Second' }),
@@ -1236,10 +1113,7 @@ describe('catalog row navigation and the double-tap lock', () => {
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
     const row = result.getByLabelText(/GPT-4o, openai/);
 
-    // The lock is set synchronously before the push the first tap drives, so
-    // the impatient second tap (the duplicate-detail defect) cannot push.
-    // Real timers, deliberately: fake clocks in this harness leak into
-    // later `waitFor` polls in the same file.
+    // Real timers deliberately: fake clocks leak into later waitFors in this file.
     await fireEvent.press(row);
     await fireEvent.press(row);
     expect(routerMock.push).toHaveBeenCalledTimes(1);
@@ -1280,9 +1154,7 @@ describe('offline first load', () => {
       expect(result.getByText('Offline — the catalog has not loaded')).toBeTruthy();
       expect(result.queryByText('Loading the public catalog')).toBeNull();
       expect(result.queryByLabelText('Loading the public catalog')).toBeNull();
-      // Paused, not fetching: the retry is disabled *without* a spinner —
-      // `paused`, not `busy`, so AT is not told indefinitely that work is
-      // running when the read is in fact parked until connectivity returns.
+      // Paused, not busy: disabled without a spinner.
       const retry = result.getByLabelText('Try again');
       expect(retry.props.accessibilityState).toMatchObject({ disabled: true });
       expect(retry.props.accessibilityState.busy).not.toBe(true);
@@ -1312,12 +1184,10 @@ describe('offline first load', () => {
   });
 });
 
-describe('cold launch while the persisted restore is in flight (#4)', () => {
+describe('cold launch while the persisted restore is in flight', () => {
   it('shows the skeleton instead of flashing offline until the restore settles', async () => {
     givenApi({ fetchModels: CATALOG });
-    // The boot restore is in flight (its fire-and-forget promise has not
-    // landed): pending + offline + no data must not yet read as "nothing
-    // was ever stored".
+    // Restore in flight: pending + offline + no data must not read as "nothing stored".
     markPublicRestoreStarted();
     onlineManager.setOnline(false);
     try {
@@ -1327,8 +1197,7 @@ describe('cold launch while the persisted restore is in flight (#4)', () => {
       expect(result.queryByText('You are offline.')).toBeNull();
       expect(result.queryByText('Offline — the catalog has not loaded')).toBeNull();
 
-      // Restore settles having found nothing stored: now the offline
-      // error is the honest state.
+      // Restore settles empty: now the offline error is honest.
       await act(async () => {
         markPublicRestoreSettled();
       });
@@ -1355,10 +1224,7 @@ describe('offline-safe pull-to-refresh', () => {
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
 
-    // Offline, TanStack pauses the refetches and their promises never settle
-    // until reconnect. The latch must release anyway (`settleOrPaused`) —
-    // without it `refreshing` stays true for the whole airplane-mode
-    // session; with `isRefetching` alone it never rose at all.
+    // Offline refetch promises never settle; the latch must release anyway.
     onlineManager.setOnline(false);
     try {
       refreshControlOf(result).onRefresh();
@@ -1383,15 +1249,8 @@ describe('offline-safe pull-to-refresh', () => {
   });
 
   it('tints the pull spinner textTertiary in both tints and disables it inside a Retry-After wait', async () => {
-    // The native control is rendered by the `ModelsRefreshControl`
-    // descendant inside `Screen`, reading the deadline-retired disabled
-    // state `Screen` publishes there — this screen's own component sits
-    // outside that provider and cannot read it (the unification this
-    // pins). A catalog error carrying a future `retryAfterUntil` must
-    // therefore arrive at the control as `enabled: false`, and the
-    // Android `colors` tint must match the iOS `tintColor` — `textTertiary`,
-    // never the brand accent (a bright spinner on a user-triggered refresh
-    // reads as an error state).
+    // The control renders inside Screen to read its deadline-retired disabled state;
+    // a future retryAfterUntil must arrive as enabled:false, tinted textTertiary.
     givenApiFailure(
       'fetchModels',
       new ApiError({
@@ -1404,10 +1263,7 @@ describe('offline-safe pull-to-refresh', () => {
     await waitFor(() => expect(result.getByText('OpenRouter is busy.')).toBeTruthy());
 
     await waitFor(() => {
-      // RNTL 14 exposes no by-type query; walk the list's fiber subtree
-      // (FlatList -> VirtualizedList -> ScrollView -> the descendant
-      // control) for the rendered RefreshControl's memoized props — the
-      // same fiber-walk shape the Activity suite uses for its ref capture.
+      // No by-type query in RNTL: walk the list's fiber subtree for the RefreshControl.
       type FiberLike = {
         type?: unknown;
         child?: FiberLike | null;
@@ -1549,12 +1405,7 @@ describe('empty catalog vs unusable catalog vs no match', () => {
       await act(async () => {
         fireEvent.press(result.getByLabelText('Try again'));
       });
-      await waitFor(() =>
-        expect(result.getByLabelText('Try again').props.accessibilityState).toMatchObject({
-          disabled: true,
-          busy: false,
-        })
-      );
+      await waitFor(() => expectTryAgainState(result, { disabled: true, busy: false }));
     } finally {
       onlineManager.setOnline(true);
     }
@@ -1564,15 +1415,12 @@ describe('empty catalog vs unusable catalog vs no match', () => {
 
 describe('sort hints state the real treatment of unpriced rows', () => {
   it('qualifies price, newest and context hints', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
     expect(result.getByLabelText('Price').props.accessibilityHint).toContain(
       'without a complete price last'
     );
-    // The sort metric is the blended 1M-in + 1M-out sum the comparator
-    // actually uses — neither column alone is monotonic (#10).
+    // The metric is the blended 1M-in + 1M-out sum the comparator uses.
     expect(result.getByLabelText('Price').props.accessibilityHint).toContain(
       'blended price per million tokens (1M in + 1M out), cheapest first'
     );
@@ -1586,10 +1434,8 @@ describe('sort hints state the real treatment of unpriced rows', () => {
 });
 
 describe('pill treatment and wrapping', () => {
-  it('presses unselected pills to the sunken-level wash and darkens a selected pill on press/hover (#3)', () => {
-    // Light theme is where the old pairing failed: `surfacePressed` on a
-    // `surfaceSunken` rest is 1.04:1 — invisible. The pressed-on-sunken
-    // token is the visible step, mirroring the shared Segmented.
+  it('presses unselected pills to the sunken-level wash and darkens a selected pill on press/hover', () => {
+    // Pressed-on-sunken is the visible step on a sunken rest (light theme).
     const flat = (style: ReturnType<typeof pillStyle>) =>
       StyleSheet.flatten(style as never) as Record<string, unknown>;
 
@@ -1598,9 +1444,7 @@ describe('pill treatment and wrapping', () => {
     const unselectedHovered = flat(pillStyle(lightTheme, false, false, true));
     expect(unselectedHovered.backgroundColor).toBe(lightTheme.colors.surfacePressedSunken);
 
-    // Selected: the fill stays `selectedSubtle` and the border darkens to
-    // `accentPressed` on press *and* hover — the old `!selected` gate made
-    // hovering the active pill change nothing on web.
+    // Selected: fill stays, border darkens to accentPressed on press and hover.
     const selectedHovered = flat(pillStyle(lightTheme, true, false, true));
     expect(selectedHovered.backgroundColor).toBe(lightTheme.colors.selectedSubtle);
     expect(selectedHovered.borderColor).toBe(lightTheme.colors.accentPressed);
@@ -1612,17 +1456,14 @@ describe('pill treatment and wrapping', () => {
   });
 
   it('reserves a visible 1.5pt border on every pill, selected or not', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
     // The host element carries the Pressable style resolved at rest.
     const selected = flatStyleOf(result.getByLabelText('Name'));
     const resting = flatStyleOf(result.getByLabelText('Price'));
     expect(selected.borderWidth).toBe(1.5);
     expect(resting.borderWidth).toBe(1.5);
-    // Unselected keeps a real boundary colour (borderStrong), selected the
-    // accent — never the old hairline `border`, and no opacity dim.
+    // Unselected keeps borderStrong, selected the accent; no opacity dim.
     expect(resting.borderColor).not.toBe(selected.borderColor);
     expect(selected.backgroundColor).not.toBe(resting.backgroundColor);
     expect(selected.opacity).toBeUndefined();
@@ -1630,9 +1471,7 @@ describe('pill treatment and wrapping', () => {
   });
 
   it('lets the sort row wrap instead of clipping Newest behind Free only', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
     const group = result.getByLabelText('Sort models');
     expect(flatStyleOf(group).flexWrap).toBe('wrap');
@@ -1648,17 +1487,14 @@ describe('web keyboard support for sort radios and the free-only checkbox', () =
   });
 
   it('roves the tab stop, exposes aria-checked, and moves selection with arrows/Home/End/Space', async () => {
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    setWebPlatform();
+    const result = await renderCatalog();
 
     const name = result.getByRole('radio', { name: 'Name' });
     const price = result.getByRole('radio', { name: 'Price' });
     expect(name.props.tabIndex).toBe(0);
     expect(price.props.tabIndex).toBe(-1);
-    // `aria-checked` is set on web; this renderer surfaces it through
-    // `accessibilityState.checked` (the Segmented suite asserts the same).
+    // This renderer surfaces aria-checked via accessibilityState.checked.
     const ariaChecked = (node: { props: Record<string, unknown> }) =>
       node.props['aria-checked'] ??
       (node.props.accessibilityState as { checked?: boolean } | undefined)?.checked;
@@ -1695,7 +1531,7 @@ describe('freshness placeholder reserves the rendered box', () => {
   });
 
   it('reserves 44dp on web so the swap to FreshnessNote does not shove the controls', async () => {
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    setWebPlatform();
     (mockedOpenrouter.fetchModels as jest.Mock).mockImplementation(() => new Promise(() => {}));
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByTestId('models-freshness-placeholder')).toBeTruthy());
@@ -1725,10 +1561,7 @@ describe('column header', () => {
 
 describe('large Dynamic Type', () => {
   it('caps the scaled price column at 150dp so the name column survives AX3+', () => {
-    // Below the large-type threshold the column is the flat base width;
-    // at/above it the width scales — but capped, so at 2x–3x the figures
-    // wrap inside 150dp instead of the column swallowing the name column
-    // on a narrow phone (the detail screen's 168 cap, catalog-sized).
+    // Scales at/above 1.3x, capped at 150dp so the name column survives.
     expect(priceColumnWidthForFontScale(1.2)).toBe(92);
     expect(priceColumnWidthForFontScale(1.3)).toBe(120);
     expect(priceColumnWidthForFontScale(1.5)).toBe(138);
@@ -1737,8 +1570,7 @@ describe('large Dynamic Type', () => {
   });
 
   it('scales the price column and uncaps the name at large type sizes', async () => {
-    // Live subscription (#1): a mid-session fontScale change must resize
-    // the column without remounting — one-shot PixelRatio reads never did.
+    // A mid-session fontScale change must resize the column without remounting.
     const changeHandlers: ((event: {
       window: { width: number; height: number; scale: number; fontScale: number };
       screen: { width: number; height: number; scale: number; fontScale: number };
@@ -1762,8 +1594,7 @@ describe('large Dynamic Type', () => {
       });
 
       expect(flatStyleOf(result.getAllByTestId('model-price-column')[0]).width).toBe(138);
-      // #6: the price column reserves the two-line pair height so the first
-      // figure baseline does not drift by pricing state.
+      // The price column reserves the two-line pair height.
       expect(flatStyleOf(result.getAllByTestId('model-price-column')[0]).minHeight).toBeGreaterThan(
         0
       );
@@ -1776,18 +1607,14 @@ describe('large Dynamic Type', () => {
 
 describe('local state does not outlive a wipe', () => {
   it('clears the typed search and filters when Delete-all runs', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
 
     await userEvent.type(await result.findByTestId('models-search'), 'gpt');
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
     await fireEvent.press(result.getByLabelText('Free only'));
     await waitFor(() => expect(result.getByText('No free models match “gpt”')).toBeTruthy());
 
-    // The reset restores the full name-sorted catalog — a reorder like
-    // every other one on this screen — so it must land at the top rather
-    // than strand the reader at their old offset in the new order.
+    // The reset reorders to the full catalog, so it must land at the top.
     const prototype = FlatList.prototype as unknown as {
       scrollToOffset: (params: { offset: number; animated?: boolean }) => void;
     };
@@ -1811,11 +1638,7 @@ describe('local state does not outlive a wipe', () => {
 
 describe('a blurred Models tab', () => {
   it('does not pay for the default name sort while hidden', async () => {
-    // `NativeTabs` mounts this screen at launch: sorting ~458 rows for a
-    // tab nobody is looking at spends the startup burst on invisible work.
-    // Load focused first (a blurred mount defers the read itself via
-    // `useTabWarm`), confirm the name sort, then blur: the list falls
-    // back to raw catalog (API) order instead of re-deriving a sort.
+    // NativeTabs mounts at launch: blurred, the list falls back to raw catalog order.
     givenApi({ fetchModels: [VISION_PRO, MODEL, TEXT_ONLY] });
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText(/3 models in the catalog/)).toBeTruthy());
@@ -1846,9 +1669,7 @@ describe('returning from the detail screen', () => {
 
     const spy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
     try {
-      // Blur (the pushed detail covers the tab), then regain focus. The
-      // harness has no focus subscription, so each flip is paired with the
-      // online toggle re-render the screen already observes.
+      // Blur then regain focus (paired with the online toggle the screen observes).
       setIsFocused(false);
       onlineManager.setOnline(false);
       await act(async () => {});
@@ -1869,7 +1690,7 @@ describe('returning from the detail screen', () => {
   });
 });
 
-describe('web catalog row keyboard navigation (#0/#14)', () => {
+describe('web catalog row keyboard navigation', () => {
   const originalOS = Platform.OS;
 
   afterEach(() => {
@@ -1882,13 +1703,10 @@ describe('web catalog row keyboard navigation (#0/#14)', () => {
     result.getByLabelText(label).props.tabIndex;
 
   it('moves the roving anchor with ArrowDown, End and Home between mounted rows', async () => {
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    setWebPlatform();
+    const result = await renderCatalog();
 
-    // Name order: GPT-4o, Text One, Vision One Free, Vision Pro. Only the
-    // anchor row is a tab stop.
+    // Name order; only the anchor row is a tab stop.
     expect(tabIndexOf(result, /GPT-4o, openai/)).toBe(0);
     expect(tabIndexOf(result, /Text One, acme/)).toBe(-1);
 
@@ -1905,7 +1723,7 @@ describe('web catalog row keyboard navigation (#0/#14)', () => {
   });
 
   it('parks an End target past the window instead of committing the anchor early, and falls back on the measured row height', async () => {
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    setWebPlatform();
     const prototype = FlatList.prototype as unknown as {
       scrollToIndex: (params: { index: number; animated?: boolean }) => void;
       scrollToOffset: (params: { offset: number; animated?: boolean }) => void;
@@ -1935,20 +1753,12 @@ describe('web catalog row keyboard navigation (#0/#14)', () => {
       expect(firstRow.props.tabIndex).toBe(0);
       await key(firstRow, 'End');
 
-      // The target is past the rendered window: park + scroll to it, and
-      // do NOT move the anchor (no mounted row may lose the tab stop to
-      // a row that is not there yet) — the old code committed the anchor
-      // and fired one 80ms timer into the void (#0).
+      // Past the window: park + scroll; do not move the anchor to an unmounted row.
       expect(scrollToIndexSpy).toHaveBeenCalledWith({ index: 29, animated: false });
       expect(result.getByLabelText(/Model 0, acme/).props.tabIndex).toBe(0);
 
-      // The list cannot reach index 29 yet: the last-index fallback goes
-      // to the end, not to index × a hard-coded 64dp. And the handler must
-      // NOT re-call `scrollToIndex`: VirtualizedList fires it synchronously
-      // from inside that very call, so scrolling again from in here
-      // re-enters the failure callback before returning — an unbounded
-      // sync loop the mocked scroll methods above would otherwise hide
-      // (production web path, #0).
+      // Last-index fallback scrolls to the end. The handler must NOT re-call
+      // scrollToIndex: it fires synchronously inside that call (re-entry loop).
       scrollToEndSpy.mockClear();
       scrollToIndexSpy.mockClear();
       await fireEvent(result.getByTestId('models-list'), 'onScrollToIndexFailed', {
@@ -1959,8 +1769,7 @@ describe('web catalog row keyboard navigation (#0/#14)', () => {
       expect(scrollToEndSpy).toHaveBeenCalledWith({ animated: false });
       expect(scrollToIndexSpy).not.toHaveBeenCalled();
 
-      // A mid-list failure uses the measured average row height the
-      // list reported, not the discarded-information 64dp estimate.
+      // Mid-list failure uses the measured average row height.
       scrollToOffsetSpy.mockClear();
       await fireEvent(result.getByTestId('models-list'), 'onScrollToIndexFailed', {
         index: 20,
@@ -1977,7 +1786,7 @@ describe('web catalog row keyboard navigation (#0/#14)', () => {
   });
 
   it('moves the roving anchor onto the row focus returns to from the detail screen', async () => {
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    setWebPlatform();
     givenApi({ fetchModels: CATALOG });
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
@@ -1993,9 +1802,7 @@ describe('web catalog row keyboard navigation (#0/#14)', () => {
     onlineManager.setOnline(true);
     await act(async () => {});
 
-    // The returned row is now the tab stop (#14): forward Tab from it
-    // stays in the list order from the row just read, instead of the
-    // stop remaining stranded on the stale first-row anchor.
+    // The returned row is now the tab stop, so Tab continues from it.
     await waitFor(() => expect(tabIndexOf(result, /Text One, acme/)).toBe(0));
     expect(tabIndexOf(result, /GPT-4o, openai/)).toBe(-1);
     setIsFocused(true);
@@ -2003,7 +1810,7 @@ describe('web catalog row keyboard navigation (#0/#14)', () => {
   });
 });
 
-describe('catalog row focus ring (#6)', () => {
+describe('catalog row focus ring', () => {
   const originalOS = Platform.OS;
 
   afterEach(() => {
@@ -2011,24 +1818,19 @@ describe('catalog row focus ring (#6)', () => {
   });
 
   it('insets the web focus outline so the full ring survives at the viewport edges', async () => {
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+    setWebPlatform();
     givenApi({ fetchModels: CATALOG });
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText('GPT-4o')).toBeTruthy());
 
-    // Full-bleed rows sit at the viewport edge, so an outset ring loses
-    // its left/right sides off-screen — only top/bottom bars showed.
-    // The host tree only shows the Pressable's style function already
-    // called (at rest), so read the function off the composite fiber
-    // above the row host (the fiber-walk shape the Retry-After suite
-    // uses) and call it in its focused state, the way RNW does.
+    // Full-bleed rows: an outset ring loses its sides off-screen. Read the style
+    // function off the composite fiber and call it focused, as RNW does.
     const row = result.getByLabelText(/GPT-4o, openai/);
     type FiberLike = {
       memoizedProps?: Record<string, unknown> | null;
       return?: FiberLike | null;
     };
-    // Holder object, not a bare `let`: the loop assignment would narrow a
-    // plain variable back to its `null` initializer at the call below.
+    // Holder object: a bare let would narrow to null at the call below.
     const styleHolder: {
       fn: ((state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown) | null;
     } = { fn: null };
@@ -2074,9 +1876,7 @@ describe('catalog row disclosure and sort checked state', () => {
     walk(root);
     expect(pathCount).toBeGreaterThan(0);
 
-    // The chevron takes the logo's optical first-line offset (`marginTop:
-    // xxs`), so it aligns with the name's first line rather than sitting
-    // flush to the row's top padding (#2).
+    // The chevron takes the logo's first-line offset (marginTop xxs).
     let chevronMarginTop: unknown;
     const walkStyles = (node: unknown, ancestorStyles: unknown[]): void => {
       if (!node || typeof node !== 'object') return;
@@ -2120,9 +1920,7 @@ describe('catalog row disclosure and sort checked state', () => {
   });
 
   it('bounds the search input and truncates a long no-match echo', async () => {
-    givenApi({ fetchModels: CATALOG });
-    const result = await renderScreen(<ModelsScreen />);
-    await waitFor(() => expect(result.getByText(/4 models in the catalog/)).toBeTruthy());
+    const result = await renderCatalog();
     expect(result.getByTestId('models-search').props.maxLength).toBe(256);
 
     const long = 'z'.repeat(120);
@@ -2132,9 +1930,7 @@ describe('catalog row disclosure and sort checked state', () => {
     expect(truncatedSearchEcho(long).endsWith('…')).toBe(true);
     expect(truncatedSearchEcho(long).length).toBeLessThanOrEqual(80);
 
-    // Astral characters: 78 ASCII + one emoji (2 UTF-16 units, 1 code
-    // point) + padding passes 80 — a unit slice at 79 would keep only
-    // the emoji's high surrogate, a lone surrogate in the title (#15).
+    // Astral input: slicing by UTF-16 unit would leave a lone surrogate.
     const astral = `${'a'.repeat(78)}😀${'b'.repeat(20)}`;
     const echo = truncatedSearchEcho(astral);
     expect(echo.endsWith('…')).toBe(true);
@@ -2153,8 +1949,7 @@ describe('catalog row disclosure and sort checked state', () => {
     );
     const result = await renderScreen(<ModelsScreen />);
     await waitFor(() => expect(result.getByText('The catalog could not be read.')).toBeTruthy());
-    // ErrorState renders its own button only when retryable; the parse kind
-    // is not, so the screen's remedyAction must carry the in-flow remedy.
+    // Parse is non-retryable, so the screen's remedyAction carries the button.
     expect(result.getByLabelText('Try again')).toBeTruthy();
   });
 });

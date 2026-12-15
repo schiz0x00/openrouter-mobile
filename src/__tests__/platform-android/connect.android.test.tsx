@@ -1,29 +1,8 @@
-/**
- * Connect under Android — the back guard and the non-iOS success announce.
+/** Connect under Android: the back guard, and announce (never focus) on success.
  *
- * Mirrors the local navigation mock in `key/[hash]`'s suite (the shared
- * setup stub has no `useNavigation`), plus the android boot used by
- * `tabsLayout.android.test.tsx`: react-native is `jest.doMock`ed with
- * `Platform.OS === 'android'` before the connect screen is required, so the
- * screen's own `Platform` import binds to the android fake at load. The
- * already-cached UI primitives (the discard `Sheet`) read the shared
- * module's `Platform.OS` at render time, so that module is mutated to
- * android for the render and restored after — the pattern `Screen.test.tsx`
- * uses for its web branch.
- *
- * Contracts pinned here:
- *
- *   - the guard is armed only with something to lose: no `beforeRemove`
- *     listener while the field is empty, one once a secret is typed;
- *   - a back attempt with a pasted, unconnected secret is prevented and
- *     presents "Discard the pasted key?" — Keep editing closes the sheet and
- *     the guard re-arms; Discard dispatches the held navigation action, and
- *     the re-dispatched removal is then allowed through exactly once;
- *   - a back attempt while verification is in flight presents the
- *     non-dismissible "Still connecting…" sheet instead;
- *   - on success Android takes the announce branch (never the iOS-only
- *     `setAccessibilityFocus`): exactly one announcement, no focus move.
- */
+ * react-native is `jest.doMock`ed with `Platform.OS === 'android'` before the
+ * screen is required, so its `Platform` import binds to the android fake;
+ * the shared module's `Platform.OS` is mutated for the render instead. */
 
 import { fireEvent } from '@testing-library/react-native';
 import React from 'react';
@@ -41,9 +20,7 @@ let mockBeforeRemoveHandler: BeforeRemoveHandler | null = null;
 
 const mockNavigation = {
   addListener: jest.fn((event: string, handler: BeforeRemoveHandler) => {
-    // Only the removal guard is recorded: focus/blur subscriptions (the
-    // tab-focus hooks the screen's leaves now use) are unrelated to the
-    // back-guard contract pinned here and must not read as an armed guard.
+    // Only the removal guard is recorded; focus/blur subscriptions are not.
     if (event !== 'beforeRemove') return () => undefined;
     mockBeforeRemoveHandler = handler;
     return () => {
@@ -85,11 +62,8 @@ jest.mock('expo-clipboard', () => ({
   getStringAsync: jest.fn(async () => ''),
 }));
 
-// connect.tsx imports the screen-capture guard from './_layout', whose
-// module binds NetInfo at load; the real native state crashes this suite
-// ("Cannot read properties of undefined (reading isInternetReachable)").
-// Same inert mock as `connect.test.tsx` / `rootLayout.test.tsx`: no events,
-// connected on fetch.
+// Inert NetInfo mock: connect's import chain binds NetInfo at load, and the
+// real native state crashes this suite.
 jest.mock('@react-native-community/netinfo', () => ({
   __esModule: true,
   default: {
@@ -98,11 +72,7 @@ jest.mock('@react-native-community/netinfo', () => ({
   },
 }));
 
-/**
- * Android react-native, registered before the connect screen is required
- * below — same Object.create(actual) fake as the tabs suite, so the real
- * module's lazy getters stay lazy and only `Platform` is overridden.
- */
+// Object.create(actual) fake: only `Platform` is overridden, lazy getters stay lazy.
 jest.doMock('react-native', () => {
   const actual = jest.requireActual<typeof import('react-native')>('react-native');
   const androidPlatform = { ...actual.Platform, OS: 'android' as const };
@@ -124,11 +94,7 @@ function setSharedPlatformOS(os: string) {
   Object.defineProperty(Platform, 'OS', { value: os, configurable: true });
 }
 
-/**
- * Replaces the store's `connect` with a stub landing in the connected state
- * for `tier`, as in `connect.test.tsx`: the probe itself is credential-store
- * territory; this suite pins the screen's guard and announce behaviour.
- */
+// Stub `connect` landing in the connected state for `tier`.
 function givenConnect(tier: 'regular' | 'management') {
   const mockConnect = jest.fn(async (_secret: string) => {
     useCredentialStore.setState({
@@ -188,15 +154,14 @@ describe('connect back guard on android (platform-android)', () => {
     await waitFor(() => expect(result.getByText('Discard the pasted key?')).toBeTruthy());
     expect(result.getByTestId('connect-discard-sheet')).toBeTruthy();
 
-    // Keep editing closes the sheet and stays put, still holding the secret.
+    // Keep editing closes the sheet, still holding the secret.
     await fireEvent.press(result.getByText('Keep editing'));
     await waitFor(() => expect(result.queryByText('Discard the pasted key?')).toBeNull());
     expect(result.getByLabelText('OpenRouter API key').props.value).toBe(VALID_KEY);
     expect(mockNavigation.dispatch).not.toHaveBeenCalled();
 
-    // A second back attempt is intercepted again; Discard lets it through by
-    // dispatching the held action — and the removal that dispatch triggers
-    // is then allowed exactly once, without a second sheet.
+    // A second back attempt re-intercepts; Discard dispatches the held
+    // action, and the resulting removal is then allowed exactly once.
     mockBeforeRemoveHandler?.({ preventDefault: jest.fn(), data: { action } });
     await waitFor(() => expect(result.getByText('Discard the pasted key?')).toBeTruthy());
     await fireEvent.press(result.getByText('Discard'));
@@ -239,7 +204,7 @@ describe('connect back guard on android (platform-android)', () => {
     expect(preventDefault).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(result.getByText('Still connecting…')).toBeTruthy());
     expect(result.getByTestId('connect-busy-sheet')).toBeTruthy();
-    // The discard copy must not appear alongside the busy copy.
+    //
     expect(result.queryByText('Discard the pasted key?')).toBeNull();
 
     await fireEvent.press(result.getByText('Keep waiting'));
@@ -263,8 +228,7 @@ describe('connect back guard on android (platform-android)', () => {
       await fireEvent.press(result.getByText('Connect'));
 
       await waitFor(() => expect(result.getByText('Connected')).toBeTruthy());
-      // Android/Web announce; iOS moves focus. Never both on one platform —
-      // and on android it is the announce, with the connected tier named.
+      // Android announces (iOS moves focus) — never both.
       expect(focusSpy).not.toHaveBeenCalled();
       expect(announceSpy).toHaveBeenCalledWith(
         expect.stringContaining('Connected — Management key')

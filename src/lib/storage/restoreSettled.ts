@@ -1,20 +1,9 @@
 /**
- * Whether the persisted public-query-cache restore is currently in flight.
- *
- * The restore is fire-and-forget at boot (`restorePublicQueryCache`): its
- * file read + deferred parse/hydrate can land seconds after first paint on a
- * low-end phone. Until it settles, "no data + pending + offline" does not
- * mean "nothing was ever stored" — it may mean the stored catalog is about
- * to hydrate — so screens gate their offline error branches on this signal
- * and show their loading surface instead (the stored catalog replacing a
- * confident "You are offline" seconds later, with no user action, was the
- * cold-launch-in-airplane-mode flash this exists to prevent).
- *
- * The signal defaults to *settled*: no restore has started (web, tests, or
- * the window before `_layout`'s mount effect calls the restore), so a
- * genuinely empty offline first load still errors immediately. The restore
- * itself marks started/settled around its body (see the wiring in
- * `queryCache.ts`); every mark is idempotent and only notifies on a flip.
+ * Whether the persisted public-query-cache restore is still in flight.
+ * Until it settles, "no data + offline" may mean the stored catalog is
+ * about to hydrate, so screens show loading instead of an offline error.
+ * Defaults to settled (no restore started); marks are idempotent and
+ * only notify on a flip.
  */
 
 let settled = true;

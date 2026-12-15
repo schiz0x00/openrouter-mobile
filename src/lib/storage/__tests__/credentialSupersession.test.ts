@@ -1,11 +1,6 @@
 /**
- * The credential supersession token (`credentialSupersession.ts`).
- *
- * The contract the wipe relies on: an operation that claimed a token before
- * the wipe must be able to tell, on resumption, that a newer claim — the
- * wipe's claim — superseded it, and the wipe's claim must be visible
- * synchronously. Assertions are relative (module state is process-lifetime
- * and shared across this file's tests), never absolute counts.
+ * Supersession contract: a claim is visible synchronously and a newer claim
+ * supersedes it. Assertions are relative (state is process-lifetime).
  */
 
 import {

@@ -1,18 +1,7 @@
 /**
- * Model detail — the fixes that make the screen answer "should I route to
- * this, and through whom" without lying in the small print:
- *
- *   - uptime never renders `%%` (the formatter owns the `%` suffix);
- *   - every blended figure carries its unit, and every per-1M rate goes
- *     through the trimmed price formatter (`$0.06`, not `$0.0600`);
- *   - the parsed description renders under the header, and is omitted whole
- *     when the API sends none;
- *   - provider cards are capped at twelve expanded, with a disclosure row
- *     naming what is withheld, and a price tie renders `Joint cheapest`
- *     instead of crowning the alphabetically-first slug;
- *   - pull-to-refresh refetches BOTH queries the screen renders from;
- *   - benchmarks shed their repeated group prefix, carry `/100`, and sort
- *     strongest first.
+ * Model detail: pricing formats, provider ranking and copy, benchmarks,
+ * pricing overrides, and the offline/404/Retry-After surfaces. Both
+ * endpoints are public, so nothing here is credential-gated.
  */
 
 import * as Clipboard from 'expo-clipboard';
@@ -102,18 +91,14 @@ const ENDPOINTS = [endpoint('Amazon Bedrock', 'amazon-bedrock', 0.00000006, 0.00
 /**
  * Provider-card chips and the In/Out footnote are visual-only now: their
  * facts live in the card's spoken head summary, and the chip row is hidden
- * from assistive tech so a card stays two stops. RNTL's default queries
- * skip AT-hidden elements, so assertions about the *visible* chip text
- * opt back in explicitly.
+ * from assistive tech so a card stays two stops.
  */
 const VIS = { includeHiddenElements: true } as const;
 
 /**
  * Pin the window font scale the shared `useDisplayFontScale` store seeds
- * from on first subscribe (#1) — a PixelRatio spy no longer
- * reaches this screen, which deleted both of its one-shot reads. Restore
- * with `spy.mockRestore()` in the test's `finally`, like the Controls
- * suite's Segmented tests.
+ * from on first subscribe — a PixelRatio spy no longer reaches this
+ * screen, which deleted both of its one-shot reads.
  */
 function givenFontScale(fontScale: number) {
   return jest
@@ -131,6 +116,72 @@ async function renderModel(model: object = MODEL, endpoints: object[] = ENDPOINT
   const result = await renderScreen(<ModelDetailScreen />);
   await waitFor(() => expect(result.getByText('Providers')).toBeTruthy());
   return result;
+}
+
+function getRefreshControl(result: Awaited<ReturnType<typeof renderModel>>) {
+  const scrollView = result.getByTestId('model-detail-screen');
+  return (
+    scrollView.props as {
+      refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
+    }
+  ).refreshControl;
+}
+
+function pullToRefresh(result: Awaited<ReturnType<typeof renderModel>>): void {
+  getRefreshControl(result)?.props.onRefresh?.();
+}
+
+const manyEndpoints = (count: number) =>
+  Array.from({ length: count }, (_, i) =>
+    endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
+  );
+
+function treeStrings(node: unknown): string[] {
+  const out: string[] = [];
+  const collect = (n: unknown): void => {
+    if (typeof n === 'string') out.push(n);
+    else if (Array.isArray(n)) n.forEach(collect);
+    else if (n && typeof n === 'object') collect((n as { children?: unknown }).children);
+  };
+  collect(node);
+  return out;
+}
+
+function spyOnAnnounce() {
+  return jest.spyOn(AccessibilityInfo, 'announceForAccessibility').mockImplementation(() => {});
+}
+
+function chipColor(
+  result: Awaited<ReturnType<typeof renderModel>>,
+  label: string,
+  hidden = false
+): string {
+  const node = hidden ? result.getByText(label, VIS) : result.getByText(label);
+  const flat = StyleSheet.flatten(node.props.style as never) as Record<string, unknown>;
+  return String(flat.color);
+}
+
+function hasScaledStatCell(
+  node: { props: { style?: unknown }; parent?: unknown },
+  fontScale: number
+): boolean {
+  let current: typeof node | null = node;
+  for (let depth = 0; depth < 8 && current; depth += 1) {
+    const flat = StyleSheet.flatten(current.props.style as never) as Record<string, unknown>;
+    if (flat?.flexBasis === Math.ceil(88 * fontScale)) return true;
+    current = (current.parent as typeof node | null) ?? null;
+  }
+  return false;
+}
+
+function providerPriceStyle(result: Awaited<ReturnType<typeof renderModel>>) {
+  const summary = result.getByLabelText(/Amazon Bedrock, route amazon-bedrock/);
+  const head = (summary.children as unknown[])[0] as {
+    props: { style: unknown };
+    children: unknown[];
+  };
+  const priceColumn = head.children[2] as { props: { style: unknown } };
+  return StyleSheet.flatten(priceColumn.props.style as never) as Record<string, unknown>;
 }
 
 describe('the model detail header', () => {
@@ -267,9 +318,7 @@ describe('model detail providers', () => {
   });
 
   it('caps expanded provider cards at twelve behind a disclosure row', async () => {
-    const many = Array.from({ length: 14 }, (_, i) =>
-      endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
-    );
+    const many = manyEndpoints(14);
     const result = await renderModel(MODEL, many);
 
     await waitFor(() => expect(result.getByText('Provider 1')).toBeTruthy());
@@ -297,12 +346,7 @@ describe('model detail providers', () => {
     // The pull gesture's whole effect is the RefreshControl handler Screen
     // mounts on its ScrollView (`refreshControl` prop): invoking it is the
     // gesture, without simulating touch physics RNTL cannot express.
-    const scrollView = result.getByTestId('model-detail-screen');
-    const refreshControl = (
-      scrollView.props as {
-        refreshControl?: { props: { onRefresh?: () => void } };
-      }
-    ).refreshControl;
+    const refreshControl = getRefreshControl(result);
     expect(typeof refreshControl?.props.onRefresh).toBe('function');
     refreshControl?.props.onRefresh?.();
 
@@ -330,9 +374,9 @@ describe('model detail benchmarks', () => {
 
   it('renders a Design Arena ELO on its own scale — no /100, no full bar, no cross-scale sort', async () => {
     // Design Arena deliberately FIRST in the payload and its ELO (1150) far
-    // above every AA value: a raw cross-scale sort would promote it to the
-    // top with a clamped-full `/100` bar, which is exactly the false claim
-    // this pins against.
+    // above every AA value: a raw cross-scale sort would promote it to the top
+    // with a clamped-full `/100` bar, which is exactly the false claim this pins
+    // against.
     const mixed = {
       ...MODEL,
       benchmarks: {
@@ -370,17 +414,10 @@ describe('model detail benchmarks', () => {
     expect(widths).not.toContain('100%');
     expect(widths).toEqual([]);
 
-    // AA indices still sort strongest-first among themselves, and the ELO
-    // is not promoted above them by its raw magnitude: the /100 values
-    // render (in order) before the ELO value in the tree.
-    const texts: string[] = [];
-    const collectText = (node: unknown): void => {
-      if (typeof node === 'string') texts.push(node);
-      else if (Array.isArray(node)) node.forEach(collectText);
-      else if (node && typeof node === 'object')
-        collectText((node as { children?: unknown }).children);
-    };
-    collectText(result.toJSON());
+    // AA indices still sort strongest-first among themselves, and the ELO is not
+    // promoted above them by its raw magnitude: the /100 values render (in
+    // order) before the ELO value in the tree.
+    const texts = treeStrings(result.toJSON());
     expect(texts.indexOf('52/100')).toBeLessThan(texts.indexOf('1,150'));
     expect(texts.indexOf('38/100')).toBeLessThan(texts.indexOf('1,150'));
     const percentValues = texts.filter((t) => /\/100$/.test(t));
@@ -477,7 +514,7 @@ describe('pricing overrides and free pricing', () => {
   });
 });
 
-describe('model page deep links (item 4)', () => {
+describe('model page deep links', () => {
   it('links the no-providers state to the verified model page', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
     try {
@@ -525,19 +562,13 @@ describe('provider variants: half-priced, unpriced, windows, meta', () => {
     expect(result.getAllByText('In $0.06')).toHaveLength(2);
     expect(result.getByText('Out not published')).toBeTruthy();
     expect(result.getByText('per 1M tokens')).toBeTruthy();
-    const texts: string[] = [];
-    const collect = (node: unknown): void => {
-      if (typeof node === 'string') texts.push(node);
-      else if (Array.isArray(node)) node.forEach(collect);
-      else if (node && typeof node === 'object') collect((node as { children?: unknown }).children);
-    };
-    collect(result.toJSON());
+    const texts = treeStrings(result.toJSON());
     expect(texts.indexOf('Priced Provider')).toBeLessThan(texts.indexOf('Half Provider'));
     const summary = result.getByLabelText(/Half Provider, route half/);
     expect(summary.props.accessibilityLabel).toContain('input $0.06 per 1M tokens');
     // The spoken label must not claim no price was published when the input
-    // fragment that follows announces one: the missing piece is the
-    // *combined* price only.
+    // fragment that follows announces one: the missing piece is the *combined*
+    // price only.
     expect(summary.props.accessibilityLabel).toContain('combined price not published');
     expect(summary.props.accessibilityLabel).not.toContain(', price not published,');
   });
@@ -686,9 +717,7 @@ describe('provider variants: half-priced, unpriced, windows, meta', () => {
   });
 
   it('singularises Show 1 more provider', async () => {
-    const many = Array.from({ length: 13 }, (_, i) =>
-      endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
-    );
+    const many = manyEndpoints(13);
     const result = await renderModel(MODEL, many);
 
     await waitFor(() => expect(result.getByText('Show 1 more provider')).toBeTruthy());
@@ -699,9 +728,7 @@ describe('provider variants: half-priced, unpriced, windows, meta', () => {
   it('shows a providers freshness line of its own', async () => {
     const result = await renderModel();
     await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
-    // Header model freshness + providers-section freshness. The toggle's
-    // label is the visible line now (label-in-name); the action rides in
-    // the hint, so match on the hint-bearing buttons.
+    // Header model freshness + providers-section freshness.
     const freshnessToggles = result
       .getAllByRole('button')
       .filter((node) => String(node.props.accessibilityHint ?? '').includes('Show the exact time'));
@@ -727,10 +754,7 @@ describe('public 404s are not key-blaming errors', () => {
     const calls = fetchModel.mock.calls.length;
     await fireEvent.press(result.getByLabelText('Try again'));
     await waitFor(() => expect(fetchModel.mock.calls.length).toBe(calls + 1));
-    const scrollView = result.getByTestId('model-detail-screen');
-    const refreshControl = (
-      scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
-    ).refreshControl;
+    const refreshControl = getRefreshControl(result);
     expect(typeof refreshControl?.props.onRefresh).toBe('function');
   });
 
@@ -902,9 +926,7 @@ describe('benchmark parsing guards', () => {
 
 describe('copy failure and timer paths', () => {
   it('announces failure and never swaps to Copied when the write resolves false', async () => {
-    const spy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const spy = spyOnAnnounce();
     try {
       mockedClipboard.setStringAsync.mockResolvedValueOnce(false);
       const result = await renderModel();
@@ -920,9 +942,7 @@ describe('copy failure and timer paths', () => {
   });
 
   it('announces failure and never swaps to Copied when the write rejects', async () => {
-    const spy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const spy = spyOnAnnounce();
     try {
       mockedClipboard.setStringAsync.mockRejectedValueOnce(new Error('denied'));
       const result = await renderModel();
@@ -996,10 +1016,10 @@ describe('offline first load', () => {
       const result = await renderScreen(<ModelDetailScreen />);
       await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
       expect(result.queryAllByLabelText('Loading')).toHaveLength(0);
-      // A paused (offline) refetch is not fetching, but it is still pending:
-      // the retry must read as disabled rather than a live no-op tap — and
-      // not busy: paused is split from busy so no spinner fakes "working"
-      // while TanStack holds the read.
+      // A paused (offline) refetch is not fetching, but it is still pending: the
+      // retry must read as disabled rather than a live no-op tap — and not busy:
+      // paused is split from busy so no spinner fakes "working" while TanStack
+      // holds the read.
       const retry = result.getByLabelText('Try again');
       expect(retry.props.accessibilityState).toMatchObject({ disabled: true, busy: false });
     } finally {
@@ -1007,15 +1027,6 @@ describe('offline first load', () => {
     }
   });
 });
-
-/** Invokes the Screen pull-to-refresh handler (the gesture RNTL cannot fake). */
-function pullToRefresh(result: Awaited<ReturnType<typeof renderModel>>): void {
-  const scrollView = result.getByTestId('model-detail-screen');
-  const refreshControl = (
-    scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
-  ).refreshControl;
-  refreshControl?.props.onRefresh?.();
-}
 
 describe('copyable targets: glyph, hitSlop, race guards', () => {
   it('reaches 44pt on native via hitSlop, with a rounded pressed/focused wash', async () => {
@@ -1025,9 +1036,9 @@ describe('copyable targets: glyph, hitSlop, race guards', () => {
     if (Platform.OS !== 'web') {
       expect(copy.props.hitSlop).toEqual({ top: 13, bottom: 13 });
     }
-    // The host node's style is pre-resolved at rest: no reserved 44pt box,
-    // and the radius the pressed/focused washes paint inside is already on
-    // the base style (RNTL 14 exposes no composite style callback).
+    // The host node's style is pre-resolved at rest: no reserved 44pt box, and
+    // the radius the pressed/focused washes paint inside is already on the base
+    // style (RNTL 14 exposes no composite style callback).
     const styleAtRest = StyleSheet.flatten(copy.props.style as never) as Record<string, unknown>;
     expect(styleAtRest.minHeight).toBeUndefined();
     expect(styleAtRest.borderRadius).toBe(themes.dark.radius.sm);
@@ -1037,9 +1048,7 @@ describe('copyable targets: glyph, hitSlop, race guards', () => {
   });
 
   it('ignores a clipboard write that resolves after unmount', async () => {
-    const spy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const spy = spyOnAnnounce();
     let resolveCopy: (value: boolean) => void = () => {};
     mockedClipboard.setStringAsync.mockImplementationOnce(
       () =>
@@ -1111,13 +1120,7 @@ describe('provider status tones', () => {
     await waitFor(() => expect(result.getByText('Negated')).toBeTruthy());
     // Chip tone is ink: each tone paints its label in a token fg colour.
     // Assert the rendered colour resolves to that tone's fg in either theme.
-    const fgOf = (label: string): string => {
-      const flat = StyleSheet.flatten(result.getByText(label, VIS).props.style as never) as Record<
-        string,
-        unknown
-      >;
-      return String(flat.color);
-    };
+    const fgOf = (label: string) => chipColor(result, label, true);
     const inTone = (label: string, tone: 'success' | 'warning' | 'danger' | 'textSecondary') =>
       [themes.dark, themes.light].some((theme) => fgOf(label) === theme.colors[tone]);
     expect(inTone('Not operational', 'danger')).toBe(true);
@@ -1256,9 +1259,7 @@ describe('provider reveal past the 36 cap', () => {
   it('steps 12 → 24 → 36 across frames, then swaps the button for the external link', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
     try {
-      const many = Array.from({ length: 40 }, (_, i) =>
-        endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
-      );
+      const many = manyEndpoints(40);
       const result = await renderModel(MODEL, many);
       await waitFor(() => expect(result.getByText('Provider 12')).toBeTruthy());
       expect(result.queryByText('Provider 13')).toBeNull();
@@ -1284,9 +1285,7 @@ describe('provider reveal past the 36 cap', () => {
 describe('external links never fail silently', () => {
   it('announces when no browser handles the model page', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(false);
-    const spy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const spy = spyOnAnnounce();
     try {
       const result = await renderModel(MODEL, []);
       await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
@@ -1379,8 +1378,8 @@ describe('midnight-start override chip', () => {
 describe('provider icons are gated on the endpoints arriving', () => {
   it('does not fire the all-providers icons read while endpoints are pending', async () => {
     // Gated on endpoints, not the model record: a catalog-seeded model is
-    // defined on frame one, so a model gate never delayed anything on the
-    // tap-through path — the third request still fired during the push.
+    // defined on frame one, so a model gate never delayed anything on the tap-
+    // through path — the third request still fired during the push.
     let resolveEndpoints: (value: typeof ENDPOINTS) => void = () => {};
     (mockedOpenrouter.fetchModelEndpoints as unknown as jest.Mock).mockImplementationOnce(
       () =>
@@ -1404,7 +1403,7 @@ describe('provider icons are gated on the endpoints arriving', () => {
   });
 });
 
-describe('spillover fixes: free tones, price guards, weekday dedupe, refresh latch', () => {
+describe('free tones, price guards, weekday dedupe, refresh latch', () => {
   it('paints the header Free chip and the Free stat in the one success tone', async () => {
     const result = await renderModel({
       ...MODEL,
@@ -1500,10 +1499,7 @@ describe('spillover fixes: free tones, price guards, weekday dedupe, refresh lat
     const fetchModel = mockedOpenrouter.fetchModel as unknown as jest.Mock;
     const before = fetchModel.mock.calls.length;
 
-    const scrollView = result.getByTestId('model-detail-screen');
-    const onRefresh = (
-      scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
-    ).refreshControl?.props.onRefresh;
+    const onRefresh = getRefreshControl(result)?.props.onRefresh;
     expect(typeof onRefresh).toBe('function');
     onRefresh?.();
     onRefresh?.();
@@ -1519,16 +1515,9 @@ describe('spillover fixes: free tones, price guards, weekday dedupe, refresh lat
     try {
       const result = await renderModel();
       await waitFor(() => expect(result.getByText('Blended')).toBeTruthy());
-      const hasScaledBasis = (node: { props: { style?: unknown }; parent?: unknown }) => {
-        let current: typeof node | null = node;
-        for (let depth = 0; depth < 8 && current; depth += 1) {
-          const flat = StyleSheet.flatten(current.props.style as never) as Record<string, unknown>;
-          if (flat?.flexBasis === Math.ceil(88 * 2)) return true;
-          current = (current.parent as typeof node | null) ?? null;
-        }
-        return false;
-      };
-      const scaled = result.getAllByText(/\$0\.3/).some((node) => hasScaledBasis(node as never));
+      const scaled = result
+        .getAllByText(/\$0\.3/)
+        .some((node) => hasScaledStatCell(node as never, 2));
       expect(scaled).toBe(true);
     } finally {
       spy.mockRestore();
@@ -1552,11 +1541,7 @@ describe('provider price column and header order (layout fixes)', () => {
     expect(headStyle.alignItems).toBe('flex-start');
     // The price column is the head's third child: fixed, shrink-proof width
     // so the caption can no longer wrap variably by provider name.
-    const priceColumn = head.children[2] as { props: { style: unknown } };
-    const priceStyle = StyleSheet.flatten(priceColumn.props.style as never) as Record<
-      string,
-      unknown
-    >;
+    const priceStyle = providerPriceStyle(result);
     expect(priceStyle.flexShrink).toBe(0);
     expect(priceStyle.width).toBe(116);
     // Blended stays prominent, In/Out sit directly under it, and the old
@@ -1572,13 +1557,7 @@ describe('provider price column and header order (layout fixes)', () => {
   it('renders benchmarks above the providers section', async () => {
     const result = await renderModel();
     await waitFor(() => expect(result.getByText('Artificial Analysis benchmarks')).toBeTruthy());
-    const texts: string[] = [];
-    const collect = (node: unknown): void => {
-      if (typeof node === 'string') texts.push(node);
-      else if (Array.isArray(node)) node.forEach(collect);
-      else if (node && typeof node === 'object') collect((node as { children?: unknown }).children);
-    };
-    collect(result.toJSON());
+    const texts = treeStrings(result.toJSON());
     expect(texts.indexOf('Pricing — per 1M tokens')).toBeLessThan(
       texts.indexOf('Artificial Analysis benchmarks')
     );
@@ -1588,13 +1567,7 @@ describe('provider price column and header order (layout fixes)', () => {
   });
 
   it('paints a passed removal date danger and an upcoming one warning', async () => {
-    const fgOf = (result: Awaited<ReturnType<typeof renderModel>>, label: string): string => {
-      const flat = StyleSheet.flatten(result.getByText(label).props.style as never) as Record<
-        string,
-        unknown
-      >;
-      return String(flat.color);
-    };
+    const fgOf = chipColor;
     const past = await renderModel({ ...MODEL, expiration_date: '2000-01-01' });
     await waitFor(() => expect(past.getByText(/has passed/)).toBeTruthy());
     const pastColor = fgOf(past, 'Removal date Jan 1, 2000 has passed');
@@ -1714,13 +1687,7 @@ describe('mixed benchmark attribution, sanitisation and bounds', () => {
     await waitFor(() => expect(result.getByText('Design Arena · website ELO')).toBeTruthy());
     expect(result.getByText('Artificial Analysis · Coding index')).toBeTruthy();
     expect(result.getByText('Evilgroup · Metric')).toBeTruthy();
-    const strings: string[] = [];
-    const collect = (node: unknown): void => {
-      if (typeof node === 'string') strings.push(node);
-      else if (Array.isArray(node)) node.forEach(collect);
-      else if (node && typeof node === 'object') collect((node as { children?: unknown }).children);
-    };
-    collect(result.toJSON());
+    const strings = treeStrings(result.toJSON());
     expect(strings.some((t) => t.includes(RLO) || t.includes(LRI))).toBe(false);
   });
 
@@ -1747,13 +1714,7 @@ describe('description sanitisation and cap', () => {
       description: `Price is $5${RLO} today, honestly.`,
     });
     await waitFor(() => expect(result.getByText('Price is $5 today, honestly.')).toBeTruthy());
-    const strings: string[] = [];
-    const collect = (node: unknown): void => {
-      if (typeof node === 'string') strings.push(node);
-      else if (Array.isArray(node)) node.forEach(collect);
-      else if (node && typeof node === 'object') collect((node as { children?: unknown }).children);
-    };
-    collect(result.toJSON());
+    const strings = treeStrings(result.toJSON());
     expect(strings.some((t) => t.includes(RLO))).toBe(false);
   });
 
@@ -1840,11 +1801,8 @@ describe('providers PartialNotice retry busy state', () => {
 });
 
 describe('copyable keyed remount clears the Copied swap', () => {
-  // The mechanism pinned here is the callers' `key={value}`: a value
-  // change remounts CopyableText and resets its state. (A value-change
-  // effect inside the component was dead code under keyed callers — every
-  // caller keys by value — and was removed; this test would pass with or
-  // without it, so it now names the remount contract it actually pins.)
+  // The mechanism pinned here is the callers' `key={value}`: a value change
+  // remounts CopyableText and resets its state.
   it('does not stick on Copied when the base slug changes inside the feedback window', async () => {
     mockedClipboard.setStringAsync.mockClear();
     mockedClipboard.setStringAsync.mockResolvedValue(true);
@@ -1858,9 +1816,9 @@ describe('copyable keyed remount clears the Copied swap', () => {
     await fireEvent.press(result.getByLabelText('Copy base model ID amazon/nova-lite-1.0-v2'));
     await waitFor(() => expect(result.getByText('Copied')).toBeTruthy());
 
-    // A late refresh lands a different canonical slug while the 2s Copied
-    // window is still open: the control must show the new identifier, not
-    // claim the new value was copied (the clipboard holds the old one).
+    // A late refresh lands a different canonical slug while the 2s Copied window
+    // is still open: the control must show the new identifier, not claim the new
+    // value was copied (the clipboard holds the old one).
     (mockedOpenrouter.fetchModel as unknown as jest.Mock).mockResolvedValueOnce({
       ...MODEL,
       canonical_slug: 'amazon/nova-lite-1.0-v3',
@@ -1875,10 +1833,7 @@ describe('copyable keyed remount clears the Copied swap', () => {
 });
 
 describe('provider reveal focus moves on every platform', () => {
-  const manyProviders = () =>
-    Array.from({ length: 13 }, (_, i) =>
-      endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
-    );
+  const manyProviders = () => manyEndpoints(13);
 
   it('moves accessibility focus to the first new card on iOS', async () => {
     const focusSpy = jest
@@ -1901,9 +1856,7 @@ describe('provider reveal focus moves on every platform', () => {
     const focusSpy = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
       .mockImplementation(() => {});
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyOnAnnounce();
     try {
       const result = await renderModel(MODEL, manyProviders());
       await waitFor(() => expect(result.getByText('Provider 12')).toBeTruthy());
@@ -1924,12 +1877,12 @@ describe('provider reveal focus moves on every platform', () => {
   });
 });
 
-describe('gauntlet round 8: caption direction folds surcharges (#0)', () => {
+describe('caption direction folds surcharges', () => {
   it('never captions a cache-only repricing at base token rates as the same rate', async () => {
     // Mirrors the provider-chip test ('never chips a cache-only provider
-    // override as Same rate') at model level: token rates unchanged above
-    // the threshold, cache-read doubles — the caption must not claim the
-    // same rate applies, directly above the override row showing otherwise.
+    // override as Same rate') at model level: token rates unchanged above the
+    // threshold, cache-read doubles — the caption must not claim the same rate
+    // applies, directly above the override row showing otherwise.
     const result = await renderModel({
       ...MODEL,
       pricing: {
@@ -2018,7 +1971,7 @@ describe('gauntlet round 8: caption direction folds surcharges (#0)', () => {
   });
 });
 
-describe('gauntlet round 8: endpoint max output vs the model maximum (#1)', () => {
+describe('endpoint max output vs the model maximum', () => {
   it('does not call an endpoint limited when its max equals the model maximum', async () => {
     // Default fixture endpoint (4096) equals MODEL top_provider (4096): the
     // Capabilities card already states the figure, so no card may imply a
@@ -2042,11 +1995,9 @@ describe('gauntlet round 8: endpoint max output vs the model maximum (#1)', () =
   });
 });
 
-describe('gauntlet round 8: cheapest tie at display precision (#10)', () => {
+describe('cheapest tie at display precision', () => {
   it('chips both 1-ulp-apart $3 blends as Joint cheapest', async () => {
-    // 0.1 + 2.9 blends to 3.0000000000000004 in float; 1.5 + 1.5 to exactly
-    // 3. Both display "$3" — strict equality crowned the second row sole
-    // Cheapest and chipped nothing on its twin.
+    // 0.1 + 2.9 blends to 3.0000000000000004 in float; 1.5 + 1.5 to exactly 3.
     const result = await renderModel(MODEL, [
       endpoint('Split A', 'split-a', 0.0000001, 0.0000029),
       endpoint('Split B', 'split-b', 0.0000015, 0.0000015),
@@ -2056,7 +2007,7 @@ describe('gauntlet round 8: cheapest tie at display precision (#10)', () => {
   });
 });
 
-describe('gauntlet round 8: chipless provider cards carry no phantom chip gap (#5)', () => {
+describe('chipless provider cards carry no phantom chip gap', () => {
   it('mounts no chip wrap on a card that earns no chips', async () => {
     const result = await renderModel(MODEL, [
       endpoint('Cheap', 'cheap', 0.00000006, 0.00000024),
@@ -2068,30 +2019,21 @@ describe('gauntlet round 8: chipless provider cards carry no phantom chip gap (#
     ]);
     await waitFor(() => expect(result.getByText('Bare')).toBeTruthy());
     const summary = result.getByLabelText(/Bare,/);
-    // The card body (flex column with gap) wraps the spoken head; with no
-    // tag and no chips the head is its only child — the always-mounted
-    // empty chip wrap used to add a phantom 8dp gap after it.
+    // The card body (flex column with gap) wraps the spoken head; with no tag
+    // and no chips the head is its only child — the always-mounted empty chip
+    // wrap used to add a phantom 8dp gap after it.
     const body = summary.parent as unknown as { children?: unknown[] };
     expect(body.children).toHaveLength(1);
   });
 });
 
-describe('gauntlet round 8: price column cap at AX sizes (#4)', () => {
+describe('price column cap at AX sizes', () => {
   it('caps the scaled provider price column instead of growing without bound', async () => {
     const scaleSpy = givenFontScale(3);
     try {
       const result = await renderModel();
       await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
-      const summary = result.getByLabelText(/Amazon Bedrock, route amazon-bedrock/);
-      const head = (summary.children as unknown[])[0] as {
-        props: { style: unknown };
-        children: unknown[];
-      };
-      const priceColumn = head.children[2] as { props: { style: unknown } };
-      const priceStyle = StyleSheet.flatten(priceColumn.props.style as never) as Record<
-        string,
-        unknown
-      >;
+      const priceStyle = providerPriceStyle(result);
       // 116 * 3 = 348 uncapped would crush the name column; the cap is 168.
       expect(priceStyle.width).toBe(168);
     } finally {
@@ -2100,7 +2042,7 @@ describe('gauntlet round 8: price column cap at AX sizes (#4)', () => {
   });
 });
 
-describe('gauntlet round 8: providers intro only with providers (#7)', () => {
+describe('providers intro only with providers', () => {
   it('does not claim cheapest-first sorting above the empty surface', async () => {
     const result = await renderModel(MODEL, []);
     await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
@@ -2108,7 +2050,7 @@ describe('gauntlet round 8: providers intro only with providers (#7)', () => {
   });
 });
 
-describe('gauntlet round 8: external-link copy matches the link (#8)', () => {
+describe('external-link copy matches the link', () => {
   it('suppresses the model-page sentence when no page URL exists', async () => {
     const result = await renderModel({ ...MODEL, id: 'bad id model' }, []);
     await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
@@ -2117,9 +2059,7 @@ describe('gauntlet round 8: external-link copy matches the link (#8)', () => {
   });
 
   it('falls back to Show fewer at the 36 cap when no page URL exists', async () => {
-    const many = Array.from({ length: 40 }, (_, i) =>
-      endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
-    );
+    const many = manyEndpoints(40);
     const result = await renderModel({ ...MODEL, id: 'bad id model' }, many);
     await waitFor(() => expect(result.getByText('Provider 12')).toBeTruthy());
     await fireEvent.press(result.getByText('Show 12 more providers'));
@@ -2133,7 +2073,7 @@ describe('gauntlet round 8: external-link copy matches the link (#8)', () => {
   });
 });
 
-describe('gauntlet round 8: Retry-After gates refresh paths (#3, #11)', () => {
+describe('Retry-After gates refresh paths (#3, #11)', () => {
   it('refuses a second pull while the endpoints wait still runs', async () => {
     const result = await renderModel();
     await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
@@ -2176,7 +2116,7 @@ describe('gauntlet round 8: Retry-After gates refresh paths (#3, #11)', () => {
   });
 });
 
-describe('gauntlet round 8: benchmark metric strip covers the full class (#12)', () => {
+describe('benchmark metric strip covers the full class', () => {
   it('strips word-joiner and tag characters from metric keys', async () => {
     const WJ = String.fromCharCode(0x2060);
     const TAG_A = String.fromCodePoint(0xe0041);
@@ -2187,23 +2127,17 @@ describe('gauntlet round 8: benchmark metric strip covers the full class (#12)',
       },
     });
     await waitFor(() => expect(result.getByText('Mmluxx')).toBeTruthy());
-    const strings: string[] = [];
-    const collect = (node: unknown): void => {
-      if (typeof node === 'string') strings.push(node);
-      else if (Array.isArray(node)) node.forEach(collect);
-      else if (node && typeof node === 'object') collect((node as { children?: unknown }).children);
-    };
-    collect(result.toJSON());
+    const strings = treeStrings(result.toJSON());
     expect(strings.some((t) => t.includes(WJ) || t.includes(TAG_A))).toBe(false);
   });
 });
 
-describe('spillover: a mid-session Dynamic Type change resizes columns (#1)', () => {
+describe('a mid-session Dynamic Type change resizes columns', () => {
   it('resizes the stat cells and price column on a live fontScale change, without a remount', async () => {
     // The root reads the shared `useDisplayFontScale` store, whose single
-    // refcounted Dimensions subscription is captured here — firing the
-    // captured handlers is the OS enlarged-type-in-Settings event. The old
-    // one-shot PixelRatio reads kept the mount scale forever.
+    // refcounted Dimensions subscription is captured here — firing the captured
+    // handlers is the OS enlarged-type-in-Settings event. The old one-shot
+    // PixelRatio reads kept the mount scale forever.
     const scaleSpy = givenFontScale(1);
     const changeHandlers: ((event: {
       window: { width: number; height: number; scale: number; fontScale: number };
@@ -2220,31 +2154,13 @@ describe('spillover: a mid-session Dynamic Type change resizes columns (#1)', ()
       const result = await renderModel();
       await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
       expect(changeHandlers.length).toBeGreaterThan(0);
-      const priceWidth = () => {
-        const summary = result.getByLabelText(/Amazon Bedrock, route amazon-bedrock/);
-        const head = (summary.children as unknown[])[0] as {
-          props: { style: unknown };
-          children: unknown[];
-        };
-        const priceColumn = head.children[2] as { props: { style: unknown } };
-        return (StyleSheet.flatten(priceColumn.props.style as never) as Record<string, unknown>)
-          .width;
-      };
-      const hasScaledBasis = (node: { props: { style?: unknown }; parent?: unknown }) => {
-        let current: typeof node | null = node;
-        for (let depth = 0; depth < 8 && current; depth += 1) {
-          const flat = StyleSheet.flatten(current.props.style as never) as Record<string, unknown>;
-          if (flat?.flexBasis === Math.ceil(88 * 2)) return true;
-          current = (current.parent as typeof node | null) ?? null;
-        }
-        return false;
-      };
+      const priceWidth = () => providerPriceStyle(result).width;
       // At 1x the column is the base width and the stat cells carry no
       // scaled basis.
       expect(priceWidth()).toBe(116);
-      expect(result.getAllByText(/\$0\.3/).some((node) => hasScaledBasis(node as never))).toBe(
-        false
-      );
+      expect(
+        result.getAllByText(/\$0\.3/).some((node) => hasScaledStatCell(node as never, 2))
+      ).toBe(false);
 
       const frame = { width: 360, height: 740, scale: 2, fontScale: 2 };
       await act(async () => {
@@ -2254,9 +2170,9 @@ describe('spillover: a mid-session Dynamic Type change resizes columns (#1)', ()
       // 116 × 2 capped at 168; the stat-cell basis grows to 88 × 2 — on this
       // same mount, no remount or reload.
       expect(priceWidth()).toBe(168);
-      expect(result.getAllByText(/\$0\.3/).some((node) => hasScaledBasis(node as never))).toBe(
-        true
-      );
+      expect(
+        result.getAllByText(/\$0\.3/).some((node) => hasScaledStatCell(node as never, 2))
+      ).toBe(true);
     } finally {
       scaleSpy.mockRestore();
       dimensionsSpy.mockRestore();
@@ -2264,7 +2180,7 @@ describe('spillover: a mid-session Dynamic Type change resizes columns (#1)', ()
   });
 });
 
-describe('spillover: non-retryable first-load failures still offer a remedy (#14)', () => {
+describe('non-retryable first-load failures still offer a remedy', () => {
   it('carries a manual Try again on a parse-failed model first load, and it re-asks', async () => {
     givenApi({ fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
     givenApiFailure(
@@ -2315,15 +2231,15 @@ describe('spillover: non-retryable first-load failures still offer a remedy (#14
   });
 });
 
-describe('gauntlet round 9 (#0): Retry-After expiry re-enables detail retries with no interaction', () => {
-  // Blurred on purpose: it removes every other re-render source at the
-  // deadline (the query layer's auto-refetch timer and the PartialNotice
-  // countdown are both focus-gated, in production too), so only the
-  // root's own wake can re-enable Try again — a focused advance would be
-  // masked by the auto-refetch settling and clearing the error through an
-  // ordinary re-render. The PartialNotice `disabledUntil` self-enable is
-  // pinned at the primitive in the States suite; here the detail-level
-  // contract is that neither control stays frozen past the deadline.
+describe('Retry-After expiry re-enables detail retries with no interaction', () => {
+  // Blurred on purpose: it removes every other re-render source at the deadline
+  // (the query layer's auto-refetch timer and the PartialNotice countdown are
+  // both focus-gated, in production too), so only the root's own wake can re-
+  // enable Try again — a focused advance would be masked by the auto-refetch
+  // settling and clearing the error through an ordinary re-render. The
+  // PartialNotice `disabledUntil` self-enable is pinned at the primitive in the
+  // States suite; here the detail-level contract is that neither control stays
+  // frozen past the deadline.
   async function givenEmptySurface429() {
     const result = await renderModel(MODEL, []);
     await waitFor(() => expect(result.getByText('No providers published')).toBeTruthy());
@@ -2363,11 +2279,9 @@ describe('gauntlet round 9 (#0): Retry-After expiry re-enables detail retries wi
   });
 });
 
-describe('gauntlet round 9 (#1): first-load errors announce on native', () => {
+describe('first-load errors announce on native', () => {
   it('announces a model first-load error that replaces the skeleton', async () => {
-    const spy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const spy = spyOnAnnounce();
     try {
       givenApi({ fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
       givenApiFailure(
@@ -2386,9 +2300,7 @@ describe('gauntlet round 9 (#1): first-load errors announce on native', () => {
   it('announces a failed refresh behind retained providers (PartialNotice transition)', async () => {
     const result = await renderModel();
     await waitFor(() => expect(result.getByText('Amazon Bedrock')).toBeTruthy());
-    const spy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const spy = spyOnAnnounce();
     try {
       (mockedOpenrouter.fetchModelEndpoints as unknown as jest.Mock).mockRejectedValueOnce(
         new ApiError({ kind: 'server', message: 'boom' })
@@ -2402,7 +2314,7 @@ describe('gauntlet round 9 (#1): first-load errors announce on native', () => {
   });
 });
 
-describe('gauntlet round 9 (#2): cross-entry conditional pricing is not condition-blind', () => {
+describe('cross-entry conditional pricing is not condition-blind', () => {
   it('defeats the strong base-rate caption when a separate clock entry reprices every size', async () => {
     const result = await renderModel({
       ...MODEL,
@@ -2443,10 +2355,10 @@ describe('gauntlet round 9 (#2): cross-entry conditional pricing is not conditio
   });
 });
 
-describe('gauntlet round 9 (#3): large type uncaps provider and benchmark labels', () => {
-  // Separate its: the shared font-scale store seeds on first subscribe, so
-  // a second scale inside the same still-mounted tree would not re-seed
-  // (the mid-session-change case is pinned by the spillover suite above).
+describe('large type uncaps provider and benchmark labels', () => {
+  // Separate its: the shared font-scale store seeds on first subscribe, so a
+  // second scale inside the same still-mounted tree would not re-seed (the mid-
+  // session-change case is pinned by the Dynamic Type suite above).
   it('keeps the 2-line caps at 1x', async () => {
     const scaleSpy = givenFontScale(1);
     try {
@@ -2485,7 +2397,7 @@ describe('gauntlet round 9 (#3): large type uncaps provider and benchmark labels
   });
 });
 
-describe('gauntlet round 9 (#4): early branches wire pull-to-refresh', () => {
+describe('early branches wire pull-to-refresh', () => {
   it('wires onRefresh on the offline first-load branch', async () => {
     givenApi({ fetchModel: MODEL, fetchModelEndpoints: ENDPOINTS, fetchProviderIcons: [] });
     setSearchParams({ id: MODEL.id });
@@ -2493,10 +2405,7 @@ describe('gauntlet round 9 (#4): early branches wire pull-to-refresh', () => {
     try {
       const result = await renderScreen(<ModelDetailScreen />);
       await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
-      const scrollView = result.getByTestId('model-detail-screen');
-      const refreshControl = (
-        scrollView.props as { refreshControl?: { props: { onRefresh?: () => void } } }
-      ).refreshControl;
+      const refreshControl = getRefreshControl(result);
       expect(typeof refreshControl?.props.onRefresh).toBe('function');
     } finally {
       onlineManager.setOnline(true);
@@ -2511,31 +2420,22 @@ describe('gauntlet round 9 (#4): early branches wire pull-to-refresh', () => {
     setSearchParams({ id: MODEL.id });
     const result = await renderScreen(<ModelDetailScreen />);
     await waitFor(() => expect(result.getByTestId('model-detail-screen')).toBeTruthy());
-    const scrollView = result.getByTestId('model-detail-screen');
-    const refreshControl = (
-      scrollView.props as {
-        refreshControl?: { props: { onRefresh?: () => void; refreshing?: boolean } };
-      }
-    ).refreshControl;
+    const refreshControl = getRefreshControl(result);
     expect(typeof refreshControl?.props.onRefresh).toBe('function');
     // `refreshing` is wired too (a boolean latch prop forwarded into the
-    // RefreshControl); the bare branch rendered no control at all. A
-    // fetch-count assert would be wrong here: the first read is still in
-    // flight, so a pull correctly dedupes onto it instead of re-calling.
+    // RefreshControl); the bare branch rendered no control at all.
     expect(typeof refreshControl?.props.refreshing).toBe('boolean');
     refreshControl?.props.onRefresh?.();
     await act(async () => {});
   });
 });
 
-describe('gauntlet round 9 (#5): web reveal focus lands on a named group', () => {
+describe('web reveal focus lands on a named group', () => {
   it('gives the web head target role=group + tabIndex -1 so its label is honoured', async () => {
     const originalOS = Platform.OS;
     (Platform as { OS: string }).OS = 'web';
     try {
-      const many = Array.from({ length: 13 }, (_, i) =>
-        endpoint(`Provider ${i + 1}`, `provider-${i + 1}`, 0.000001 * (i + 1), 0.000002 * (i + 1))
-      );
+      const many = manyEndpoints(13);
       const result = await renderModel(MODEL, many);
       await waitFor(() => expect(result.getByText('Provider 12')).toBeTruthy());
       await fireEvent.press(result.getByText('Show 1 more provider'));
@@ -2550,7 +2450,7 @@ describe('gauntlet round 9 (#5): web reveal focus lands on a named group', () =>
   });
 });
 
-describe('gauntlet round 9 (#6): identical external links carry distinct names', () => {
+describe('identical external links carry distinct names', () => {
   it('names the params, benchmarks and providers links distinctly, visible label unchanged', async () => {
     const result = await renderModel(
       {

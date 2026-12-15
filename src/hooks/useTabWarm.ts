@@ -1,21 +1,14 @@
 /**
- * When a tab's queries may start.
+ * When a tab's queries may start. Native tabs mount all screens at launch,
+ * so without this gate every tab's queries fire in the first frame. A tab is
+ * *warm* once focused, or once launch settles (`WARM_AFTER_MS`), whichever is
+ * first; warmth is never lost. Always `true` outside native tabs (and in
+ * tests, where the router mock reports every screen focused).
  *
- * Native tabs mount all five screens at launch, so every tab's queries used
- * to fire in the first frame: thirteen requests on a cold start, including
- * the megabyte model catalog, all contending on one radio with the six the
- * Overview actually needs to put a balance on screen. A tab the user is not
- * looking at does not need its data yet.
- *
- * A tab is *warm* once it has been focused, or once the launch has had a
- * moment to settle (`WARM_AFTER_MS`), whichever comes first — so a blurred
- * tab still pre-reads its data a few seconds in, and opening it later finds
- * rows rather than a skeleton. Warmth is never lost: a query that has started
- * keeps its cache and its cadence when the tab is blurred again.
- *
- * Returns `true` outside native tabs (a stack route is only mounted while it
- * is on screen, so it is always warm), and in tests, where the router mock
- * reports every screen focused.
+ * This module also holds the shared `useTabFocused` / `useIsAppActive` /
+ * `useIsOnline` external stores: one native subscription per navigation /
+ * app, however many consumers (screen roots, query hooks, chart and logo
+ * leaves) read them.
  */
 
 import { onlineManager } from '@tanstack/react-query';
@@ -26,11 +19,18 @@ import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 /** Long enough for the focused tab's first burst of requests to be answered. */
 export const WARM_AFTER_MS = 4_000;
 
-/**
- * The slice of a navigation object the shared focus store below needs.
- * `useNavigation?.()` is the connect-screen precedent: the cast keeps the
- * store tolerant of partial fakes (and of the absent hook in router stubs).
- */
+/** Maximum deferral of a settled warm-up while interactions are running. */
+export const WARM_MAX_DEFERRAL_MS = 3_000;
+
+/** Shared server snapshot for every `useSyncExternalStore` below. */
+const getServerSnapshot = (): boolean => true;
+
+/** Iterate a copy: a listener may unsubscribe (unmount) inside its callback. */
+function notifyAll(listeners: Set<() => void>): void {
+  for (const listener of [...listeners]) listener();
+}
+
+/** The slice of a navigation object the shared focus store needs. */
 interface TabFocusNavigationLike {
   isFocused?: () => boolean;
   addListener?: (event: 'focus' | 'blur', handler: () => void) => () => void;
@@ -43,12 +43,8 @@ interface TabFocusEntry {
   unsubscribeBlur: (() => void) | undefined;
 }
 
-/**
- * One focus entry per navigation object, shared by every `useTabFocused`
- * consumer under that navigation: the screen roots and query hooks, the
- * chart leaves, and every `VendorLogo` on the screen. Keyed weakly so an
- * entry follows its navigation's lifetime.
- */
+/** One focus entry per navigation object, shared by every consumer under it
+ * and keyed weakly so it follows the navigation's lifetime. */
 const tabFocusEntries = new WeakMap<object, TabFocusEntry>();
 
 function getTabFocusEntry(navigation: TabFocusNavigationLike): TabFocusEntry {
@@ -65,75 +61,64 @@ function getTabFocusEntry(navigation: TabFocusNavigationLike): TabFocusEntry {
   return entry;
 }
 
-function notifyTabFocusEntry(entry: TabFocusEntry): void {
-  // Iterate a copy: a listener may unsubscribe (unmount) inside its callback.
-  for (const listener of [...entry.listeners]) listener();
+/** Attach the single focus/blur pair for an entry (first consumer wins) and
+ * re-sync against `isFocused()` in case a transition raced the attach. */
+function attachTabFocusPair(entry: TabFocusEntry, navigation: TabFocusNavigationLike): void {
+  if (entry.unsubscribeFocus || entry.unsubscribeBlur) return;
+  const setFocused = (focused: boolean) => () => {
+    if (entry.focused === focused) return;
+    entry.focused = focused;
+    notifyAll(entry.listeners);
+  };
+  entry.unsubscribeFocus = navigation.addListener?.('focus', setFocused(true));
+  entry.unsubscribeBlur = navigation.addListener?.('blur', setFocused(false));
+  const nowFocused = navigation.isFocused?.();
+  if (nowFocused !== undefined && nowFocused !== entry.focused) {
+    entry.focused = nowFocused;
+    notifyAll(entry.listeners);
+  }
 }
 
-function getServerTabFocusSnapshot(): boolean {
-  return true;
+function detachTabFocusPair(entry: TabFocusEntry): void {
+  entry.unsubscribeFocus?.();
+  entry.unsubscribeBlur?.();
+  entry.unsubscribeFocus = undefined;
+  entry.unsubscribeBlur = undefined;
 }
 
 /**
- * Whether the calling screen's tab is the one on screen right now.
- *
- * `NativeTabs` keeps every tab mounted for the whole session, so "mounted"
- * says nothing about "visible": without this gate each blurred tab's
- * `refetchInterval` polls forever (~19 requests/min across five tabs on a
- * management session) and re-parses payloads on the JS thread while the user
- * scrolls another tab. Polling hooks gate their interval on this; the warm
- * latch below still governs only the *first* fetch.
- *
- * Backed by one shared external store per navigation (the `useIsOnline` /
- * `useIsAppActive` pattern above), not a per-instance `useIsFocused`: each
- * old call registered its own focus/blur listener pair on the screen's
- * navigation, so a list's worth of `VendorLogo` leaves (and chart leaves)
- * fanned dozens of subscriptions out on every tab switch. Now the first
- * consumer under a navigation attaches the single pair and the rest join
- * its listener set; semantics are unchanged (the nearest screen's focus),
- * which is why the store is keyed by navigation rather than one global
- * boolean — a blurred tab must still read `false` while a sibling reads
- * `true`.
- *
- * Defaults to `true` outside native tabs and where the router reports no
- * focus state (a stack route is mounted only while on screen), matching
- * `useTabWarm`'s contract.
+ * Focus fallback when there is no navigation to share (a router stub, or a
+ * consumer outside any navigator): read `useIsFocused` directly, defaulting
+ * unknown (`null`) to focused. The branch is decided by the module shape,
+ * which never changes within a session, so hook order stays constant.
+ */
+function useFallbackFocused(navigation: TabFocusNavigationLike | null | undefined): boolean {
+  let fallbackFocused: boolean | null | undefined;
+  if (!navigation) {
+    // eslint-disable-next-line react-hooks/rules-of-hooks -- environment-stable branch (see above)
+    fallbackFocused = useIsFocused();
+  }
+  return fallbackFocused ?? true;
+}
+
+/**
+ * Whether the calling screen's tab is on screen right now (`NativeTabs`
+ * keeps every tab mounted, so mounted ≠ visible). Polling hooks gate their
+ * interval on this; the warm latch below governs only the first fetch.
+ * One shared pair per navigation instead of a pair per call site.
  */
 export function useTabFocused(): boolean {
   const navigation = useNavigation?.() as unknown as TabFocusNavigationLike | null | undefined;
-  // Stable per navigation identity, so React subscribes once per mount
-  // instead of re-subscribing on every render (the `useIsOnline` rule). The
-  // first consumer under a navigation attaches the single focus/blur pair;
-  // later consumers only join the entry's listener set, and the pair comes
-  // off when the last consumer leaves.
   const subscribe = useCallback(
     (onChange: () => void) => {
       if (!navigation?.addListener) return () => undefined;
       const entry = getTabFocusEntry(navigation);
       entry.listeners.add(onChange);
-      if (!entry.unsubscribeFocus && !entry.unsubscribeBlur) {
-        const setFocused = (focused: boolean) => () => {
-          if (entry.focused === focused) return;
-          entry.focused = focused;
-          notifyTabFocusEntry(entry);
-        };
-        entry.unsubscribeFocus = navigation.addListener('focus', setFocused(true));
-        entry.unsubscribeBlur = navigation.addListener('blur', setFocused(false));
-        // Re-sync on attach: a transition between the first render and this
-        // subscription would otherwise be missed until the next one.
-        const nowFocused = navigation.isFocused?.();
-        if (nowFocused !== undefined && nowFocused !== entry.focused) {
-          entry.focused = nowFocused;
-          notifyTabFocusEntry(entry);
-        }
-      }
+      attachTabFocusPair(entry, navigation);
       return () => {
         entry.listeners.delete(onChange);
         if (entry.listeners.size > 0) return;
-        entry.unsubscribeFocus?.();
-        entry.unsubscribeBlur?.();
-        entry.unsubscribeFocus = undefined;
-        entry.unsubscribeBlur = undefined;
+        detachTabFocusPair(entry);
       };
     },
     [navigation]
@@ -142,55 +127,24 @@ export function useTabFocused(): boolean {
     () => (navigation ? getTabFocusEntry(navigation).focused : true),
     [navigation]
   );
-  const sharedFocused = useSyncExternalStore(subscribe, getSnapshot, getServerTabFocusSnapshot);
-  let fallbackFocused: boolean | null | undefined;
-  if (!navigation) {
-    // No navigation to share (a router stub, or a consumer outside any
-    // navigator): read the per-instance hook directly, as before. The
-    // branch is decided by the module shape, which never changes within a
-    // session, so hook order is constant per session even though it
-    // differs between the app and the stubs.
-    // eslint-disable-next-line react-hooks/rules-of-hooks -- environment-stable branch (see above)
-    fallbackFocused = useIsFocused();
-  }
-  return navigation ? sharedFocused : (fallbackFocused ?? true);
+  const sharedFocused = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+  const fallbackFocused = useFallbackFocused(navigation);
+  return navigation ? sharedFocused : fallbackFocused;
 }
 
-/** Maximum deferral of a settled warm-up while interactions are running. */
-export const WARM_MAX_DEFERRAL_MS = 3_000;
-
 /**
- * Whether the app itself is in the foreground (`useIsAppActive`, below).
- *
- * Navigation focus (`useTabFocused`) is unchanged by backgrounding the app,
- * so a focused-but-backgrounded screen would keep ticking its clocks and
- * pulsing its skeletons for nobody. Callers AND the two gates together.
- * An unknown native state (`null`) is treated as active: pausing on a
- * transient unknown would freeze a clock that was never actually hidden.
- * Lives here, beside `useIsOnline`, because it is the same class of signal —
- * an external store read through `useSyncExternalStore` — not a freshness
- * concern of any one component.
- *
- * One native subscription behind every `useIsAppActive` consumer:
- *
- * The per-instance form registered a fresh `AppState` listener for every
- * mounted `SkeletonPulse`, `RefreshLine`, `FreshnessNote` and per-key-row
- * `ResetCountdown` — dozens of JS listeners for one native event, fanned out
- * precisely during the foreground verify+refetch burst. This module-level
- * store mirrors `onlineManager.subscribe`: a single underlying listener
- * (AppState on native, `visibilitychange` on web) created by the first
- * subscriber, torn down when the last one leaves, notifying a listener set.
- * The subscribe/getSnapshot functions are stable module identities, so React
- * subscribes once per mount instead of re-subscribing on every render.
+ * Whether the app is in the foreground. Navigation focus is unchanged by
+ * backgrounding, so callers AND the two gates together. Unknown native state
+ * (`null`) counts as active. One native subscription (AppState, or
+ * `visibilitychange` on web) behind every consumer, created by the first
+ * subscriber and torn down by the last; stable module-level identities so
+ * React subscribes once per mount.
  */
 const appActiveListeners = new Set<() => void>();
 let appActiveNativeSub: { remove: () => void } | undefined;
 let appActiveWebListening = false;
 
-function notifyAppActiveListeners(): void {
-  // Iterate a copy: a listener may unsubscribe (unmount) inside its callback.
-  for (const listener of [...appActiveListeners]) listener();
-}
+const notifyAppActiveListeners = (): void => notifyAll(appActiveListeners);
 
 function subscribeAppActive(onChange: () => void): () => void {
   appActiveListeners.add(onChange);
@@ -205,8 +159,8 @@ function subscribeAppActive(onChange: () => void): () => void {
   return () => {
     appActiveListeners.delete(onChange);
     if (appActiveListeners.size > 0) return;
-    // Handle both arms regardless of the platform at teardown time: a test
-    // (or an HMR swap) can flip `Platform.OS` between subscribe and cleanup.
+    // Both arms regardless of platform at teardown: a test (or HMR swap)
+    // can flip `Platform.OS` between subscribe and cleanup.
     if (appActiveWebListening && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', notifyAppActiveListeners);
     }
@@ -222,23 +176,12 @@ function getAppActiveSnapshot(): boolean {
     : AppState.currentState !== 'background' && AppState.currentState !== 'inactive';
 }
 
-function getServerAppActiveSnapshot(): boolean {
-  return true;
-}
-
 export function useIsAppActive(): boolean {
-  return useSyncExternalStore(subscribeAppActive, getAppActiveSnapshot, getServerAppActiveSnapshot);
+  return useSyncExternalStore(subscribeAppActive, getAppActiveSnapshot, getServerSnapshot);
 }
 
-/**
- * Online signal from React Query's onlineManager (NetInfo-wired in _layout).
- *
- * Same stable-identity rule as the app-active store above: module-level
- * subscribe/getSnapshot functions, so React subscribes once per mount.
- * Inline closures here re-subscribed *every* consumer — both screen roots,
- * both FreshnessNotes, every VendorLogo — on every render, tearing down and
- * re-adding the onlineManager listener each poll/focus flip.
- */
+/** Online signal from React Query's onlineManager (NetInfo-wired in _layout).
+ * Stable module identities, so consumers subscribe once per mount. */
 function subscribeOnline(onChange: () => void): () => void {
   return onlineManager.subscribe(onChange);
 }
@@ -247,20 +190,12 @@ function getOnlineSnapshot(): boolean {
   return onlineManager.isOnline();
 }
 
-function getServerOnlineSnapshot(): boolean {
-  return true;
-}
-
 export function useIsOnline(): boolean {
-  return useSyncExternalStore(subscribeOnline, getOnlineSnapshot, getServerOnlineSnapshot);
+  return useSyncExternalStore(subscribeOnline, getOnlineSnapshot, getServerSnapshot);
 }
 
-/**
- * One tab's warm latch, held per `useTabWarm` instance. `warm` only ever
- * flips false → true; `started` guards the one-time attach of the focus and
- * settled paths, and the teardown fields let the latch (and the final
- * unsubscribe) release both exactly once.
- */
+/** One tab's warm latch per `useTabWarm` instance: `warm` only flips
+ * false → true; `started` guards the one-time attach of both warm paths. */
 interface TabWarmStore {
   warm: boolean;
   listeners: Set<() => void>;
@@ -278,36 +213,21 @@ function detachTabWarmFocus(store: TabWarmStore): void {
   if (!entry || !focusCheck) return;
   entry.listeners.delete(focusCheck);
   if (entry.listeners.size > 0) return;
-  entry.unsubscribeFocus?.();
-  entry.unsubscribeBlur?.();
-  entry.unsubscribeFocus = undefined;
-  entry.unsubscribeBlur = undefined;
+  detachTabFocusPair(entry);
 }
 
-/**
- * Flip the latch and notify — only on the false → true transition. After
- * that the snapshot never changes again, so React bails consumers out via
- * `Object.is` and later focus flips cost no render. Warmth is terminal, so
- * the settled timer and the focus registration are released here (the old
- * effect cleanup on `everFocused`, now immediate); both teardowns are
- * idempotent, so the final unsubscribe remains a no-op for them.
- */
+/** Flip the latch and notify — only on the false → true transition, after
+ * which the settled timer and focus registration are released. */
 function latchTabWarm(store: TabWarmStore): void {
   if (store.warm) return;
   store.warm = true;
   store.cleanupSettled?.();
   detachTabWarmFocus(store);
-  // Iterate a copy: a listener may unsubscribe (unmount) inside its callback.
-  for (const listener of [...store.listeners]) listener();
+  notifyAll(store.listeners);
 }
 
-/**
- * Start the two warm paths once: the first focus under this navigation, and
- * the settled deadline with its AppState/InteractionManager deferral. The
- * focus path joins the shared per-navigation entry above rather than
- * registering its own listener pair — one pair per navigation however many
- * warm (and focused) consumers it carries.
- */
+/** Start the two warm paths once: first focus under this navigation, and the
+ * settled deadline with its AppState/InteractionManager deferral. */
 function startTabWarm(
   store: TabWarmStore,
   navigation: TabFocusNavigationLike | null | undefined,
@@ -321,25 +241,9 @@ function startTabWarm(
     store.focusEntry = entry;
     store.focusCheck = focusCheck;
     entry.listeners.add(focusCheck);
-    if (!entry.unsubscribeFocus && !entry.unsubscribeBlur) {
-      const setFocused = (focused: boolean) => () => {
-        if (entry.focused === focused) return;
-        entry.focused = focused;
-        notifyTabFocusEntry(entry);
-      };
-      entry.unsubscribeFocus = navigation.addListener('focus', setFocused(true));
-      entry.unsubscribeBlur = navigation.addListener('blur', setFocused(false));
-      // Re-sync on attach: a transition between the first render and this
-      // subscription would otherwise be missed until the next one.
-      const nowFocused = navigation.isFocused?.();
-      if (nowFocused !== undefined && nowFocused !== entry.focused) {
-        entry.focused = nowFocused;
-        notifyTabFocusEntry(entry);
-      }
-    }
-    // Already focused (at attach, or flipped by the re-sync just above):
-    // latch now and never arm the settled path. The latch releases the
-    // focus registration again, so this costs no lingering listener.
+    attachTabFocusPair(entry, navigation);
+    // Already focused (at attach, or flipped by the re-sync): latch now and
+    // never arm the settled path.
     if (entry.focused) {
       latchTabWarm(store);
       return;
@@ -353,8 +257,7 @@ function startTabWarm(
   let handle: { cancel: () => void } | undefined;
   const timer = setTimeout(() => {
     // Defer-not-drop: if backgrounded at the deadline, hold pending and
-    // flush on the next 'active' transition (a plain return would
-    // permanently un-warm this tab).
+    // flush on the next 'active' transition.
     const appState = AppState.currentState as string | null | undefined;
     if (appState !== 'background' && appState !== 'inactive') scheduleDeliver();
     else pending = true;
@@ -363,12 +266,7 @@ function startTabWarm(
     if (state === 'active' && pending && !delivered) scheduleDeliver();
   });
   // One idempotent teardown shared by `deliver`, the latch, and the final
-  // unsubscribe. Settling a never-focused tab used to leave its AppState
-  // subscription registered for the whole session (the effect deps never
-  // changed, so cleanup never ran), checking dead flags on every
-  // transition; delivery now tears down immediately, and the later
-  // unsubscribe is a no-op. Function declarations so the timer/subscription
-  // above can reference `scheduleDeliver`/`deliver` before their definitions.
+  // unsubscribe, so delivery releases the AppState subscription at once.
   function cleanup() {
     if (cleanedUp) return;
     cleanedUp = true;
@@ -399,9 +297,7 @@ function teardownTabWarmStore(store: TabWarmStore): void {
 
 export function useTabWarm(delayMs: number = WARM_AFTER_MS): boolean {
   const navigation = useNavigation?.() as unknown as TabFocusNavigationLike | null | undefined;
-  // The per-instance latched store. Born warm when the tab is already
-  // focused — the `focused || everFocused` semantics at mount, with no
-  // render-phase latch: the snapshot below simply never goes back.
+  // Born warm when the tab is already focused; the snapshot never goes back.
   const storeRef = useRef<TabWarmStore | null>(null);
   if (storeRef.current === null) {
     storeRef.current = {
@@ -413,14 +309,12 @@ export function useTabWarm(delayMs: number = WARM_AFTER_MS): boolean {
       cleanupSettled: undefined,
     };
   }
-  // eslint-disable-next-line react-hooks/refs -- the lazy-init pattern above: the store is created once and never reassigned, so reading it back here always yields that same identity (it only ever reads the latch's own fields, never drives render output beyond the boolean snapshot)
+  // eslint-disable-next-line react-hooks/refs -- lazy-init: created once, never reassigned
   const store = storeRef.current;
 
   const subscribe = useCallback(
     (onChange: () => void) => {
       store.listeners.add(onChange);
-      // Attach once (and never once warm): subscribe starts the focus and
-      // settled paths; either flips the latch and notifies only then.
       if (!store.started && !store.warm) {
         store.started = true;
         startTabWarm(store, navigation, delayMs);
@@ -434,25 +328,14 @@ export function useTabWarm(delayMs: number = WARM_AFTER_MS): boolean {
     [navigation, delayMs, store]
   );
   const getSnapshot = useCallback(() => store.warm, [store]);
-  const warm = useSyncExternalStore(subscribe, getSnapshot, getServerTabFocusSnapshot);
+  const warm = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+  const fallbackFocused = useFallbackFocused(navigation);
 
-  let fallbackFocused: boolean | null | undefined;
-  if (!navigation) {
-    // No navigation to share (a router stub, or a consumer outside any
-    // navigator): read the per-instance hook directly, as `useTabFocused`
-    // above does. The branch is decided by the module shape, which never
-    // changes within a session, so hook order is constant per session even
-    // though it differs between the app and the stubs. Production always
-    // has a navigation, so this path never calls `useIsFocused`.
-    // eslint-disable-next-line react-hooks/rules-of-hooks -- environment-stable branch (see above)
-    fallbackFocused = useIsFocused();
-  }
-  // Persist the fallback latch after commit: a focused first frame reads
-  // warm via the return below, and this flips the store so a later blur
-  // cannot un-warm it.
+  // Persist the fallback latch after commit, so a later blur cannot un-warm.
+  // (`useFallbackFocused` defaults unknown to `true`, matching `!== false`.)
   useEffect(() => {
-    if (!navigation && fallbackFocused !== false) latchTabWarm(store);
+    if (!navigation && fallbackFocused) latchTabWarm(store);
   }, [navigation, fallbackFocused, store]);
 
-  return navigation ? warm : warm || (fallbackFocused ?? true);
+  return navigation ? warm : warm || fallbackFocused;
 }

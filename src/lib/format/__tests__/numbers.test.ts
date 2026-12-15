@@ -1,27 +1,7 @@
 /**
- * Formatting tests.
- *
- * These encode the decisions that are easy to regress and expensive to get
- * wrong: a cached prompt token costs ~2e-7 USD, and a naive toFixed(2) renders
- * every real cost on the app as "$0.00". That is the single most damaging bug
- * a spend dashboard can have, so it is pinned here.
- *
- * The bands are RESEARCH-SPEC §6.5's table, which is binding. Two revisions
- * moved values in it, and both are the spec's doing rather than a tolerance
- * change:
- *
- *   - Sub-cent amounts render as the bound `<$0.01`, not as a decimal tail.
- *     `$0.0000002` was accurate but unusable in a column; §6.5 states the
- *     sub-cent rule as "never `$0.00` for a real spend", and a bound satisfies
- *     it where a rounded amount would not. The *exact* figure moved to
- *     `formatExact` — a function the spec defines for exactly this ("copy the
- *     exact number" behind the KPI tile) — so nothing is lost, it is relocated
- *     from the column to the affordance. The tests below therefore pin both
- *     functions: `formatMoney` must never claim precision it does not show, and
- *     `formatExact` must never lose the real figure.
- *   - Compact values carry three significant figures (`$1.28K`), not one
- *     decimal place. §6.5's own rows say so, and one decimal rendered 1284000
- *     as `$1.3M` — a 1.5 % overstatement of the account balance.
+ * Formatting pins: sub-cent money is a bound (`<$0.01`, never `$0.00` for
+ * a real spend) in `formatMoney`, exact in `formatExact`; compact values
+ * carry 3 significant figures (`$1.28K`).
  */
 
 import {
@@ -50,14 +30,11 @@ describe('formatMoney', () => {
   });
 
   it('never rounds a real cost down to $0.00', () => {
-    // A single cached prompt token on Claude Opus 5.5, and a four-hundredth of
-    // a cent. Both are real spend; neither may render as $0.00 or as a bare $0.
+    // Real spend (cached token, 0.4c): never $0.00 or bare $0.
     expect(formatMoney(0.0000002)).toBe('<$0.01');
     expect(formatMoney(0.0000042)).toBe('<$0.01');
     expect(formatMoney(0.0042)).toBe('<$0.01');
-    // The bound keeps its sign, mirroring `formatPercent`: an unsigned bound
-    // turns a negative adjustment (a -$0.0042 credit bucket) into what reads
-    // as a tiny positive spend in lists, readouts and the chart scrubber.
+    // Bound keeps its sign (mirrors formatPercent): -0.0042 is a credit.
     expect(formatMoney(-0.0042)).toBe('-<$0.01');
     expect(formatMoney(-0.0042, { withUnit: true })).toBe('-<$0.01 USD');
   });
@@ -70,9 +47,7 @@ describe('formatMoney', () => {
     // Above $1,000 the exact figure is genuinely non-compact, never $12.35K.
     expect(formatExact(12345.67)).toBe('$12,345.67');
     expect(formatExact(1284.3917)).toBe('$1,284.39');
-    // Not `toFixed`-able: below 5e-13 it returns "0", which is the exact
-    // failure mode the sub-cent branch exists to prevent. An exponent still
-    // names the magnitude, which zero does not.
+    // Below 5e-13 toFixed returns "0"; exponential names the magnitude.
     expect(formatExact(1e-13)).toBe('$1.0e-13');
     expect(formatExact(4.9e-13)).toBe('$4.9e-13');
     expect(formatExact(5e-13)).toBe('$0.0000000000005');
@@ -83,9 +58,7 @@ describe('formatMoney', () => {
   });
 
   it('keeps six significant figures below a cent, never crossing the bound', () => {
-    // The old places formula kept ~2 significant digits: 0.00123 lost its
-    // last digit and 0.009999 rounded *up to* the cent it is under. Six
-    // significant figures names the charge a user copies out.
+    // 6 sig. figures: 0.009999 must not round up to the cent bound.
     expect(formatExact(0.00123)).toBe('$0.00123');
     expect(formatExact(0.004237)).toBe('$0.004237');
     expect(formatExact(0.009999)).toBe('$0.009999');
@@ -108,9 +81,7 @@ describe('formatMoney', () => {
   });
 
   it('promotes to 2 dp on the rounded magnitude at the $1 seam', () => {
-    // [0.99995, 1) at 4 dp is '$1.0000' beside the '$1.00' at exactly 1 —
-    // deciding the band on the unrounded value flipped precision across a
-    // seam where the displayed dollar does not change.
+    // Seam on rounded magnitude: [0.99995,1) -> "$1.00", not "$1.0000".
     expect(formatMoney(0.99995)).toBe('$1.00');
     expect(formatMoney(0.99999)).toBe('$1.00');
     expect(formatMoney(-0.99995)).toBe('-$1.00');
@@ -120,29 +91,17 @@ describe('formatMoney', () => {
   });
 
   it('compacts on the rounded magnitude at the $1K seam', () => {
-    // 999.995 rounds to $1,000.00 at 2 dp — wider, and formatted differently,
-    // from the $1K one cent higher. Deciding compactness on the unrounded
-    // value gave '$1,000.00' beside '$1K'; the rounded magnitude promotes.
+    // Seam on rounded magnitude: 999.995 -> "$1K", not "$1,000.00".
     expect(formatMoney(999.995)).toBe('$1K');
     expect(formatMoney(999.999)).toBe('$1K');
     expect(formatMoney(-999.995)).toBe('-$1K');
-    // Only when compact is on: an explicit grouped rendering keeps the
-    // grouped form at the same value.
+    // Only when compact is on; explicit grouped form keeps grouped.
     expect(formatMoney(999.995, { compact: false })).toBe('$1,000.00');
   });
 
   /**
-   * §6.5's table has no "when asked" column: `1000 → $1K`, `1284.3917 → $1.28K`
-   * and `1284000 → $1.28M` are rows of the *formatter's* contract, so they are
-   * the default path and not a mode a caller opts into.
-   *
-   * The previous expectations here (`formatMoney(1234.5) === '$1,234.50'`,
-   * `formatMoney(1234567.891) === '$1,234,567.89'`) were therefore wrong: they
-   * pinned a default the binding table never describes, and the compact rows
-   * were only ever checked through `{compact: true}` — so the one documented
-   * output for `1000` was the one thing `formatMoney(1000)` did not produce.
-   * The grouped form is still available, and is asserted below through the
-   * option that now requests it explicitly.
+   * Sec.6.5 rows are the default path (1000 -> $1K, 1284.3917 -> $1.28K,
+   * 1284000 -> $1.28M). Grouped form via {compact:false} (below).
    */
   it('compacts at and above one thousand, per §6.5, without being asked', () => {
     expect(formatMoney(1000)).toBe('$1K');
@@ -155,8 +114,7 @@ describe('formatMoney', () => {
   it('still renders a grouped figure when explicitly asked for one', () => {
     expect(formatMoney(1234.5, { compact: false })).toBe('$1,234.50');
     expect(formatMoney(1234567.891, { compact: false })).toBe('$1,234,567.89');
-    // A fixed number of decimals is a form-field answer ("show me the cents
-    // that were typed"), so it bypasses the compact bands entirely.
+    // Fixed decimals bypass compact bands (form-field answer).
     expect(formatMoney(1234.5, { decimals: 2 })).toBe('$1,234.50');
   });
 
@@ -173,17 +131,14 @@ describe('formatMoney', () => {
   });
 
   it('names huge finite magnitudes exponentially instead of expanding them', () => {
-    // The finite-only money fields admit 1e308. Unguarded, the compact path
-    // printed `$1000000T` at 1e18 (and `$1e+296T` at 1e308 via the T band),
-    // while the fixed-decimals path expanded to a 415-character grouped
-    // string — the exact failure `formatPricePer1M`'s 1e21 guard exists for.
+    // Huge finite magnitudes go exponential instead of expanding to
+    // hundreds of digits (fixed/grouped) or `1000000T` (compact).
     expect(formatMoney(1e15)).toBe('$1e+15');
     expect(formatMoney(1e18)).toBe('$1e+18');
     expect(formatMoney(1e21)).toBe('$1e+21');
     expect(formatMoney(1e308)).toBe('$1e+308');
     expect(formatMoney(-1e308)).toBe('-$1e+308');
-    // The grouped paths are guarded too: fixed decimals and an explicit
-    // non-compact request both name the magnitude at the 1e21 seam.
+    // Grouped paths guarded at the 1e21 seam too.
     expect(formatMoney(1e308, { decimals: 2 })).toBe('$1e+308');
     expect(formatMoney(1e21, { compact: false })).toBe('$1e+21');
     expect(formatMoney(1e308, { withUnit: true })).toBe('$1e+308 USD');
@@ -194,21 +149,15 @@ describe('formatMoney', () => {
     expect(formatMoney(12.3, { bare: true })).toBe('12.30');
     expect(formatMoney(12.3, { decimals: 0 })).toBe('$12');
     expect(formatMoney(12.3, { withUnit: true })).toContain('USD');
-    // `withUnit` on the fixed-decimals path was the one place it was dropped,
-    // so the caller that asked for a unit got a bare figure.
+    // withUnit applies on the fixed-decimals path too.
     expect(formatMoney(12.3, { withUnit: true, decimals: 0 })).toBe('$12 USD');
-    // The sub-cent bound was the one branch that dropped the unit.
     expect(formatMoney(0.0042, { withUnit: true })).toBe('<$0.01 USD');
-    // The fixed-decimals override is used by form fields, where the user typed
-    // the digits: an explicit `decimals: 0` on a real sub-dollar value must not
-    // be silently replaced by the sub-cent bound.
+    // Explicit decimals on sub-dollar must not become the sub-cent bound.
     expect(formatMoney(0.0042, { decimals: 6 })).toBe('$0.004200');
   });
 
   it('never throws on an unusable decimals option', () => {
-    // `decimals: NaN` used to throw a RangeError out of `toLocaleString`;
-    // a non-finite request now degrades to the adaptive bands, and a finite
-    // one is truncated and clamped instead of passed through raw.
+    // Non-finite decimals degrade to adaptive bands; finite truncate/clamp.
     expect(() => formatMoney(12.3, { decimals: Number.NaN })).not.toThrow();
     expect(formatMoney(12.3, { decimals: Number.NaN })).toBe('$12.30');
     expect(formatMoney(12.3, { decimals: Number.POSITIVE_INFINITY })).toBe('$12.30');
@@ -219,8 +168,7 @@ describe('formatMoney', () => {
   it('compacts only at or above one thousand, with three significant figures', () => {
     expect(formatMoney(999, { compact: true })).toBe('$999.00');
     expect(formatMoney(15300, { compact: true })).toBe('$15.3K');
-    // Below the band, an explicit `compact: true` changes nothing: `$0.4821`
-    // and `<$0.01` are the only honest renderings of those magnitudes.
+    // Below the compact band, compact:true changes nothing.
     expect(formatMoney(0.4821, { compact: true })).toBe('$0.4821');
     expect(formatMoney(0.0004, { compact: true })).toBe('<$0.01');
   });
@@ -243,8 +191,7 @@ describe('formatTickValue', () => {
   });
 
   it('is scale-aware when given a domain: sub-cent ticks stay distinct', () => {
-    // Four gridlines over a $0.004 domain, four different labels — the
-    // single-value `<$0.01` bound above is what repeated down the axis.
+    // Domain-aware ticks stay distinct instead of repeating the bound.
     const labels = [0, 0.001, 0.002, 0.003, 0.004].map((t) => formatTickValue(t, 'money', 0.004));
     expect(new Set(labels).size).toBe(labels.length);
     expect(labels[0]).toBe('$0');
@@ -282,9 +229,7 @@ describe('formatMoneyAxis', () => {
   });
 
   it('stays distinct below ~1e-11 dollars instead of clamping into duplicates', () => {
-    // Past the 12-place cap, fixed notation rounds neighbouring sub-1e-11
-    // ticks up into the next tick's label. The domain switches to
-    // exponential naming rather than clamping to 12 dp.
+    // Past the 12-place cap, exponential instead of duplicate labels.
     const domain = 1e-12;
     const ticks = [0, 2.5e-13, 5e-13, 7.5e-13, 1e-12];
     const labels = ticks.map((t) => formatMoneyAxis(t, domain));
@@ -314,9 +259,7 @@ describe('formatDurationAxis', () => {
   });
 
   it('keeps fractional milliseconds instead of rounding sub-second ticks to whole ms', () => {
-    // Rounding the sub-second band to integer ms labelled a real 0.4ms
-    // measurement a false `0ms` and collapsed fractional steps into
-    // duplicate axis labels (`0ms|1ms|1ms|2ms|2ms`).
+    // Fractional ms stay distinct (0.4ms is not 0ms; no duplicate ticks).
     expect(formatDurationAxis(0.4)).toBe('0.4ms');
     expect(formatDurationAxis(0.5)).toBe('0.5ms');
     expect(formatDurationAxis(1.5)).toBe('1.5ms');
@@ -339,9 +282,7 @@ describe('formatDurationAxis', () => {
   });
 
   it('promotes at the display-precision seam instead of printing 60s/60m', () => {
-    // Checking the unrounded value against 60 printed "60s" for
-    // 59,950-59,999ms and "60m" just under an hour, while the next
-    // millisecond printed "1m"/"1h". Round first, then promote.
+    // Round to display precision first, then promote (no "60s"/"60m").
     expect(formatDurationAxis(59_949)).toBe('59.9s');
     expect(formatDurationAxis(59_950)).toBe('1m');
     expect(formatDurationAxis(59_999)).toBe('1m');
@@ -369,10 +310,7 @@ describe('formatPricePer1M', () => {
   });
 
   it('names a huge finite price exponentially instead of expanding every digit', () => {
-    // The finite-only price field admits 1e308, which grouped formatting
-    // expanded to a 309-digit integer in a narrow fact slot — while the
-    // prompt/completion prices of the same magnitude declined to
-    // "Not priced" via their Infinity guard.
+    // 1e308 grouped would expand to 309 digits in a fact slot.
     expect(formatPricePer1M(1e308)).toBe('$1e+308');
     expect(formatPricePer1M(-1e308)).toBe('-$1e+308');
     expect(formatPricePer1M(1e21)).toBe('$1e+21');
@@ -390,8 +328,7 @@ describe('formatPricePer1M', () => {
 
 describe('formatPercentValue', () => {
   it('keeps the direction on a sub-tenth bound', () => {
-    // An unsigned `<0.1%` on a negative delta states the opposite of what
-    // happened, which is how a 3 % drop reads as a tiny rise.
+    // Signed bound: unsigned bound on a negative delta states the opposite.
     expect(formatPercentValue(-0.05)).toBe('-<0.1%');
     expect(formatPercentValue(0.05)).toBe('<0.1%');
     expect(formatPercentValue(0)).toBe('0.0%');
@@ -399,8 +336,7 @@ describe('formatPercentValue', () => {
   });
 
   it('derives the bound from the requested precision, consistently per call', () => {
-    // The fixed `<0.1%` bound ignored `decimals`: at 4 dp a 0.005% share was
-    // still told `<0.1%`. One bound precision per call, at 10^-places.
+    // Bound derives from requested precision (10^-places), per call.
     expect(formatPercentValue(0.4, 0)).toBe('<1%');
     expect(formatPercentValue(0.005, 0)).toBe('<1%');
     expect(formatPercentValue(0.005, 2)).toBe('<0.01%');
@@ -411,11 +347,9 @@ describe('formatPercentValue', () => {
   });
 
   it('owns the % suffix and survives an unusable decimals request', () => {
-    // The suffix is the formatter's: callers must not append a literal `%`.
     expect(formatPercentValue(91.7)).toBe('91.7%');
     expect(formatPercentValue(91.7)).not.toContain('%%');
-    // NaN used to become 0 dp via toFixed; >100 used to throw. Both degrade
-    // to this function's 1 dp default / the 0..4 clamp.
+    // NaN -> default 1dp; oversized clamps to 4dp (no throw).
     expect(() => formatPercentValue(73.42, Number.NaN)).not.toThrow();
     expect(formatPercentValue(73.42, Number.NaN)).toBe('73.4%');
     expect(formatPercentValue(73.42, 250)).toBe('73.4200%');
@@ -445,9 +379,7 @@ describe('compactNumber', () => {
   });
 
   it('promotes a value that rounds up into the next unit', () => {
-    // 999,999 scales to 1000.00K. "1000K" is both wider than the figure it
-    // replaces and a unit nobody reads; the rounded value belongs in the next
-    // unit up. The same carry happens at every level.
+    // 999,999 -> 1000.00K rounds up; promote to next unit at every level.
     expect(compactNumber(999_999)).toBe('1M');
     expect(compactNumber(999_999_999)).toBe('1B');
     expect(compactNumber(999_999_999_999)).toBe('1T');
@@ -458,18 +390,14 @@ describe('compactNumber', () => {
   });
 
   it('names magnitudes past the T band exponentially instead of printing 1000T', () => {
-    // T is the largest unit that exists: 1e15 scaled to 1000T, 1e18 to
-    // 1000000T, 1e21 to 1000000000T — wider than the figure replaced and
-    // unreadable in the hero/tile. From 1e15 the magnitude is named
-    // exponentially, sign preserved.
+    // Past the T band, exponential instead of `1000T`/`1000000T`.
     expect(compactNumber(1e15)).toBe('1e+15');
     expect(compactNumber(1.5e15)).toBe('1.5e+15');
     expect(compactNumber(1e18)).toBe('1e+18');
     expect(compactNumber(1e21)).toBe('1e+21');
     expect(compactNumber(1e308)).toBe('1e+308');
     expect(compactNumber(-1e15)).toBe('-1e+15');
-    // The rounding carry into T's thousand goes exponential too, instead
-    // of the unpromotable `1000T`.
+    // Rounding carry into T's thousand goes exponential too.
     expect(compactNumber(999_999_999_999_999)).toBe('1e+15');
     // Just below the seam the T form still stands.
     expect(compactNumber(9e14)).toBe('900T');
@@ -478,8 +406,7 @@ describe('compactNumber', () => {
 
 describe('formatTokens', () => {
   it('is exact below one thousand, at one precision everywhere', () => {
-    // The old 10k threshold rendered 9,999 exact beside 12.5K compact in the
-    // same stat row. One precision: exact under 1K, compact from 1K.
+    // One precision: exact under 1K, compact from 1K.
     expect(formatTokens(999)).toBe('999');
     expect(formatTokens(0)).toBe('0');
   });
@@ -500,9 +427,7 @@ describe('formatTokens', () => {
   });
 
   it('compacts on the rounded magnitude at the 1,000 seam', () => {
-    // 999.6 rounds to the integer 1,000, so it takes the compact form
-    // beside 1000 ('1K') — deciding on the raw value rendered '1,000'
-    // exact against '1K' compact for the same displayed quantity.
+    // Rounded seam: 999.6 -> '1K' beside 1000, not exact '1,000'.
     expect(formatTokens(999.6)).toBe('1K');
     expect(formatTokens(1000)).toBe('1K');
     expect(formatTokens(-999.6)).toBe('-1K');
@@ -511,8 +436,7 @@ describe('formatTokens', () => {
   });
 
   it('names huge token counts exponentially instead of a millionfold T', () => {
-    // Via `compactNumber` on the compact path, via `formatInteger`'s 1e21
-    // seam when forced exact: never `1000000T` or a 309-digit integer.
+    // Via compactNumber / formatInteger seams: never a millionfold T.
     expect(formatTokens(1e30)).toBe('1e+30');
     expect(formatTokens(1e308)).toBe('1e+308');
     expect(formatTokens(1e21, false)).toBe('1e+21');
@@ -545,11 +469,8 @@ describe('formatPercent', () => {
   });
 
   it('bounds a real share that would round to zero at the requested precision', () => {
-    // 0.4 % of a spend breakdown next to a bar with visible length is not 0 %.
-    // The fixed-precision branch used to answer `pct.toFixed(0)`, so every
-    // share under half a percent printed a confident "0%" — the same false zero
-    // `<$0.01` exists to prevent for money, and the same bound the adaptive
-    // path already gives below 0.01 %.
+    // Real share rounding to "0%" at requested precision gets a bound
+    // at that resolution (0.4% at 0dp); true zero stays "0%".
     expect(formatPercent(0.004, { decimals: 0 })).toBe('<1%');
     expect(formatPercent(0.0004, { decimals: 1 })).toBe('<0.1%');
     expect(formatPercent(-0.0004, { decimals: 1 })).toBe('-<0.1%');
@@ -565,11 +486,9 @@ describe('formatPercent', () => {
   });
 
   it('honours the requested precision for tiny values, with one bound per call', () => {
-    // The adaptive `<0.01%` bound used to fire before the decimals branch,
-    // overriding explicit precision and mixing bound precisions in one
-    // column (`<1%` for 0.4% beside `<0.01%` for 0.005% at 0 dp).
+    // One bound per call at requested resolution; adaptive path
+    // (no decimals) keeps `<0.01%`.
     // 0 dp: every sub-1% share takes the same `<1%` bound.
-    expect(formatPercent(0.004, { decimals: 0 })).toBe('<1%');
     expect(formatPercent(0.00005, { decimals: 0 })).toBe('<1%');
     // 2 dp: sub-0.01% shares take `<0.01%`.
     expect(formatPercent(0.00005, { decimals: 2 })).toBe('<0.01%');
@@ -581,9 +500,7 @@ describe('formatPercent', () => {
   });
 
   it('compacts past 999% instead of printing a raw five-digit percent', () => {
-    // 9,294% with no grouping beside a grouped 34,288 was the Overview bug;
-    // `boundedDelta` suppresses the tiny-base case upstream, and past the
-    // cap this is the form a shown percent takes.
+    // Past 999% compact (999.6% -> 1K%), sign preserved.
     expect(formatPercent(92.94)).toBe('9.29K%');
     expect(formatPercent(419.37)).toBe('41.94K%');
     expect(formatPercent(-92.94)).toBe('-9.29K%');
@@ -594,9 +511,7 @@ describe('formatPercent', () => {
   });
 
   it('promotes to 1 dp on the rounded magnitude at the 1% seam', () => {
-    // 0.996% at 2 dp is '1.00%' beside the '1.0%' at exactly 1% — deciding
-    // the 2 dp band on the unrounded value flipped precision where the
-    // displayed percent does not change.
+    // Seam on rounded magnitude: 0.996% -> '1.0%', not '1.00%'.
     expect(formatPercent(0.00996)).toBe('1.0%');
     expect(formatPercent(0.009999)).toBe('1.0%');
     expect(formatPercent(0.01)).toBe('1.0%');
@@ -606,16 +521,14 @@ describe('formatPercent', () => {
   });
 
   it('renders 0 dp once the 1 dp value rounds up to 100%', () => {
-    // 99.95% at 1 dp is "100.0%" beside the "100%" at exactly 100 — equal
-    // magnitudes at different precisions. Decide on the rounded magnitude.
+    // 99.95% at 1dp rounds to "100.0%"; promoted form is "100%".
     expect(formatPercent(0.9995)).toBe('100%');
     expect(formatPercent(0.9996)).toBe('100%');
     expect(formatPercent(1)).toBe('100%');
     // The sign survives the promotion, as it does on every other branch.
     expect(formatPercent(-0.9996)).toBe('-100%');
     expect(formatPercent(0.9994)).toBe('99.9%');
-    // And on the grouped 100–999% branch below the seam, where `abs` would
-    // otherwise render a drop as a gain.
+    // Sign survives on grouped branch too (-123%, not 123%).
     expect(formatPercent(-1.2345)).toBe('-123%');
     expect(formatPercent(1.2345)).toBe('123%');
   });
@@ -628,8 +541,7 @@ describe('formatPercent', () => {
 
   it('sanitises decimals instead of throwing or silently rendering 0 dp', () => {
     expect(() => formatPercent(0.5, { decimals: Number.NaN })).not.toThrow();
-    // Non-finite degrades to the adaptive bands (1 dp at this magnitude),
-    // not toFixed(NaN)'s silent 0 dp.
+    // Non-finite -> adaptive (not toFixed(NaN) 0dp); finite clamp 0..4.
     expect(formatPercent(0.5, { decimals: Number.NaN })).toBe('50.0%');
     expect(formatPercent(0.5, { decimals: Number.POSITIVE_INFINITY })).toBe('50.0%');
     // Finite requests are truncated and clamped to 0..4.
@@ -654,9 +566,7 @@ describe('formatDuration', () => {
   });
 
   it('bounds a positive sub-half-millisecond latency instead of a false zero', () => {
-    // Rounding 0.4 ms to whole milliseconds printed '0 ms' — visible and
-    // a11y alike — for a positive measurement. The bound names it; exact
-    // zero stays '0 ms', and 0.5 ms rounds up to a real '1 ms'.
+    // 0.4ms bounds as `<1 ms` (not false "0 ms"); zero stays "0 ms".
     expect(formatDuration(0.4)).toBe('<1 ms');
     expect(formatDuration(-0.4)).toBe('-<1 ms');
     expect(formatDuration(0)).toBe('0 ms');
@@ -673,9 +583,7 @@ describe('formatDuration', () => {
   });
 
   it('promotes on the rounded magnitude at every unit seam', () => {
-    // 999.5 ms used to render '1000 ms' while the axis said '1s' — the Usage
-    // latency headline and its own chart axis disagreed at ~1 s. Rounding to
-    // whole milliseconds first keeps the two in step at each boundary.
+    // Rounded seams: headline and axis agree at ~1s/1m/1h.
     expect(formatDuration(999.4)).toBe('999 ms');
     expect(formatDuration(999.5)).toBe('1 s');
     expect(formatDuration(59_999.5)).toBe('1 m 00 s');
@@ -696,9 +604,7 @@ describe('formatDuration', () => {
   });
 
   it('names a huge duration exponentially instead of an exponent mid-figure', () => {
-    // 1e308 ms decomposed to `2.777…e+301 h 10 m` — an exponent stranded
-    // inside the hours figure of the number it was sizing. Past 1e15 ms
-    // the magnitude is named in the input unit on both duration surfaces.
+    // >=1e15ms exponential instead of exponent stranded in hours figure.
     expect(formatDuration(1e15)).toBe('1e+15 ms');
     expect(formatDuration(1e308)).toBe('1e+308 ms');
     expect(formatDuration(-1e308)).toBe('-1e+308 ms');
@@ -710,10 +616,7 @@ describe('formatDuration', () => {
 
 describe('decimalSeed', () => {
   it('expands exponent forms into plain decimal text the amount parser accepts', () => {
-    // `String(1e21)` / `String(1e-7)` are exponent forms `parseAmountInput`
-    // refuses; seeding them verbatim opened a cap editor with Save silently
-    // disabled. The seed — and the placeholder built from it — must be the
-    // expanded digits.
+    // Exponent forms must expand: parser refuses them verbatim.
     expect(decimalSeed(1e21)).toBe('1000000000000000000000');
     expect(decimalSeed(1e-7)).toBe('0.0000001');
     expect(decimalSeed(1.5e-7)).toBe('0.00000015');
@@ -731,8 +634,7 @@ describe('decimalSeed', () => {
   });
 
   it('returns a non-finite value verbatim rather than a false zero', () => {
-    // No decimal text exists for these; the parser rejects the literal
-    // visibly instead of the field seeding a confident `0`.
+    // Non-finite returns verbatim so parser rejects visibly (no false 0).
     expect(decimalSeed(Number.NaN)).toBe('NaN');
     expect(decimalSeed(Number.POSITIVE_INFINITY)).toBe('Infinity');
     expect(parseAmountInput(decimalSeed(Number.NaN))).toBeNull();
@@ -745,9 +647,7 @@ describe('formatInteger', () => {
   });
 
   it('never renders a negative zero', () => {
-    // Math.round(-0.4) is -0, and Intl formats it signed: '-0' for a count
-    // that rounded to nothing. Reachable via formatTokens on negative
-    // fractional counts.
+    // Math.round(-0.4) is -0; Intl would render '-0'.
     expect(formatInteger(-0.4)).toBe('0');
     expect(formatInteger(-0.4)).not.toBe('-0');
     expect(formatTokens(-0.4)).toBe('0');
@@ -756,8 +656,7 @@ describe('formatInteger', () => {
 
 describe('formatRate', () => {
   it('keeps the sign on the sub-resolution bound', () => {
-    // An unsigned bound renders −0.02 identical to +0.02 — the failure
-    // formatMoney/formatPercent were fixed to avoid on their bounds.
+    // Signed bound (unsigned -0.02 reads identical to +0.02).
     expect(formatRate(-0.02, 'tok/s')).toBe('-<0.1 tok/s');
     expect(formatRate(0.02, 'tok/s')).toBe('<0.1 tok/s');
     expect(formatRate(-42.5, 'tok/s')).toBe('-43 tok/s');
@@ -766,8 +665,7 @@ describe('formatRate', () => {
   });
 
   it('drops the decimal on the rounded magnitude at the 10 tok/s seam', () => {
-    // 9.96 at 1 dp is '10.0 tok/s' beside the '10 tok/s' at exactly 10 —
-    // deciding precision on the unrounded value flipped it across the seam.
+    // Seam on rounded magnitude: 9.96 -> '10 tok/s', not '10.0 tok/s'.
     expect(formatRate(9.96, 'tok/s')).toBe('10 tok/s');
     expect(formatRate(9.99, 'tok/s')).toBe('10 tok/s');
     expect(formatRate(10, 'tok/s')).toBe('10 tok/s');
@@ -777,9 +675,7 @@ describe('formatRate', () => {
   });
 
   it('names a huge rate exponentially instead of a sixteen-digit string', () => {
-    // `toFixed` printed `1e+21` only by accident past 1e21 (with the full
-    // mantissa), and a bare sixteen-digit integer at 1e15. Past 1e15 the
-    // magnitude is named exponentially, trimmed, sign preserved.
+    // >=1e15 trimmed exponential, sign preserved.
     expect(formatRate(1e15, 'tok/s')).toBe('1e+15 tok/s');
     expect(formatRate(1.5e21, 'tok/s')).toBe('1.5e+21 tok/s');
     expect(formatRate(1e308, 'tok/s')).toBe('1e+308 tok/s');
@@ -789,23 +685,16 @@ describe('formatRate', () => {
 
 describe('formatCap', () => {
   it('reads a zero cap as no cap, not as a cap that has been hit', () => {
-    // Every OpenRouter write route stores `0` to mean "cleared", so a zero row
-    // is an uncapped budget. `$0.00` would assert the opposite.
-    // The one standing wording (`NO_SPEND_CAP_LABEL`): a statement value,
-    // so never the shorter editor label "No limit" or a card-local
-    // translation like "Uncapped" for the same state.
+    // 0/null/undefined all read as the standing no-cap wording.
     expect(formatCap(0)).toBe('No spend cap');
     expect(formatCap(null)).toBe('No spend cap');
     expect(formatCap(undefined)).toBe('No spend cap');
   });
 
   it('never presents a negative (invalid) cap as a functioning cap', () => {
-    // `formatCap(-5)` used to fall through to `formatMoney` and render
-    // `-$5.00` — containment that does not exist, beside a workspace budget
-    // row's "Spend not shown". The shared formatter now owns the guard the
-    // guardrail card carried locally, in that card's wording.
+    // Negative stored cap is invalid data, not a functioning cap:
+    // render CAP_UNAVAILABLE_LABEL, never `-$...`.
     expect(formatCap(-5)).toBe('Cap unavailable');
-    expect(formatCap(-5)).toBe(CAP_UNAVAILABLE_LABEL);
     expect(formatCap(-0.5)).toBe('Cap unavailable');
     expect(formatCap(-500)).toBe(CAP_UNAVAILABLE_LABEL);
     expect(formatCap(-5)).not.toContain('-$');
@@ -814,8 +703,7 @@ describe('formatCap', () => {
 
   it('renders a real amount as money', () => {
     expect(formatCap(25)).toBe('$25.00');
-    // Above a thousand a cap follows §6.5's money table like every other
-    // figure; the cap's *value* is unaffected, only its width.
+    // Caps follow money bands above $1K.
     expect(formatCap(1234.5)).toBe('$1.23K');
   });
 });
@@ -828,25 +716,20 @@ describe('parseAmountInput', () => {
   });
 
   it('returns null for an empty field, never zero', () => {
-    // Each caller treats null as "no cap entered" and then validates it, so
-    // collapsing an empty field to 0 would save a $0 cap the user never chose.
+    // null = "no cap entered", never zero.
     expect(parseAmountInput('')).toBeNull();
     expect(parseAmountInput('$')).toBeNull();
     expect(parseAmountInput('   ')).toBeNull();
   });
 
   it('refuses a malformed amount instead of concatenating its digits', () => {
-    // The permissive strip is what makes `$1,234.50` work, and it is also
-    // what turned "1e3" into 13 — a *valid* number thirteen times the amount
-    // typed. These are spend **cap** fields, so that mistake silently removes
-    // a containment control rather than merely looking odd, and a check on the
-    // already-stripped string cannot see it.
+    // Raw-input charset check: stripping first would turn "1e3" into
+    // a valid 13 (a silently weaker cap). Number() accepts hex/exp too.
     expect(parseAmountInput('1e3')).toBeNull();
     expect(parseAmountInput('1.2.3')).toBeNull();
     expect(parseAmountInput('..5')).toBeNull();
     expect(parseAmountInput('.')).toBeNull();
     expect(parseAmountInput('1-2')).toBeNull();
-    // `Number` would happily read these as amounts; a cap field must not.
     expect(parseAmountInput('0x10')).toBeNull();
     expect(parseAmountInput('Infinity')).toBeNull();
   });
@@ -857,10 +740,7 @@ describe('parseAmountInput', () => {
   });
 
   it('reads a decimal comma as a decimal, not as concatenated digits', () => {
-    // The bug: stripping the comma turned '25,50' into 2550 — a $2,550 cap
-    // minted for a $25.50 intent, and the same ×100 written over an existing
-    // key from its detail screen. A lone comma with 1–2 trailing digits is
-    // the decimal comma a de-DE decimal pad produces.
+    // Lone comma + 1-2 digits is a decimal comma (2550 would be a 100x cap).
     expect(parseAmountInput('25,50')).toBe(25.5);
     expect(parseAmountInput('12,50')).toBe(12.5);
     expect(parseAmountInput('1,5')).toBe(1.5);
@@ -878,7 +758,7 @@ describe('parseAmountInput', () => {
   });
 
   it('keeps strict thousands groups as thousands', () => {
-    // Pinned behaviour that must not move while decimal commas are added.
+    // Strict thousands groups stay thousands.
     expect(parseAmountInput('1,234.50')).toBe(1234.5);
     expect(parseAmountInput('2,500')).toBe(2500);
     expect(parseAmountInput('1,234')).toBe(1234);
@@ -888,9 +768,7 @@ describe('parseAmountInput', () => {
   });
 
   it('refuses ambiguous comma shapes instead of guessing a bigger cap', () => {
-    // Neither a decimal comma (1–2 fractional digits) nor strict 3-digit
-    // thousands groups: each of these silently concatenated to a different
-    // (larger) amount under the old strip-everything parse.
+    // Neither decimal comma nor strict groups: refuse, never guess.
     expect(parseAmountInput('1,2345')).toBeNull();
     expect(parseAmountInput('12,34,56')).toBeNull();
     expect(parseAmountInput('1,23,456')).toBeNull();

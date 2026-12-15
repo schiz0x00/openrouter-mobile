@@ -1,9 +1,5 @@
-/**
- * Text tabular contract:
- *   - a style's token `tabular` flag applies by default (`mono` is tabular);
- *   - an explicit `tabular={false}` opts out even on a tabular-by-default
- *     style — the prop must not be OR-ed over by the token.
- */
+/* Tabular contract: a token's `tabular` flag applies by default (`mono`),
+ * and explicit `tabular={false}` opts out — the prop is not OR-ed over. */
 
 import { render, screen, waitFor } from '@testing-library/react-native';
 import React from 'react';
@@ -43,16 +39,9 @@ describe('Text tabular', () => {
   });
 });
 
-/**
- * The rendered-style contract beyond tabular figures.
- *
- * The token suite pins that `TypeScale.mono` *carries* a `fontFamily`; these
- * assert that `Text` actually *applies* it (and the tone → colour map, and
- * the overline transform). Deleting the `fontFamily` entry from `Text`'s
- * style passed the whole suite while every `variant="mono"` ID and key line
- * silently rendered in the proportional system font again — the token was
- * intact, the rendering was not.
- */
+/* Rendered-style contract: `Text` applies the mono `fontFamily` token (the
+ * token suite only pins that the token carries it), the tone → colour map,
+ * and the overline transform. */
 describe('Text family, tone and overline', () => {
   it('applies the mono token family to variant="mono"', async () => {
     await renderInTheme(<Text variant="mono">sk-or-v1-abc</Text>);
@@ -88,13 +77,8 @@ describe('Text family, tone and overline', () => {
   });
 });
 
-/**
- * The base style is cached per theme: two nodes with the same
- * variant/tone/tabular share one object by reference (the render path builds
- * it once, however many leaves a parent re-render touches), while a different
- * tone builds its own. Reverting to an inline object per node would silently
- * keep every value assertion above green — only identity pins the cache.
- */
+/* Base-style cache: same variant/tone/tabular share one object by reference;
+ * only identity pins this (value assertions would pass with inline objects). */
 describe('Text base-style cache', () => {
   it('shares one base style object across nodes with the same variant/tone/tabular', async () => {
     await renderInTheme(
@@ -117,17 +101,10 @@ describe('Text base-style cache', () => {
   });
 });
 
-/**
- * iOS Bold Text: RN applies no bold trait to custom-sized text, so `Text`
- * bumps token weights while the OS setting is on (400→600, 500→700,
- * 600→700) and leaves them untouched while it is off. The bump lives in
- * `Text`, not the tokens, so token metrics stay OS-independent for raw
- * `RNText` borrowers. The mock is installed before
- * `resetAccessibilityPreferencesForTests()` (the AccessibilityPreferences
- * suite's pattern): the seam arms its fresh read eagerly, capturing the
- * mock, and `afterEach` below restores mocks and re-arms the preset reads
- * so the module-level bold cache cannot leak `true` into later tests.
- */
+/* iOS Bold Text: `Text` bumps token weights while the OS setting is on
+ * (400→600, 500→700, 600→700), untouched while off. The mock is installed
+ * before `resetAccessibilityPreferencesForTests()`, and `afterEach`
+ * restores it so the bold cache cannot leak into later tests. */
 describe('Text iOS Bold Text weights', () => {
   afterEach(() => {
     jest.restoreAllMocks();

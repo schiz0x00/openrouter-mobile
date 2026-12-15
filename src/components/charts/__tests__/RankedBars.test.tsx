@@ -1,27 +1,6 @@
-/**
- * RankedBars' zero-total, pressability and single-colour contracts
- * (charts#6/#7, visual#2/#8/#13/#14/#27/#35):
- *
- *   - a zero max renders NO track/full-width pill (compact rows);
- *   - share text is suppressed when `hasShare` is false (never `0%`), while a
- *     compound detail keeps its still-meaningful tokens segment;
- *   - `__other__`, the `'unknown'` sentinel (and any predicate-excluded
- *     row) is never a button and stays tertiary, while a renamed real
- *     `__other__#name` group keeps full strength;
- *   - every bar takes the one accent fill (no per-rank colouring);
- *   - the value column is the fixed 84pt right-aligned column on every row;
- *   - negative values encode their magnitude in the series colour at a
- *     contrast-floored reduced opacity (never an empty track
- *     pixel-identical to zero, never below the palette's 3:1 fill floor
- *     in either theme, never a collapsed all-negative window, and never
- *     the flat tertiary ink reserved for the folded/unknown rows), the
- *     label is capped at 1.3x like the value
- *     with its two-line height reserved on every row, a settled fill is
- *     a plain `View` (no permanent `Animated.View`), the font scale
- *     comes from one shared parent subscription (width-only dimension
- *     changes re-render no row), and `maxRows` is sanitised with the
- *     sibling `sanitizeLimit` semantics.
- */
+/** RankedBars contracts: zero-total rows, pressability, one fill colour,
+ * negative magnitudes, the fixed value column, memo bail-out, the a11y
+ * summary and sanitised `maxRows`. */
 
 import type { RenderResult } from '@testing-library/react-native';
 import { act, fireEvent } from '@testing-library/react-native';
@@ -55,11 +34,7 @@ function item(
   };
 }
 
-/**
- * Swaps the `items` handed to `RankedBars` for a caller-supplied array, so a
- * test can model a poll (fresh array/objects) without remounting the tree —
- * `rerender` on a `renderScreen` result would replace the provider stack.
- */
+/** Swaps `items` for a caller-supplied array, modelling a poll without remounting. */
 function PollHarness({
   initial,
   polled,
@@ -126,22 +101,49 @@ function barStyles(result: RenderResult): Record<string, unknown>[] {
     .filter((style) => style.height === 8);
 }
 
-/**
- * The rows read their font scale from `useWindowDimensions`, whose initial
- * value is `Dimensions.get('window')` and whose subscription `Dimensions.set`
- * drives — the same levers the DonutChart/TimeSeriesChart suites use. (A
- * `PixelRatio.getFontScale()` spy no longer reaches the chart.)
- */
+// The chart's font scale comes from `Dimensions.get('window')`, which
+// `Dimensions.set` drives. (A `PixelRatio.getFontScale()` spy can't reach it.)
 function mockWindowFontScale(fontScale: number) {
   return jest
     .spyOn(Dimensions, 'get')
     .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale }) as never);
 }
 
-function setWindowFontScale(fontScale: number) {
-  const win = { width: 360, height: 800, scale: 2, fontScale };
+function setWindowFontScale(fontScale: number, width = 360) {
+  const win = { width, height: 800, scale: 2, fontScale };
   Dimensions.set({ window: win, screen: win } as never);
 }
+
+function restoreWindowDims(window: unknown, screen: unknown) {
+  Dimensions.set({ window, screen } as never);
+}
+
+/** Runs `fn` with the current window dims restored afterwards (in async act). */
+async function withSavedWindowDims(fn: () => Promise<void>): Promise<void> {
+  const savedWindow = Dimensions.get('window');
+  const savedScreen = Dimensions.get('screen');
+  try {
+    await fn();
+  } finally {
+    await act(async () => {
+      restoreWindowDims(savedWindow, savedScreen);
+    });
+  }
+}
+
+/** Presses the element with this accessibility label, in async act. */
+async function pressByLabel(result: RenderResult, label: string) {
+  await act(async () => {
+    await fireEvent(result.getByLabelText(label), 'press');
+  });
+}
+
+/** Fill styles only: height-8 nodes carrying a fill colour and a transform. */
+const fillStyles = (result: RenderResult) =>
+  barStyles(result).filter((s) => s.backgroundColor !== undefined && s.transform !== undefined);
+
+const SERIES_FILLS = [themes.dark.series[0] ?? '', themes.light.series[0] ?? ''];
+const TERTIARY_FILLS = [themes.dark.colors.textTertiary, themes.light.colors.textTertiary];
 
 describe('RankedBars at zero', () => {
   const zeroItems = [
@@ -183,7 +185,7 @@ describe('RankedBars at zero', () => {
 });
 
 describe('RankedBars pressability', () => {
-  it('renders `__other__` without a button role or press behaviour (charts#7)', async () => {
+  it('renders `__other__` without a button role or press behaviour', async () => {
     const onPressItem = jest.fn();
     const result = await renderScreen(
       <RankedBars
@@ -234,21 +236,19 @@ describe('RankedBars pressability', () => {
       (s) => s.backgroundColor !== undefined && s.transform !== undefined
     );
     expect(fills).toHaveLength(3);
-    const seriesFills = [themes.dark.series[0] ?? '', themes.light.series[0] ?? ''];
-    const tertiaryFills = [themes.dark.colors.textTertiary, themes.light.colors.textTertiary];
-    expect(seriesFills).toContain(fills[0]?.backgroundColor);
-    expect(tertiaryFills).toContain(fills[1]?.backgroundColor);
-    expect(seriesFills).toContain(fills[2]?.backgroundColor);
+    expect(SERIES_FILLS).toContain(fills[0]?.backgroundColor);
+    expect(TERTIARY_FILLS).toContain(fills[1]?.backgroundColor);
+    expect(SERIES_FILLS).toContain(fills[2]?.backgroundColor);
     expect(fills[0]?.backgroundColor).toBe(fills[2]?.backgroundColor);
 
     // Label/value tones follow the same demotion (tertiary vs secondary/primary).
     const textColor = (text: string) => flattenStyle(result.getByText(text).props.style).color;
     const secondaryTexts = [themes.dark.colors.textSecondary, themes.light.colors.textSecondary];
     const primaryTexts = [themes.dark.colors.text, themes.light.colors.text];
-    expect(tertiaryFills).toContain(textColor('Unknown'));
+    expect(TERTIARY_FILLS).toContain(textColor('Unknown'));
     expect(secondaryTexts).toContain(textColor('a/model'));
     expect(secondaryTexts).toContain(textColor('__other__'));
-    expect(tertiaryFills).toContain(textColor('$5.00'));
+    expect(TERTIARY_FILLS).toContain(textColor('$5.00'));
     expect(primaryTexts).toContain(textColor('$10.00'));
     expect(primaryTexts).toContain(textColor('$3.00'));
 
@@ -373,9 +373,7 @@ describe('RankedBars row rhythm, hints and press lock', () => {
   });
 
   it('reserves leading and chevron space so optional chrome cannot shift columns', async () => {
-    const originalWindow = Dimensions.get('window');
-    const originalScreen = Dimensions.get('screen');
-    try {
+    await withSavedWindowDims(async () => {
       // Deterministic 1x: the chevron slot is the first caption line at the
       // (capped) font scale, which is exactly 18pt at 1x.
       await act(async () => {
@@ -402,23 +400,13 @@ describe('RankedBars row rhythm, hints and press lock', () => {
         return style.marginStart === 4 && style.height === 18;
       });
       expect(chevronSlots).toHaveLength(2);
-    } finally {
-      await act(async () => {
-        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
-      });
-    }
+    });
   });
 
   it('centres the chevron slot on the first label line at larger Dynamic Type, not a fixed 18pt', async () => {
-    // Regression: the slot was a hard-coded 18pt while the label's first
-    // line grew to ~23pt at the 1.3x glyph cap, so every pressable row's
-    // chevron sat ~2pt high (the donut legend already sized its slot to
-    // the first line; the bars missed the same fix). Both the pressable
-    // row's chevron slot and the inert row's reserved slot must follow
-    // the scale live: 18pt at 1x, the capped first line (23pt) at 2x.
-    const originalWindow = Dimensions.get('window');
-    const originalScreen = Dimensions.get('screen');
-    try {
+    // Both the pressable row's chevron slot and the inert row's reserved
+    // slot follow the scale live: 18pt at 1x, the capped first line (23pt) at 2x.
+    await withSavedWindowDims(async () => {
       await act(async () => {
         setWindowFontScale(1);
       });
@@ -444,11 +432,7 @@ describe('RankedBars row rhythm, hints and press lock', () => {
       const expected = Math.round(themes.dark.type.caption.lineHeight * Math.min(1.3, 2));
       expect(expected).toBe(23);
       expect(slotHeights()).toEqual([expected, expected]);
-    } finally {
-      await act(async () => {
-        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
-      });
-    }
+    });
   });
 
   it('swallows a double tap instead of pushing the model screen twice', async () => {
@@ -473,7 +457,7 @@ describe('RankedBars row rhythm, hints and press lock', () => {
 });
 
 describe('RankedBars colour and columns', () => {
-  it('uses a single fill for every bar (charts#6)', async () => {
+  it('uses a single fill for every bar', async () => {
     const result = await renderScreen(
       <RankedBars
         items={[
@@ -561,11 +545,8 @@ describe('RankedBars colour and columns', () => {
         />
       );
 
-      // The second row's visible detail is just '12 tok'; both value columns
-      // reserve value+detail minHeight (18 + 14 at 1x, scaled with Dynamic
-      // Type up to the same 1.3 glyph cap as the column width — at 2.0x
-      // that is 42pt, not the uncapped 64pt that left a phantom blank
-      // under every detail row) so tracks align.
+      // Both value columns reserve value+detail minHeight at the capped
+      // scale (42pt at 2.0x) so tracks align.
       const expectedMinHeight = Math.round(32 * Math.min(1.3, mockedFontScale));
       expect(expectedMinHeight).toBe(42);
       const reserved = allHosts(result).filter(
@@ -578,9 +559,7 @@ describe('RankedBars colour and columns', () => {
   });
 
   it('refreshes the value column when Dynamic Type changes mid-session (memo cannot bail it out)', async () => {
-    const originalWindow = Dimensions.get('window');
-    const originalScreen = Dimensions.get('screen');
-    try {
+    await withSavedWindowDims(async () => {
       await act(async () => {
         setWindowFontScale(1);
       });
@@ -604,11 +583,7 @@ describe('RankedBars colour and columns', () => {
         setWindowFontScale(2);
       });
       expect(hasWidth(84 * 1.3)).toBe(true);
-    } finally {
-      await act(async () => {
-        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
-      });
-    }
+    });
   });
 
   it('settles instantly without animating while its tab is blurred', async () => {
@@ -668,17 +643,13 @@ describe('RankedBars memo bail-out on an unchanged poll', () => {
     const callsAfterMount = leading.mock.calls.length;
     expect(callsAfterMount).toBeGreaterThan(0);
 
-    await act(async () => {
-      await fireEvent(result.getByLabelText('poll unchanged'), 'press');
-    });
+    await pressByLabel(result, 'poll unchanged');
     // Identical primitives + stable callbacks: the memoised chart and its
     // rows bail out, so the leading renderer is not even re-invoked.
     expect(leading).toHaveBeenCalledTimes(callsAfterMount);
     expect(result.getByText('$10.00')).toBeTruthy();
 
-    await act(async () => {
-      await fireEvent(result.getByLabelText('poll changed'), 'press');
-    });
+    await pressByLabel(result, 'poll changed');
     expect(leading.mock.calls.length).toBeGreaterThan(callsAfterMount);
     expect(result.getByText('$20.00')).toBeTruthy();
   });
@@ -709,23 +680,16 @@ describe('RankedBars memo bail-out on an unchanged poll', () => {
     const callsAfterMount = leading.mock.calls.length;
     expect(callsAfterMount).toBeGreaterThan(0);
 
-    await act(async () => {
-      await fireEvent(result.getByLabelText('poll unchanged'), 'press');
-    });
+    await pressByLabel(result, 'poll unchanged');
     expect(leading).toHaveBeenCalledTimes(callsAfterMount);
 
-    await act(async () => {
-      await fireEvent(result.getByLabelText('poll changed'), 'press');
-    });
+    await pressByLabel(result, 'poll changed');
     expect(leading.mock.calls.length).toBeGreaterThan(callsAfterMount);
   });
 
   it('treats a totalTokens-only change (null → measured 0) as a change', async () => {
-    // Regression: `totalTokens` was added to `RankedItem` (null = no total
-    // to show, 0 = a measured zero) but left out of the memo equality, so
-    // a poll flipping only that field — tokens still 0, hasTokens still
-    // false — bailed stale and any `formatDetail` gating on
-    // `totalTokens != null` (the documented pattern) never re-rendered.
+    // `totalTokens` (null = no total, 0 = measured zero) is in the memo
+    // equality, so a poll flipping only that field re-renders.
     const formatValue = (v: number) => formatMoney(v);
     const formatDetail = (entry: RankedItem) =>
       entry.totalTokens != null ? '0 tok total' : undefined;
@@ -750,16 +714,12 @@ describe('RankedBars memo bail-out on an unchanged poll', () => {
     expect(callsAfterMount).toBeGreaterThan(0);
 
     // An equal fresh-object poll (still null) still bails out entirely.
-    await act(async () => {
-      await fireEvent(result.getByLabelText('poll unchanged'), 'press');
-    });
+    await pressByLabel(result, 'poll unchanged');
     expect(leading).toHaveBeenCalledTimes(callsAfterMount);
     expect(result.queryByText('0 tok total')).toBeNull();
 
     // null → 0: the row must re-render and the gated detail must appear.
-    await act(async () => {
-      await fireEvent(result.getByLabelText('poll changed'), 'press');
-    });
+    await pressByLabel(result, 'poll changed');
     expect(leading.mock.calls.length).toBeGreaterThan(callsAfterMount);
     expect(result.getByText('0 tok total')).toBeTruthy();
   });
@@ -866,9 +826,7 @@ describe('RankedBars entrance gate and stale delayed entrance', () => {
       // re-read) without changing any row input — pre-fix the flipped
       // `animate` boolean busted every row memo and re-invoked `leading`.
       isFocused = false;
-      await act(async () => {
-        await fireEvent(result.getByLabelText('tick'), 'press');
-      });
+      await pressByLabel(result, 'tick');
       expect(leading).not.toHaveBeenCalled();
     } finally {
       router.useIsFocused = originalUseIsFocused;
@@ -876,12 +834,9 @@ describe('RankedBars entrance gate and stale delayed entrance', () => {
   });
 
   it('cancels a pending delayed entrance when the ratio moves to the current value', async () => {
-    // The shared-value mock collapses `withDelay` to its target, so it
-    // cannot represent "delay armed, value still at the old ratio" — the
-    // exact state the stale-entrance defect needs. These stand-ins model
-    // it: assigning an animation descriptor parks it as `pending` while
-    // `.value` keeps reading the pre-delay number; assigning a plain
-    // number (what the fixed equality branch does) clears the pending arm.
+    // Stand-ins model "delay armed, value still at the old ratio": assigning
+    // an animation descriptor parks it as `pending`; assigning a plain
+    // number (the equality branch) clears the arm.
     interface DelayedSharedValue {
       value: number;
       pending: number | null;
@@ -961,9 +916,7 @@ describe('RankedBars entrance gate and stale delayed entrance', () => {
       // The ratio moves to 0 — the value it already reads — inside the
       // stagger window. The equality branch must cancel the arm, not
       // return and leave the mount-ratio timing to fire later.
-      await act(async () => {
-        await fireEvent(result.getByLabelText('to zero'), 'press');
-      });
+      await pressByLabel(result, 'to zero');
       expect(armed?.pending).toBeNull();
       armed?.flushPending();
       expect(armed?.value).toBe(0);
@@ -977,7 +930,7 @@ describe('RankedBars entrance gate and stale delayed entrance', () => {
 });
 
 describe('RankedBars generated summary', () => {
-  it('announces every rendered row, not just the first three (item 38)', async () => {
+  it('announces every rendered row, not just the first three', async () => {
     const result = await renderScreen(
       <RankedBars
         items={[
@@ -1095,6 +1048,21 @@ describe('RankedBars empty state', () => {
     expect(result.getByRole('image').props.accessibilityLabel).toBe('No data to rank');
   });
 
+  it('prefixes the empty summary with the caller accessibility label', async () => {
+    const result = await renderScreen(
+      <RankedBars
+        items={[]}
+        formatValue={(v) => formatMoney(v)}
+        accessibilityLabel="Spend by provider"
+      />
+    );
+
+    expect(result.getByText('No data to rank')).toBeTruthy();
+    expect(result.getByRole('image').props.accessibilityLabel).toBe(
+      'Spend by provider: no data to rank'
+    );
+  });
+
   it('renders a visible caption in the interactive branch instead of a zero-height blank', async () => {
     const result = await renderScreen(
       <RankedBars items={[]} formatValue={(v) => formatMoney(v)} onPressItem={jest.fn()} />
@@ -1103,31 +1071,9 @@ describe('RankedBars empty state', () => {
     expect(result.getByText('No data to rank')).toBeTruthy();
     expect(result.queryAllByRole('button')).toHaveLength(0);
   });
-
-  it('uses a caller `emptyLabel` for the caption and the spoken summary alike', async () => {
-    const result = await renderScreen(
-      <RankedBars
-        items={[]}
-        formatValue={(v) => formatMoney(v)}
-        accessibilityLabel="Spend by provider"
-        emptyLabel="No provider recorded spend"
-      />
-    );
-
-    expect(result.getByText('No provider recorded spend')).toBeTruthy();
-    expect(result.getByRole('image').props.accessibilityLabel).toBe(
-      'Spend by provider: no provider recorded spend'
-    );
-  });
 });
 
 describe('RankedBars negative values', () => {
-  const seriesFills = [themes.dark.series[0] ?? '', themes.light.series[0] ?? ''];
-  const tertiaryFills = [themes.dark.colors.textTertiary, themes.light.colors.textTertiary];
-  /** Fill styles only: height-8 nodes carrying a fill colour and a transform. */
-  const fillStyles = (result: RenderResult) =>
-    barStyles(result).filter((s) => s.backgroundColor !== undefined && s.transform !== undefined);
-
   /**
    * The opacity the row must use for a given rendered fill colour: the
    * computed floor for that colour against its own theme's track (the
@@ -1164,10 +1110,10 @@ describe('RankedBars negative values', () => {
     expect(barStyles(result)).toHaveLength(5);
     const fills = fillStyles(result);
     expect(fills).toHaveLength(2);
-    expect(seriesFills).toContain(fills[0]?.backgroundColor);
+    expect(SERIES_FILLS).toContain(fills[0]?.backgroundColor);
     expect(fills[0]?.opacity).toBeUndefined();
-    expect(seriesFills).toContain(fills[1]?.backgroundColor);
-    expect(tertiaryFills).not.toContain(fills[1]?.backgroundColor);
+    expect(SERIES_FILLS).toContain(fills[1]?.backgroundColor);
+    expect(TERTIARY_FILLS).not.toContain(fills[1]?.backgroundColor);
     expect(fills[1]?.opacity).toBe(expectedNegativeOpacity(fills[1]?.backgroundColor));
     expect(result.getByText('-$50.00')).toBeTruthy();
   });
@@ -1189,7 +1135,7 @@ describe('RankedBars negative values', () => {
     const fills = fillStyles(result);
     expect(fills).toHaveLength(2);
     for (const fill of fills) {
-      expect(seriesFills).toContain(fill.backgroundColor);
+      expect(SERIES_FILLS).toContain(fill.backgroundColor);
       expect(fill.opacity).toBe(expectedNegativeOpacity(fill.backgroundColor));
     }
     const summary = result.getByRole('image').props.accessibilityLabel as string;
@@ -1211,18 +1157,15 @@ describe('RankedBars negative values', () => {
     expect(fills).toHaveLength(2);
     // Named refund: series hue, dimmed. Folded tail: flat tertiary, full
     // strength — the two meanings stay visually distinct in one chart.
-    expect(seriesFills).toContain(fills[0]?.backgroundColor);
+    expect(SERIES_FILLS).toContain(fills[0]?.backgroundColor);
     expect(fills[0]?.opacity).toBe(expectedNegativeOpacity(fills[0]?.backgroundColor));
-    expect(tertiaryFills).toContain(fills[1]?.backgroundColor);
+    expect(TERTIARY_FILLS).toContain(fills[1]?.backgroundColor);
     expect(fills[1]?.opacity).toBeUndefined();
   });
 
   it('raises the light-theme refund fill above 0.45 so it clears 3:1 against the track', async () => {
-    // Regression: at a flat 0.45 the light chartreuse blend measured
-    // 1.71:1 against the light track — a -$50 row read as the empty track
-    // a true zero draws, on exactly the screen (cheap Android, daylight)
-    // the palette's 3:1 fill floor exists for. The computed opacity must
-    // step up past even 0.85 (which only reached 2.99:1).
+    // At a flat 0.45 the light blend measured 1.71:1 against the light
+    // track; the computed opacity must step up past 0.85.
     const spy = mockSystemScheme('light');
     try {
       const result = await renderScreen(
@@ -1327,13 +1270,8 @@ describe('RankedBars label cap and two-line reserve', () => {
 });
 
 describe('RankedBars settled fill', () => {
-  /**
-   * The mock's `useAnimatedStyle` returns its factory object verbatim, so
-   * wrapping it with a marker makes the animated/plain fill
-   * distinction observable in the rendered tree — the same distinction
-   * the real runtime draws between an `Animated.View` style and a
-   * static one.
-   */
+  // The mock's `useAnimatedStyle` returns its factory object verbatim, so a
+  // marker makes the animated/plain fill distinction observable in the tree.
   function installFillMocks(fireCompletion: boolean) {
     const reanimated = jest.requireMock('react-native-reanimated') as {
       withTiming: (...args: unknown[]) => unknown;
@@ -1357,9 +1295,6 @@ describe('RankedBars settled fill', () => {
       reanimated.useAnimatedStyle = originalUseAnimatedStyle;
     };
   }
-
-  const fillStyles = (result: RenderResult) =>
-    barStyles(result).filter((s) => s.backgroundColor !== undefined && s.transform !== undefined);
 
   it('renders the animated fill only while the animation is in flight', async () => {
     const restore = installFillMocks(false);
@@ -1400,17 +1335,11 @@ describe('RankedBars settled fill', () => {
 
 describe('RankedBars shared font-scale subscription', () => {
   it('ignores width-only dimension changes but refreshes on a font-scale change', async () => {
-    const originalWindow = Dimensions.get('window');
-    const originalScreen = Dimensions.get('screen');
     const formatValue = (v: number) => formatMoney(v);
     const leading = jest.fn((entry: RankedItem) => <RNText>{`logo:${entry.key}`}</RNText>);
-    const setDims = (width: number, fontScale: number) => {
-      const win = { width, height: 800, scale: 2, fontScale };
-      Dimensions.set({ window: win, screen: win } as never);
-    };
-    try {
+    await withSavedWindowDims(async () => {
       await act(async () => {
-        setDims(360, 1);
+        setWindowFontScale(1, 360);
       });
       const result = await renderScreen(
         <RankedBars
@@ -1428,7 +1357,7 @@ describe('RankedBars shared font-scale subscription', () => {
       // unchanged, so no row re-renders; the leading renderer is not
       // even re-invoked.
       await act(async () => {
-        setDims(520, 1);
+        setWindowFontScale(1, 520);
       });
       expect(leading).toHaveBeenCalledTimes(callsAfterMount);
 
@@ -1436,16 +1365,12 @@ describe('RankedBars shared font-scale subscription', () => {
       // parent's one subscription: rows re-render and the value column
       // takes its capped 1.3x width.
       await act(async () => {
-        setDims(520, 1.6);
+        setWindowFontScale(1.6, 520);
       });
       expect(leading.mock.calls.length).toBeGreaterThan(callsAfterMount);
       const widths = allHosts(result).map((node) => flattenStyle(node.props.style).width);
       expect(widths.some((w) => typeof w === 'number' && Math.abs(w - 84 * 1.3) < 0.01)).toBe(true);
-    } finally {
-      await act(async () => {
-        Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
-      });
-    }
+    });
   });
 });
 

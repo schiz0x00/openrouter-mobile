@@ -1,21 +1,7 @@
 /**
- * 404 — the screen expo-router routes an unmatched path to.
- *
- * It fires only for paths matching no route (a deleted model/key/request
- * still matches its dynamic route and is handled there), so its copy names
- * the broken/moved-link cause space — never the stored credential — and its
- * one action has to work: a dead end on a phone is a dead end.
- *
- * The action was `<Link href="/" asChild><Button …/></Link>`, the same pairing
- * as the Overview connect prompt — see the note there for why that press does
- * nothing in the web build. A screen whose entire content is one way out can
- * afford a test that says the way out goes somewhere.
- *
- * It must also not *push* Overview: that stacked the tabs screen on top of
- * this one, so hardware Back from Overview landed straight back on the 404
- * the user had just escaped — a two-screen loop on the recovery path for
- * every broken deep link. Warm stacks `dismissTo` the existing Overview;
- * a cold start (no history below) `replace`s this screen with it.
+ * 404 screen: copy names the broken/moved-link cause (not the credential),
+ * and the one action dismisses to the existing Overview (warm stack) or
+ * replaces itself with it (cold start) — never pushes a second tabs.
  */
 
 import { act, fireEvent } from '@testing-library/react-native';
@@ -25,13 +11,7 @@ import { StyleSheet } from 'react-native';
 import NotFoundScreen from '../+not-found';
 import { renderScreen, routerMock, waitFor } from '../../testing/screen';
 
-/**
- * The shared expo-router stub (`jest.setup.ts`) predates `dismissTo` and
- * carries no such method, so the real router's `dismissTo` the screen now
- * calls would be `undefined` under test. Install a spy on the shared
- * `routerMock` object here — the same object the screen receives from
- * `useRouter()` — rather than editing the shared stub from this suite.
- */
+/** Shared stub lacks `dismissTo`; install a spy on the shared routerMock here. */
 const dismissToMock: jest.Mock = ((routerMock as unknown as { dismissTo?: jest.Mock }).dismissTo ??=
   jest.fn());
 
@@ -41,8 +21,7 @@ function setCanGoBack(value: boolean): void {
 }
 
 beforeEach(() => {
-  // `clearAllMocks` (the harness reset) does not restore a `mockReturnValue`
-  // a previous test installed, so restate the warm-stack default here.
+  // clearAllMocks does not restore mockReturnValue; restate the default.
   setCanGoBack(true);
   dismissToMock.mockClear();
   (routerMock.replace as jest.Mock).mockClear();
@@ -54,8 +33,7 @@ describe('the not-found screen', () => {
 
     await waitFor(() => expect(result.getByText('That screen does not exist')).toBeTruthy());
     expect(result.getByText(/link may be broken, or the page may have moved/)).toBeTruthy();
-    // The unmatched-path cause space is credential-independent: the copy
-    // must not blame key visibility for a path no route matched.
+    // Copy must not blame key visibility for an unmatched path.
     expect(result.queryByText(/credential/)).toBeNull();
     expect(result.queryByText(/check the id and try again/)).toBeNull();
     expect(result.getByText(/it may have expired — Overview is the way back/)).toBeTruthy();
@@ -65,17 +43,14 @@ describe('the not-found screen', () => {
     const result = await renderScreen(<NotFoundScreen />);
     await waitFor(() => expect(result.getByText('That screen does not exist')).toBeTruthy());
 
-    // The eyebrow shares the centred composition (title/body/button/footer
-    // are all centred); left-aligned it was the one off-axis element.
+    // Eyebrow shares the centred composition.
     const eyebrowStyle = StyleSheet.flatten(result.getByText('404').props.style as never) as Record<
       string,
       unknown
     >;
     expect(eyebrowStyle.textAlign).toBe('center');
 
-    // Screen already supplies the lg content gutter; a second one on the
-    // block put the eyebrow and CTA on a 32dp gutter against the app's
-    // 16dp column. The 640-capped block itself carries no horizontal padding.
+    // Screen supplies the gutter; the 640 block has no horizontal padding.
     const eyebrow = result.getByText('404') as unknown as { parent: unknown };
     let blockStyle: Record<string, unknown> | undefined;
     let current = eyebrow.parent as { props: Record<string, unknown>; parent: unknown } | null;
@@ -93,11 +68,8 @@ describe('the not-found screen', () => {
   });
 
   it('re-arms the latch after the failsafe when navigation never unmounts', async () => {
-    // An interrupted transition (cancelled predictive-back pop, a
-    // `dismissTo` with no '/' below) leaves this screen up; a latch that
-    // never reset would leave the sole recovery CTA enabled-looking while
-    // every tap silently returned. Real timers, as in the models lock
-    // test: fake clocks in this harness leak into later `waitFor` polls.
+    // Latch must re-arm after the failsafe or the CTA silently dies.
+    // Real timers: fake clocks leak into later waitFor polls.
     setCanGoBack(true);
     const result = await renderScreen(<NotFoundScreen />);
     const action = await waitFor(() => result.getByText('Back to Overview'));
@@ -114,10 +86,7 @@ describe('the not-found screen', () => {
   });
 
   it('ignores a fast double-tap instead of queueing a second navigation', async () => {
-    // The first press commits asynchronously; a second tap in that window
-    // re-evaluating `canGoBack()` after a landed `dismissTo` would take the
-    // `replace('/')` branch and remount every tab screen. One press, one
-    // action.
+    // A fast second tap must not re-evaluate into the replace branch.
     setCanGoBack(true);
     const result = await renderScreen(<NotFoundScreen />);
 
@@ -130,11 +99,7 @@ describe('the not-found screen', () => {
   });
 
   it('sends the user back to the Overview tab', async () => {
-    // Warm stack ([(tabs), +not-found]; the stub's `canGoBack` defaults to
-    // true and the `beforeEach` above restates it): pop back to the
-    // Overview route already there. `push` would duplicate it above this
-    // screen and trap hardware Back in a 404 <-> Overview loop; `replace`
-    // would likewise leave a second tabs instance in the stack.
+    // Warm stack: dismissTo the existing Overview (push/replace would loop Back).
     setCanGoBack(true);
     const result = await renderScreen(<NotFoundScreen />);
 
@@ -154,9 +119,7 @@ describe('the not-found screen', () => {
     const action = await waitFor(() => result.getByText('Back to Overview'));
     await fireEvent.press(action);
 
-    // Cold start ([+not-found] only): there is no '/' to dismiss to, so
-    // swap this screen for Overview — Back from there exits the app
-    // instead of returning to the 404.
+    // Cold start: no '/' below, so replace (Back then exits, not 404).
     expect(routerMock.replace).toHaveBeenCalledTimes(1);
     expect(routerMock.replace).toHaveBeenCalledWith('/');
     expect(dismissToMock).not.toHaveBeenCalled();

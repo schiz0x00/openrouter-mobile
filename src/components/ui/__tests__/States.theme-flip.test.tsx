@@ -1,15 +1,8 @@
 /**
- * Theme-flip animation restarts for `SkeletonPulse`/`RefreshLine`.
- *
- * Kept in its own suite: flipping the OS colour scheme churns
- * `ThemeProvider` hydration process-wide, which races every later
- * `renderInTheme` in the main States suite (children held behind the
- * preference read). In isolation the behaviour pins cleanly.
- *
- * The loop effects read their motion tokens through a ref (`ToggleRow`
- * pattern) so `theme` identity is not in the deps: the easing tokens are
- * constants in both themes, and listing `theme` cancelled and restarted
- * the infinite loops (sweep reset to 0, pulse phase reset) on every flip.
+ * Theme-flip animation restarts for `SkeletonPulse`/`RefreshLine`. Kept in its own
+ * suite: flipping the OS colour scheme churns ThemeProvider hydration process-wide and
+ * races later renders in the main States suite. The loop effects read motion tokens
+ * through a ref, so `theme` identity is not in their deps and a flip restarts nothing.
  */
 
 import { act, render } from '@testing-library/react-native';

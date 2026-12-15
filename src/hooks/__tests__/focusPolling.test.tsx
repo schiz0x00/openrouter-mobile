@@ -1,21 +1,8 @@
 /**
- * Focus-gated polling closure (performance#0/#10, Wave 5).
- *
- * `queries.test.tsx` already proves the interval gate (a blurred tab polls
- * never; a focused tab polls). This suite pins the other half of the
- * contract — what a *foreground return* does, per query class:
- *
- *   - a credential query that opted in (`useCredits`, via the
- *     Retry-After-gated return edge) refetches exactly once when it is stale;
- *   - the public catalog (`useModels`, focus-gated booleans like
- *     `useModelEndpoints`) refetches on focus when stale and focused — a
- *     same-tab foreground return is not a navigation-focus change, so the
- *     tab-return edge alone left it arbitrarily stale — and never while
- *     blurred.
- *
- * Foreground return is simulated through React Query's own `focusManager`,
- * the same signal the root layout wires to `AppState`, not through a mock
- * of the app's wiring.
+ * Focus-gated polling: blurred tabs never poll; on return a stale query
+ * refetches once (credential via tab-return edge, catalog via
+ * focusManager), fresh queries never. Foreground return is simulated via
+ * React Query's focusManager (same signal as AppState).
  */
 
 import { QueryClient, QueryClientProvider, focusManager } from '@tanstack/react-query';
@@ -54,9 +41,8 @@ function wrapper(client: QueryClient) {
 }
 
 function makeClient(): QueryClient {
-  // `retry: false` on the *test* client only: these tests count fetches.
-  // No global `refetchOnWindowFocus` default is set, so the per-query
-  // explicit policies under test are the only ones in play.
+  // retry:false on test client only (tests count fetches); no global
+  // refetchOnWindowFocus, so per-query policies are what run.
   return new QueryClient({ defaultOptions: { queries: { retry: false } } });
 }
 
@@ -74,7 +60,23 @@ afterEach(() => {
 
 /** Settles the initial fetch under fake timers. */
 async function settleInitial(): Promise<void> {
+  await advance(0);
+}
+
+/** Advance fake timers inside act. */
+async function advance(ms: number): Promise<void> {
   await act(async () => {
+    await jest.advanceTimersByTimeAsync(ms);
+  });
+}
+
+/** App background -> foreground cycle (focusManager false then true, settled). */
+async function foregroundCycle(): Promise<void> {
+  await act(async () => {
+    focusManager.setFocused(false);
+  });
+  await act(async () => {
+    focusManager.setFocused(true);
     await jest.advanceTimersByTimeAsync(0);
   });
 }
@@ -91,20 +93,15 @@ describe('blurred tabs issue zero periodic requests', () => {
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
 
     // A full stale window (the 60s credits interval) passes blurred.
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(61_000);
-    });
+    await advance(61_000);
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
     client.clear();
   });
 });
 
 describe('tab return (blurred \u2192 focused)', () => {
-  // Focus flips through real component state, not `rerender()`: the hook
-  // re-renders exactly as it would when navigation focus changes, and no
-  // scheduler work is left pending on the fake clock when the test ends
-  // (a mid-test `rerender()` commits on a macrotask that leaks into the
-  // next test's mount under fake timers).
+  // Flip focus via component state (not rerender) so no fake-timer work
+  // leaks into the next test.
   function useCreditsWithFlippableFocus() {
     const [focused, setFocused] = React.useState(false);
     mockUseIsFocused.mockReturnValue(focused);
@@ -127,21 +124,15 @@ describe('tab return (blurred \u2192 focused)', () => {
     await settleInitial();
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
 
-    // The 60s stale window passes blurred: no poll fires\u2026
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(61_000);
-    });
+    // Stale window passes blurred: no poll.
+    await advance(61_000);
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
 
-    // \u2026and returning to the tab refetches at once. Before the rising-edge
-    // effect this waited for the restarted interval's first tick, up to a
-    // full 60s after the user was already looking at the tab.
+    // Return refetches at once, not a full interval later.
     await act(async () => {
       result.current.setFocused(true);
     });
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await advance(0);
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(2);
     client.clear();
   });
@@ -156,15 +147,11 @@ describe('tab return (blurred \u2192 focused)', () => {
     await settleInitial();
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(10_000);
-    });
+    await advance(10_000);
     await act(async () => {
       result.current.setFocused(true);
     });
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await advance(0);
     // 10s < 60s staleTime: the return is free.
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
     client.clear();
@@ -181,23 +168,16 @@ describe('tab return (blurred \u2192 focused)', () => {
     expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
 
     // Past the list's 30s staleTime, far short of its 5-minute interval.
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(31_000);
-    });
+    await advance(31_000);
     expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       result.current.setFocused(true);
     });
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
-    // The keys return edge is staggered (500 ms): the heaviest parse in
-    // the burst must not land in the first frame beside the verify probe.
+    await advance(0);
+    // Keys return edge is staggered 500ms (heaviest parse not in first frame).
     expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(500);
-    });
+    await advance(500);
     expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(2);
     client.clear();
   });
@@ -218,20 +198,14 @@ describe('tab return (blurred \u2192 focused)', () => {
     await settleInitial();
     expect(mockedOpenrouter.fetchAnalyticsMeta).toHaveBeenCalledTimes(1);
 
-    // A manual refetch fails a moment later: data is still well inside
-    // the 24 h stale window (TanStack `isStale` false), but the live
-    // error is newer than the data — the reconnect/foreground edge must
-    // not strand that failure notice until the window expires.
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(1_000);
-    });
+    // Manual refetch fails inside 24h stale window (isStale false), but
+    // error is newer than data: return edge must not strand the failure.
+    await advance(1_000);
     mockedOpenrouter.fetchAnalyticsMeta.mockRejectedValueOnce(new Error('boom') as never);
     await act(async () => {
       await result.current.query.refetch().catch(() => undefined);
     });
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await advance(0);
     expect(mockedOpenrouter.fetchAnalyticsMeta).toHaveBeenCalledTimes(2);
     expect(result.current.query.error).not.toBeNull();
     mockedOpenrouter.fetchAnalyticsMeta.mockResolvedValue({} as never);
@@ -242,16 +216,12 @@ describe('tab return (blurred \u2192 focused)', () => {
     await act(async () => {
       result.current.setFocused(true);
     });
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await advance(0);
     expect(mockedOpenrouter.fetchAnalyticsMeta).toHaveBeenCalledTimes(3);
     client.clear();
   });
 
-  // Direct pin of the edge predicate, with the observer's own `isStale`
-  // held false and the data fresh by timestamp — only the
-  // error-newer-than-data condition can fire the refetch.
+  // Predicate pin: isStale held false, error-newer-than-data is sole trigger.
   function useFakeTabReturn(errorNewerThanData: boolean) {
     const [signals, setSignals] = React.useState<ForegroundSignals>({
       focused: true,
@@ -279,9 +249,7 @@ describe('tab return (blurred \u2192 focused)', () => {
     await act(async () => {
       result.current.setSignals((s) => ({ ...s, windowFocused: true }));
     });
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await advance(0);
     expect(result.current.refetch).toHaveBeenCalledTimes(1);
     expect(result.current.refetch).toHaveBeenCalledWith({ cancelRefetch: false });
   });
@@ -292,9 +260,7 @@ describe('tab return (blurred \u2192 focused)', () => {
     await act(async () => {
       result.current.setSignals((s) => ({ ...s, windowFocused: true }));
     });
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await advance(0);
     expect(result.current.refetch).not.toHaveBeenCalled();
   });
 });
@@ -308,19 +274,12 @@ describe('foreground return', () => {
     await settleInitial();
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
 
-    // Age the entry past its staleTime without refetching, then return to
-    // the foreground: exactly one refetch, not a burst.
+    // Age past staleTime without refetching, then foreground-return: one refetch.
     await client.invalidateQueries({
       queryKey: queryKeys.credits('management', useCredentialStore.getState().epoch),
       refetchType: 'none',
     });
-    await act(async () => {
-      focusManager.setFocused(false);
-    });
-    await act(async () => {
-      focusManager.setFocused(true);
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await foregroundCycle();
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(2);
     client.clear();
   });
@@ -334,15 +293,8 @@ describe('foreground return', () => {
     expect(mockedOpenrouter.fetchModels).toHaveBeenCalledTimes(1);
 
     await client.invalidateQueries({ queryKey: queryKeys.models(), refetchType: 'none' });
-    await act(async () => {
-      focusManager.setFocused(false);
-    });
-    await act(async () => {
-      focusManager.setFocused(true);
-      await jest.advanceTimersByTimeAsync(0);
-    });
-    // Stale + focused: exactly one re-read. The 60-minute staleTime, not a
-    // blanket opt-out, is what keeps this from becoming a refetch storm.
+    await foregroundCycle();
+    // Stale + focused: exactly one re-read (60m staleTime prevents storm).
     expect(mockedOpenrouter.fetchModels).toHaveBeenCalledTimes(2);
     client.clear();
   });
@@ -355,13 +307,7 @@ describe('foreground return', () => {
     await settleInitial();
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      focusManager.setFocused(false);
-    });
-    await act(async () => {
-      focusManager.setFocused(true);
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await foregroundCycle();
     // Still within staleTime: the foreground return is free.
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
     client.clear();
@@ -384,17 +330,9 @@ describe('foreground return', () => {
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
     expect(result.current.status).toBe('pending');
 
-    // Foreground return while the first fetch is still in flight and
-    // the (absent) data is stale: the edge refetch joins the running
-    // fetch instead of cancelling and re-paying for it — several
-    // observers of one query fire this edge in the same commit.
-    await act(async () => {
-      focusManager.setFocused(false);
-    });
-    await act(async () => {
-      focusManager.setFocused(true);
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    // In-flight fetch: edge refetch joins it instead of cancel-restarting
+    // (several observers fire the edge in same commit).
+    await foregroundCycle();
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -407,7 +345,7 @@ describe('foreground return', () => {
   });
 });
 
-describe('blurred tabs do not refetch on foreground return (item 18)', () => {
+describe('blurred tabs do not refetch on foreground return', () => {
   it('useCredits blurred: focusManager cycle causes no refetch while stale', async () => {
     mockUseIsFocused.mockReturnValue(false);
     mockedOpenrouter.fetchCredits.mockResolvedValue({} as never);
@@ -419,13 +357,7 @@ describe('blurred tabs do not refetch on foreground return (item 18)', () => {
       queryKey: queryKeys.credits('management', useCredentialStore.getState().epoch),
       refetchType: 'none',
     });
-    await act(async () => {
-      focusManager.setFocused(false);
-    });
-    await act(async () => {
-      focusManager.setFocused(true);
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await foregroundCycle();
     expect(mockedOpenrouter.fetchCredits).toHaveBeenCalledTimes(1);
     client.clear();
   });
@@ -450,24 +382,14 @@ describe('blurred tabs do not refetch on foreground return (item 18)', () => {
     await settleInitial();
     expect(mockedOpenrouter.queryAnalytics).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(31_000);
-    });
-    await act(async () => {
-      focusManager.setFocused(false);
-    });
-    await act(async () => {
-      focusManager.setFocused(true);
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await advance(31_000);
+    await foregroundCycle();
     expect(mockedOpenrouter.queryAnalytics).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       result.current.setFocused(true);
     });
-    await act(async () => {
-      await jest.advanceTimersByTimeAsync(0);
-    });
+    await advance(0);
     expect(mockedOpenrouter.queryAnalytics).toHaveBeenCalledTimes(2);
     client.clear();
   });

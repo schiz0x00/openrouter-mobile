@@ -1,12 +1,8 @@
 /**
- * `captureProtectionGaps()` contracts: `acquireScreenCaptureProtection()`
- * resolving is NOT proof of full protection. On web it resolves a noop
- * (no native flag exists), and on iOS a failed app-switcher engage still
- * resolves with screenshots blocked but the recents thumbnail uncovered.
- * Secret-revealing callers (Connect's Show, the generation detail) read
- * the gaps after a resolve and warn when one remains — these tests pin
- * the flag tracking behind that, including that the gaps clear again
- * when the last hold is released.
+ * `captureProtectionGaps()` contracts: acquire resolving is NOT proof of
+ * full protection — web resolves a noop, and a failed iOS app-switcher
+ * engage leaves the recents thumbnail uncovered. Secret-revealing callers
+ * read the gaps after a resolve; these pin the flag tracking behind that.
  */
 
 import { Platform } from 'react-native';
@@ -60,9 +56,8 @@ describe('captureProtectionGaps', () => {
   it('reports both surfaces uncovered on web, where acquire resolves a noop', async () => {
     setPlatformOS('web');
     const release = await acquireScreenCaptureProtection();
-    // The noop resolve itself is unchanged (Sheet/root holds rely on it)…
+    // Noop resolve (Sheet/root holds rely on it), but gaps report uncovered.
     expect(mocked.preventScreenCaptureAsync).not.toHaveBeenCalled();
-    // …but the gaps say plainly that nothing is blocked.
     expect(captureProtectionGaps()).toEqual({
       screenshotBlocked: false,
       appSwitcherBlocked: false,
@@ -138,8 +133,7 @@ describe('captureProtectionGaps', () => {
     jest.useFakeTimers();
     try {
       mocked.preventScreenCaptureAsync.mockImplementationOnce(() => new Promise<void>(() => {}));
-      // Two surfaces wait on the one shared flight; both must reject at
-      // the deadline rather than hang behind the stuck native call.
+      // Both surfaces on the shared flight must reject at the deadline.
       const pendingA = acquireScreenCaptureProtection();
       const pendingB = acquireScreenCaptureProtection();
       const rejectionA = expect(pendingA).rejects.toThrow('timed out');
@@ -179,21 +173,14 @@ describe('captureProtectionGaps', () => {
       await jest.advanceTimersByTimeAsync(SCREEN_CAPTURE_ENGAGE_TIMEOUT_MS);
       await rejection;
 
-      // The native call finally lands — after its holds were dropped. It
-      // must not flip the flags the guard reports, or the next surface
-      // would read "blocked" for a hold nobody holds.
+      // Late landing after its holds were dropped: must not flip the
+      // reported flags, and its op must undo the native flag it just set —
+      // no release remains to clear it, or FLAG_SECURE stays app-wide.
       resolvePrevent?.();
       await jest.advanceTimersByTimeAsync(0);
       await jest.advanceTimersByTimeAsync(0);
       expect(captureProtectionGaps().screenshotBlocked).toBe(false);
       expect(hasCaptureProtectionGap()).toBe(true);
-      // …and the native flag that late landing just set must be undone by
-      // the abandoned op itself: every release was already consumed by the
-      // deadline rejection path and `disengageScreenCaptureIfIdle`
-      // early-returns while nothing is engaged, so without this `allow`
-      // `FLAG_SECURE` would stay set app-wide (screenshots/recents
-      // mysteriously blocked on non-protected screens) until some future
-      // protected surface completed an acquire/release cycle.
       expect(mocked.allowScreenCaptureAsync).toHaveBeenCalledTimes(1);
 
       const release = await acquireScreenCaptureProtection();
@@ -220,16 +207,13 @@ describe('captureProtectionGaps', () => {
       await jest.advanceTimersByTimeAsync(SCREEN_CAPTURE_ENGAGE_TIMEOUT_MS);
       await rejection;
 
-      // A newer surface engages first — its `prevent…` resolves at once and
-      // the engaged flag is now *its* live protection.
+      // A newer surface engages first; its flag is now the live protection.
       const release = await acquireScreenCaptureProtection();
       expect(captureProtectionGaps().screenshotBlocked).toBe(true);
       expect(mocked.allowScreenCaptureAsync).not.toHaveBeenCalled();
 
-      // The abandoned native call finally lands. Its compensation must
-      // re-check the hold count/engaged flag at that moment and stand
-      // down: an unconditional `allow` here would clear `FLAG_SECURE`
-      // from under the newer hold still on screen.
+      // The abandoned call lands late: compensation must stand down, or its
+      // `allow` would clear FLAG_SECURE from under the newer hold.
       resolvePrevent?.();
       await jest.advanceTimersByTimeAsync(0);
       await jest.advanceTimersByTimeAsync(0);

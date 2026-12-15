@@ -1,13 +1,8 @@
 /**
- * GroupedList contracts (W1-5):
- *   - RowGroup is one surface+border+radius container; dividers sit strictly
- *     between children — never after the last. Its outline defaults to the
- *     plain `border` token; `borderTone="borderStrong"` selects the strong
- *     token for sheet-contained groups (on the Sheet's elevated ground the
- *     plain border is ~1.03:1 in dark — effectively no outline).
- *   - RowDivider is a theme.hairline separator in the separator token, inset
- *     to the text column (lg comfortable / md compact).
- *   - Compact density context tightens descendant ListRows (see Controls).
+ * GroupedList contracts: RowGroup is one surface/border/radius container
+ * with dividers strictly between rows (borderStrong for sheet groups);
+ * RowDivider is a hairline separator inset to the text column, following
+ * compact density through context.
  */
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
@@ -65,8 +60,7 @@ describe('RowGroup', () => {
     );
     const style = flatten(screen.getByTestId('group').children[0] as never);
     expect(eitherBorder).toContain(style.borderColor);
-    // The strong token is a different value under either scheme, so this
-    // also proves the default did not silently become the strong outline.
+    // Strong token differs under either scheme, so this pins the default.
     expect(eitherBorderStrong).not.toContain(style.borderColor);
   });
 
@@ -88,8 +82,7 @@ describe('RowGroup', () => {
       </RowGroup>
     );
     const outerStyle = flatten(screen.getByTestId('group'));
-    // Either theme's card elevation (light shadow / dark no-op zeros) rides
-    // the outer view, and the caller's style lands there too…
+    // Card elevation and caller style ride the outer wrapper…
     expect([themes.light.elevation.card.elevation, themes.dark.elevation.card.elevation]).toContain(
       outerStyle.elevation
     );
@@ -102,14 +95,9 @@ describe('RowGroup', () => {
       themes.dark.elevation.card.shadowRadius,
     ]).toContain(outerStyle.shadowRadius);
     expect(outerStyle.marginTop).toBe(7);
-    // The outer wrapper carries the card radius too: elevation (and the
-    // light-theme shadow) is cast from its bounds, so a square-cornered
-    // wrapper would peek into the inner surface's rounded cut-outs as a
-    // square halo. The radius sits before the caller style above, so this
-    // default holds unless the caller overrides it.
+    // Radius on the wrapper too, so the shadow is not square-cornered;
+    // overflow clipping stays on the inner surface.
     expect(outerStyle.borderRadius).toBe(themes.light.radius.md);
-    // …while the overflow that would clip that shadow stays on the inner
-    // surface, never on the elevation-carrying outer view.
     expect(outerStyle.overflow).not.toBe('hidden');
     const innerStyle = flatten(screen.getByTestId('group').children[0] as never);
     expect(innerStyle.overflow).toBe('hidden');
@@ -168,8 +156,7 @@ describe('RowGroup', () => {
     expect(screen.getByText('a:1')).toBeTruthy();
 
     await rerender(group(['b', 'a']));
-    // State follows the key, not the position: `a` keeps its count at its
-    // new index, and `b` does not inherit it.
+    // State follows the key, not the position.
     expect(screen.getByText('a:1')).toBeTruthy();
     expect(screen.getByText('b:0')).toBeTruthy();
   });
@@ -216,11 +203,7 @@ describe('RowDivider', () => {
   });
 
   it('is memoized, so RowGroup re-renders with no props do not re-execute every divider', async () => {
-    // `RowGroup` mints a fresh `<RowDivider/>` per row pair inside `.map`
-    // (the compiler cannot cache elements there) and passes no props, so
-    // the memo's shallow compare is what stops every parent re-render —
-    // poll flips, whole-screen Settings updates — from re-running each
-    // divider's theme/density hooks on a low-end JS thread.
+    // RowGroup mints fresh elements per pair; memo stops divider re-renders.
     expect((RowDivider as unknown as { $$typeof?: symbol }).$$typeof).toBe(
       Symbol.for('react.memo')
     );

@@ -1,31 +1,18 @@
 /**
- * Route params for the expo-router stub.
+ * Route params for the expo-router stub in `jest.setup.ts`.
  *
- * Detail screens learn *which* record they show from `useLocalSearchParams()`,
- * so a test of one has to be able to answer it. The stub lives in
- * `jest.setup.ts` (a `jest.mock` factory is only hoisted above imports in a
- * setup file), and it reads this store; tests write it through
- * `setSearchParams` in `src/testing/screen.tsx`.
- *
- * A module rather than a `globalThis` field or a module augmentation: the first
- * is untyped, and the second would add a fake export to expo-router's public
- * types for the whole app.
+ * A plain module store (typed, no fake expo-router export): tests write
+ * via `setSearchParams` (`src/testing/screen.tsx`), the stub reads here.
  */
 
 let current: Record<string, unknown> = {};
 
-/** The params the stub hands back. Replaced wholesale, never merged. */
+/** The params the stub hands back. */
 export function getSearchParams(): Record<string, unknown> {
   return current;
 }
 
-/**
- * Sets the params for the next render.
- *
- * Replaced wholesale rather than merged: a leftover param from the previous
- * test is exactly the kind of fixture leak the screen harness exists to make
- * impossible, and a merge is how it would survive.
- */
+/** Replaces params wholesale (never merged, so no fixture leak). */
 export function setSearchParams(params: Record<string, unknown>): void {
   current = params;
 }

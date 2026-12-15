@@ -1,18 +1,8 @@
 /**
- * The data-display primitives' contracts that are invisible in a screenshot:
- *
- *   - a null `ProgressMeter` renders **no track at all** — an empty grey
- *     track beside a dash reads as a broken meter, and its `progressbar`
- *     role announced a confident nothing — and it does so without touching
- *     Reanimated at all: the static branch is a separate hook-free
- *     component, so uncapped rows in a list pay no animation cost;
- *   - an over-cap ratio renders the ticked overflow segment past the cap,
- *     with the true percentage in the caption;
- *   - `Stat` never shrinks a value to fit (two lines at one size), and asks
- *     for tabular figures only when a column needs them;
- *   - `Delta` in neutral tone carries no red/green verdict for volume;
- *   - an interactive `Chip` keeps its small visual but a 44pt touch target;
- *   - `SectionHeader` is a heading-navigation stop with one scope token.
+ * Contracts invisible in a screenshot: null meter = no track (hook-free);
+ * over-cap = ticked overflow with true %; Stat wraps, never shrinks;
+ * neutral Delta carries no verdict; interactive Chip keeps a 44pt target;
+ * SectionHeader is a heading stop with one scope token.
  */
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
@@ -67,11 +57,55 @@ function flatStyleOf(node: { props: { style?: unknown } }): Record<string, unkno
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
 }
 
-/**
- * A token line height at the test env's font scale — the same scaling the
- * reserved slots apply via `useWindowDimensions` (the env's `fontScale`
- * is 2, not 1, so raw token heights would assert the wrong reserve).
- */
+type Fiber = {
+  type?: unknown;
+  memoizedProps?: Record<string, unknown>;
+  return?: Fiber | null;
+};
+
+/** Nearest `Pressable` fiber's `children`/`style` prop (RNTL tree is host-only). */
+function pressablePropFn(host: unknown, prop: 'children' | 'style'): unknown {
+  let fiber = (host as { unstable_fiber?: Fiber }).unstable_fiber;
+  while (fiber) {
+    if (
+      typeof fiber.type === 'function' &&
+      (fiber.type as { name?: string }).name === 'Pressable' &&
+      typeof fiber.memoizedProps?.[prop] === 'function'
+    ) {
+      return fiber.memoizedProps[prop];
+    }
+    fiber = fiber.return ?? undefined;
+  }
+  return null;
+}
+
+function pressableChildrenFn(host: unknown) {
+  return pressablePropFn(host, 'children') as
+    ((state: { pressed: boolean; hovered?: boolean }) => React.ReactElement) | null;
+}
+
+function pressableStyleFn(host: unknown) {
+  return pressablePropFn(host, 'style') as
+    ((state: { pressed: boolean; hovered?: boolean; focused?: boolean }) => unknown) | null;
+}
+
+/** Let ThemeProvider's async Reduce Motion read settle. */
+async function flushAsyncEffects() {
+  for (let i = 0; i < 5; i++) await act(async () => {});
+}
+
+/** Run `fn` with `Platform.OS === 'web'`, restoring the original after. */
+async function withWebPlatform<T>(fn: () => Promise<T>): Promise<T> {
+  const originalOS = Platform.OS;
+  Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
+  try {
+    return await fn();
+  } finally {
+    Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
+  }
+}
+
+/** Token line height at the env font scale (2 here, not 1). */
 function scaled(lineHeight: number): number {
   const fontScale = Dimensions.get('window').fontScale;
   const scale = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
@@ -79,15 +113,9 @@ function scaled(lineHeight: number): number {
 }
 
 /**
- * Counts Reanimated hook calls made while a tree renders.
- *
- * Mutating the mock module's exports is how this codebase's chart tests
- * observe `withTiming` — the imported bindings resolve through the module
- * object at call time under Jest's CommonJS interop. Each spy delegates to
- * the original mock implementation, so hook behaviour (the shared value's
- * `useRef`) is unchanged; only the calls are counted. Restored by the
- * caller in a `finally`, so a failed assertion cannot leak spies into the
- * next test.
+ * Counts Reanimated hook calls. Spies delegate to the original mock
+ * implementations (behaviour unchanged, calls counted) and are restored
+ * by assignment in a `finally` by the caller.
  */
 function countReanimatedHooks() {
   const reanimated = jest.requireMock('react-native-reanimated') as Record<string, unknown>;
@@ -120,22 +148,16 @@ function countReanimatedHooks() {
 }
 
 /**
- * The extra transform entry `installMeterFillMocks` appends to every
- * `useAnimatedStyle` result so the animated/plain fill distinction survives
- * RN `View`'s own style flattening (which drops unknown keys — and even a
- * stamped `opacity` — before the host node; a bespoke marker key worked in
- * the RankedBars suite only because its passthrough composite node keeps
- * the raw style array). The mock's `Animated.View` is RN's own `View`, so
- * this stamp is the only observable distinction between the two fills.
+ * Stamp `installMeterFillMocks` appends to animated styles: the mock's
+ * `Animated.View` is RN's `View`, and style flattening drops unknown keys,
+ * so this is the only observable animated/plain fill distinction.
  */
 const ANIMATED_FILL_MARKER = { perspective: 9999 };
 
 /**
- * Wraps the Reanimated mock so the animated/plain fill distinction is
- * observable and `withTiming` completion is controllable (`RankedBars`
- * settled-fill precedent): `finish` fires the completion callback with
- * `true`, `cancel` with `false`, `never` leaves the animation in flight.
- * Restored by assignment, never `mockRestore` (see `countReanimatedHooks`).
+ * Wraps the Reanimated mock: `finish`/`cancel` fire the `withTiming`
+ * completion callback with true/false, `never` leaves it in flight.
+ * Restored by assignment, never `mockRestore`.
  */
 function installMeterFillMocks(mode: 'finish' | 'cancel' | 'never') {
   const reanimated = jest.requireMock('react-native-reanimated') as {
@@ -186,8 +208,7 @@ describe('ProgressMeter', () => {
     );
     expect(screen.getByTestId('progress-overflow')).toBeTruthy();
     expect(screen.getByText('102%', { includeHiddenElements: true })).toBeTruthy();
-    // The progressbar value itself stays capped at 100 — the exact excess is
-    // carried by the label, not by an impossible `now > max`.
+    // Progressbar value stays capped at 100; the label carries the excess.
     const track = screen.getByRole('progressbar');
     expect(track.props.accessibilityValue).toEqual({
       min: 0,
@@ -242,10 +263,8 @@ describe('ProgressMeter', () => {
       const { rerender } = await renderInTheme(
         <ProgressMeter value={0.38} caption="Credits used" animate={false} />
       );
-      // The mock's `Animated.View` is RN's own `View`, so the observable
-      // distinction is hook allocation: the static branch mounts no
-      // animated component at all (no shared value, animated style or
-      // timing), exactly like the no-cap branch above.
+      // Observable distinction is hook allocation: the static branch
+      // mounts no animated component (like the no-cap branch).
       expect(hooks.sharedSpy).not.toHaveBeenCalled();
       expect(hooks.animatedStyleSpy).not.toHaveBeenCalled();
       expect(hooks.timingSpy).not.toHaveBeenCalled();
@@ -301,9 +320,8 @@ describe('ProgressMeter', () => {
   it('settles into a plain static fill on mount and once the timing finishes', async () => {
     const restore = installMeterFillMocks('finish');
     try {
-      // Rerenders keep the `renderInTheme` structure (probe included):
-      // swapping the probe for the meter at child index 0 would remount
-      // the meter and re-seed it, never exercising the timing path.
+      // Rerenders keep the probe structure: swapping it out would remount
+      // (and re-seed) the meter, never exercising the timing path.
       const meter = (fraction: number) => (
         <ThemeProvider>
           <ThemeProbe />
@@ -313,13 +331,8 @@ describe('ProgressMeter', () => {
       const { rerender } = await renderInTheme(
         <ProgressMeter value={0.38} caption="Credits used" />
       );
-      // Let ThemeProvider's async Reduce Motion read settle to false, or
-      // the refresh below takes the snap branch instead of the timing (the
-      // Reduce Motion test's loop).
-      for (let i = 0; i < 5; i++) await act(async () => {});
-      // First mount seeds at its fraction with no sweep and no animation
-      // in flight, so it is settled from the first frame: plain fill (no
-      // animated-style stamp).
+      await flushAsyncEffects();
+      // First mount seeds settled (no sweep, no stamp): plain fill.
       const mountedFill = screen.getByTestId('progress-fill');
       expect(flatStyleOf(mountedFill).transform).toEqual([{ scaleX: 0.38 }]);
 
@@ -350,18 +363,14 @@ describe('ProgressMeter', () => {
         const { rerender, unmount } = await renderInTheme(
           <ProgressMeter value={0.38} caption="Credits used" />
         );
-        // Let Reduce Motion settle false first (see the settles test), or
-        // the refresh snaps settled instead of timing in flight.
-        for (let i = 0; i < 5; i++) await act(async () => {});
+        await flushAsyncEffects();
         await rerender(meter(0.75));
         // Second render observes the animated style snapshot at the new
         // shared value (the real runtime updates on the UI thread).
         await rerender(meter(0.75));
         const fill = screen.getByTestId('progress-fill');
-        // In flight (`never`) or cancelled (`cancel` — a superseded
-        // timing must not settle the new target behind its back): the
-        // animated fill stays mounted driving toward 0.75 (its transform
-        // carries the animated stamp).
+        // In flight or cancelled (a superseded timing must not settle the
+        // new target): animated fill stays, carrying the stamp.
         expect(flatStyleOf(fill).transform).toEqual([{ scaleX: 0.75 }, ANIMATED_FILL_MARKER]);
         unmount();
       } finally {
@@ -424,9 +433,7 @@ describe('ProgressMeter', () => {
       expect(screen.queryByTestId('progress-fill')).toBeNull();
       expect(screen.getByLabelText('Spend cap: unavailable')).toBeTruthy();
 
-      // Every unmeasured spelling stays on the static branch, including
-      // across rerenders — switching between them must not mount the
-      // animated component even for one commit.
+      // Every unmeasured spelling stays static across rerenders.
       for (const unmeasured of [
         <ProgressMeter key="nan" value={Number.NaN} caption="Spend cap" />,
         <ProgressMeter key="inf" value={Number.POSITIVE_INFINITY} caption="Spend cap" />,
@@ -552,10 +559,8 @@ describe('ProgressMeter', () => {
   });
 
   it('settles instantly to a new fraction under Reduce Motion instead of timing', async () => {
-    // Capture the preset mock before spying: `mockRestore()` on a spy over
-    // an existing jest mock clears its implementation (every later
-    // ThemeProvider mount then reads `undefined.then`), so restore by
-    // assignment instead, as the router-mock tests in this repo do.
+    // Restore by assignment: `mockRestore()` on a spy over an existing
+    // mock clears its implementation for every later mount.
     const originalIsReduceMotionEnabled = AccessibilityInfo.isReduceMotionEnabled;
     jest.spyOn(AccessibilityInfo, 'isReduceMotionEnabled').mockResolvedValue(true);
     const hooks = countReanimatedHooks();
@@ -563,12 +568,8 @@ describe('ProgressMeter', () => {
       const { rerender } = await renderInTheme(
         <ProgressMeter value={0.38} caption="Credits used" />
       );
-      // Let ThemeProvider's async AccessibilityInfo read flip Reduce
-      // Motion on (its child-flip effect re-runs the fill effect, which
-      // must settle instantly) before counting timing calls.
-      for (let i = 0; i < 5; i++) {
-        await act(async () => {});
-      }
+      // Let the async Reduce Motion read flip on before counting timing.
+      await flushAsyncEffects();
       hooks.timingSpy.mockClear();
 
       const next = (
@@ -688,9 +689,7 @@ describe('Stat', () => {
     // Default: no detail, no placeholder — the tile simply ends.
     expect(screen.queryByText(' ', { includeHiddenElements: true })).toBeNull();
 
-    // Grid context: a detail-less tile reserves the full detail block
-    // (caption lineHeight × detailLines), hidden from AT like the
-    // delta slot, so the card bottom does not ragged by one line.
+    // Grid context: detail-less tile reserves the full detail block.
     await rerender(
       <ThemeProvider>
         <Stat label="Requests" value="100" reserveDetailSlot />
@@ -739,11 +738,7 @@ describe('Delta', () => {
     expect(style.color).not.toBe(capturedTheme?.colors.success);
   });
 
-  // The falling/flat branches: a sign error in `rising === higherIsBetter`
-  // or a flat arrow rendering "0.1%" for a <0.1% change shipped silently
-  // while only rising ratios were pinned. Each row pins glyph, colour and
-  // the spoken label together (the formatter itself is pinned in
-  // lib/format tests; here it only supplies the expected figure string).
+  // Each row pins glyph, colour and spoken label together.
   it.each([
     // ratio, higherIsBetter, tone, arrow, expected colour key
     [0.2, true, 'semantic', '↑', 'success'],
@@ -760,10 +755,7 @@ describe('Delta', () => {
     async (ratio, higherIsBetter, tone, arrow, colorKey) => {
       await renderInTheme(<Delta ratio={ratio} higherIsBetter={higherIsBetter} tone={tone} />);
       const node = screen.getByText(new RegExp(`^${arrow} `));
-      // A flat arrow beside a precise nonzero percent ("→ 0.09%") would
-      // contradict itself; the sub-0.1% nonzero band names itself
-      // "<0.1%" in both the visible text and the spoken label, while
-      // exact zero keeps the formatter's true "0%".
+      // Sub-0.1% nonzero names itself "<0.1%"; exact zero keeps "0%".
       const expectedPercent =
         arrow === '→' && ratio !== 0 ? '<0.1%' : formatPercent(Math.abs(ratio));
       expect(flatStyleOf(node).color).toBe(capturedTheme?.colors[colorKey]);
@@ -835,11 +827,7 @@ describe('Chip', () => {
     const longLabel = 'A very long region label that must not overflow its card';
     await renderInTheme(<Chip label={longLabel} />);
     const labelNode = screen.getByText(longLabel);
-    // No one-line cap and no tail ellipsis: at large Dynamic Type the label
-    // wraps and the pill grows taller rather than losing its tail value.
-    // (The `numberOfLines` default in this harness is also undefined, so
-    // pin the rendered style/interaction contract via the wrap-friendly
-    // shrink styles below plus the absence of both truncation props.)
+    // No one-line cap or tail ellipsis: long labels wrap, pill grows.
     expect(labelNode.props.numberOfLines).toBeUndefined();
     expect(labelNode.props.ellipsizeMode).toBeUndefined();
     const flat = flatStyleOf(labelNode);
@@ -861,9 +849,7 @@ describe('Chip', () => {
       };
       const spec = current.props?.name as string | { android?: string } | undefined;
       const specAndroid = typeof spec === 'object' ? spec?.android : undefined;
-      // The selected check is the shared static-SVG `RowCheck` stroke now
-      // (an `RNSVGPath` carrying the check `d`), not a per-instance
-      // `SymbolView` font load — accept either host shape for the path.
+      // Accept the static `RowCheck` stroke or a `SymbolView` check.
       const pathD =
         (current.props?.d as string | undefined) ??
         ((current as { d?: string }).d as string | undefined);
@@ -905,12 +891,10 @@ describe('Chip', () => {
     expect(chip.props.accessibilityState).toEqual(
       expect.objectContaining({ selected: true, checked: true, disabled: false })
     );
-    // Non-colour cue: a check glyph. The label weight is the constant
-    // `micro` variant weight (600) in both states — bolding only the
-    // selected label widened the pill and pushed its neighbours.
+    // Non-colour cue: check glyph at the constant 600 weight (bolding
+    // only the selected label widened the pill). Static `RowCheck` stroke,
+    // never a per-instance `SymbolView` font load.
     expect(hasCheckGlyph(root)).toBe(true);
-    // The static `RowCheck` stroke, never a `SymbolView`: a selected chip
-    // in a dense row must not pay a per-instance Android font load.
     expect(treeHasSymbolView(root)).toBe(false);
     expect(flatStyleOf(screen.getByText('US')).fontWeight).toBe('600');
     // Selected: the real glyph occupies the slot, no placeholder remains.
@@ -926,9 +910,7 @@ describe('Chip', () => {
       expect.objectContaining({ selected: false, checked: false })
     );
     expect(hasCheckGlyph(root)).toBe(false);
-    // The reserved slot is exactly the check's 11pt box, and the label
-    // weight matches the selected state, so toggling neither grows the
-    // pill nor pushes/wraps neighbouring region chips.
+    // Reserved slot is the check's 11pt box at constant label weight.
     const slot = screen.getByTestId('chip-check-placeholder', { includeHiddenElements: true });
     expect(flatStyleOf(slot).width).toBe(11);
     expect(flatStyleOf(slot).height).toBe(11);
@@ -958,9 +940,7 @@ describe('Chip', () => {
   it('announces a toggle chip as a checked checkbox', async () => {
     const { rerender } = await renderInTheme(<Chip label="All" selected onPress={jest.fn()} />);
     const chip = screen.getByRole('checkbox', { name: 'All' });
-    // `checked` mirrors `selected`: TalkBack reads isChecked for the
-    // checkbox class, so `selected` alone announces no chip as checked
-    // on Android.
+    // `checked` mirrors `selected` (TalkBack reads isChecked).
     expect(chip.props.accessibilityState).toEqual(
       expect.objectContaining({ selected: true, checked: true })
     );
@@ -986,15 +966,12 @@ describe('Chip', () => {
   });
 
   it('activates on Space on web, guarded against key-repeat and Enter double-fire', async () => {
-    const originalOS = Platform.OS;
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    try {
+    await withWebPlatform(async () => {
       const onPress = jest.fn();
       await renderInTheme(<Chip label="US" tone="accent" selected={false} onPress={onPress} />);
       const chip = screen.getByRole('checkbox', { name: 'US' });
-      // RNW renders the toggle chip as a div: Enter activates natively, but
-      // Space only scrolls unless wired by hand (finding #52) — the same
-      // handler `ToggleRow` carries for its switch.
+      // RNW renders the chip as a div: Enter activates natively, Space
+      // only scrolls unless wired by hand.
       expect(typeof chip.props.onKeyDown).toBe('function');
       const preventDefault = jest.fn();
       await fireEvent(chip as never, 'onKeyDown', { key: ' ', repeat: false, preventDefault });
@@ -1016,15 +993,11 @@ describe('Chip', () => {
         preventDefault: jest.fn(),
       });
       expect(onPress).toHaveBeenCalledTimes(1);
-    } finally {
-      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
-    }
+    });
   });
 
   it('does not activate on Space when disabled on web', async () => {
-    const originalOS = Platform.OS;
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    try {
+    await withWebPlatform(async () => {
       const onPress = jest.fn();
       await renderInTheme(<Chip label="EU" selected={false} disabled onPress={onPress} />);
       const chip = screen.getByRole('checkbox', { name: 'EU' });
@@ -1034,9 +1007,7 @@ describe('Chip', () => {
         preventDefault: jest.fn(),
       });
       expect(onPress).not.toHaveBeenCalled();
-    } finally {
-      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
-    }
+    });
   });
 
   it('the management tone is neutral, never warning amber', async () => {
@@ -1051,21 +1022,10 @@ describe('Chip', () => {
     expect(pill.backgroundColor).not.toBe(capturedTheme?.colors.infoSubtle);
   });
 
-  /**
-   * The pressed pill fill per tone, read off the rendered pill `View`.
-   * The expected tokens are the per-tone fills whose contrast against the
-   * unchanged label colour is ≥4.5:1 in both themes (light binding:
-   * accent/selectedSubtle 4.62, success/surfacePressed 4.68, warning
-   * 5.12, danger 4.91, info 4.94, neutral·management/track 6.09) — the
-   * values the old 0.72 opacity wash destroyed (2.8–3.5:1).
-   */
-  const pressedPillBg = (label: string) =>
-    flatStyleOf(screen.getByText(label).parent as unknown as { props: { style?: unknown } })
-      .backgroundColor;
-
-  function pillStyle(label: string) {
-    return flatStyleOf(screen.getByText(label).parent as unknown as { props: { style?: unknown } });
-  }
+  // Pressed pill fills: contrast-verified tokens per tone (see Display).
+  const pillStyle = (label: string) =>
+    flatStyleOf(screen.getByText(label).parent as unknown as { props: { style?: unknown } });
+  const pressedPillBg = (label: string) => pillStyle(label).backgroundColor;
 
   it.each([
     ['accent', 'selectedSubtle'],
@@ -1082,17 +1042,12 @@ describe('Chip', () => {
       await renderInTheme(<Chip label="X" tone={tone} onPress={onPress} />);
       const chip = screen.getByRole('button', { name: 'X' });
       const baseBg = pressedPillBg('X');
-      // No opacity on the outer control in any state (house rule): the
-      // rendered (resolved) style carries no opacity key before or during
-      // the press.
+      // No opacity on the outer control in any state.
       expect(flatStyleOf(chip).opacity).toBeUndefined();
       expect(pillStyle('X').opacity).toBeUndefined();
 
-      // Drive the press through the responder system (`Button`/`Controls`
-      // precedent): the pill wash now arrives via the `Pressable`
-      // children-as-function, whose `{pressed}` argument only the internal
-      // Pressability state can flip in this env — a bare `pressIn` event
-      // no longer reaches any Chip-owned handler, because there are none.
+      // Drive the press via the responder system: `{pressed}` reaches the
+      // pill only through Pressability's children-function in this env.
       const touch = {
         identifier: 1,
         timestamp: 1,
@@ -1123,34 +1078,9 @@ describe('Chip', () => {
       expect(flatStyleOf(screen.getByRole('button', { name: 'X' })).opacity).toBeUndefined();
       expect(pillStyle('X').opacity).toBeUndefined();
 
-      // Release back to the resting fill is the same children-function
-      // branch with `pressed: false` pinned directly: a live responder
-      // release after the pressed re-render no longer reaches Pressability
-      // in this env (the `Button` suite's documented limitation), and the
-      // grant above already pinned the pressed branch end-to-end. Drive
-      // the `Pressable` children function from its fiber (the hover test
-      // below uses the same extraction).
-      type Fiber = {
-        type?: unknown;
-        memoizedProps?: Record<string, unknown>;
-        return?: Fiber | null;
-      };
-      let fiber = (
-        screen.getByRole('button', { name: 'X' }) as unknown as { unstable_fiber?: Fiber }
-      ).unstable_fiber;
-      let childrenFn:
-        ((state: { pressed: boolean; hovered?: boolean }) => React.ReactElement) | null = null;
-      while (fiber) {
-        if (
-          typeof fiber.type === 'function' &&
-          (fiber.type as { name?: string }).name === 'Pressable' &&
-          typeof fiber.memoizedProps?.children === 'function'
-        ) {
-          childrenFn = fiber.memoizedProps.children as unknown as NonNullable<typeof childrenFn>;
-          break;
-        }
-        fiber = fiber.return ?? undefined;
-      }
+      // Pin the release branch via the children function directly: a live
+      // responder release no longer reaches Pressability after re-render.
+      const childrenFn = pressableChildrenFn(screen.getByRole('button', { name: 'X' }));
       expect(childrenFn).not.toBeNull();
       const bgFor = (state: { pressed: boolean; hovered?: boolean }) =>
         flatStyleOf(childrenFn!(state) as unknown as { props: { style?: unknown } })
@@ -1162,32 +1092,9 @@ describe('Chip', () => {
 
   it('hovering a chip on web takes the same verified pressed fill', async () => {
     await renderInTheme(<Chip label="US" tone="accent" selected={false} onPress={() => {}} />);
-    // Web hover is unreachable through Pressability in this env (the host
-    // tree only ever carries the resolved style), so drive the contract
-    // directly: the `Pressable` children function maps `{hovered: true}` —
-    // what RNW supplies on web hover — to the same pressed fill the press
-    // path takes, and `{hovered: false}` back to the resting tone fill.
-    type Fiber = {
-      type?: unknown;
-      memoizedProps?: Record<string, unknown>;
-      return?: Fiber | null;
-    };
-    let fiber = (
-      screen.getByRole('checkbox', { name: 'US' }) as unknown as { unstable_fiber?: Fiber }
-    ).unstable_fiber;
-    let childrenFn:
-      ((state: { pressed: boolean; hovered?: boolean }) => React.ReactElement) | null = null;
-    while (fiber) {
-      if (
-        typeof fiber.type === 'function' &&
-        (fiber.type as { name?: string }).name === 'Pressable' &&
-        typeof fiber.memoizedProps?.children === 'function'
-      ) {
-        childrenFn = fiber.memoizedProps.children as unknown as NonNullable<typeof childrenFn>;
-        break;
-      }
-      fiber = fiber.return ?? undefined;
-    }
+    // Web hover is unreachable via Pressability here; drive the children
+    // function directly (`{hovered: true}` = web hover).
+    const childrenFn = pressableChildrenFn(screen.getByRole('checkbox', { name: 'US' }));
     expect(childrenFn).not.toBeNull();
     const pillBgFor = (state: { pressed: boolean; hovered?: boolean }) => {
       const pill = childrenFn!(state) as unknown as { props: { style?: unknown } };
@@ -1200,21 +1107,15 @@ describe('Chip', () => {
   });
 
   it('gives a pressable chip a real 44pt box on web (RNW ignores hitSlop)', async () => {
-    const originalOS = Platform.OS;
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    try {
+    await withWebPlatform(async () => {
       await renderInTheme(<Chip label="US" tone="neutral" selected={false} onPress={() => {}} />);
       const chip = screen.getByRole('checkbox', { name: 'US' });
-      // hitSlop alone was a real ~22px target on web; the Pressable now
-      // carries minHeight 44 itself and drops the slop.
       expect(chip.props.hitSlop).toBe(0);
       const flat = flatStyleOf(chip);
       expect(flat.minHeight).toBe(44);
       expect(flat.justifyContent).toBe('center');
       expect(flat.minWidth).toBe(44);
-    } finally {
-      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
-    }
+    });
   });
 
   it('owns its selection haptic on tap, on web Space, and never while disabled', async () => {
@@ -1240,9 +1141,7 @@ describe('Chip', () => {
         preventDefault: jest.fn(),
       });
       expect(webPress).toHaveBeenCalledTimes(1);
-      // The haptics wrapper itself no-ops on web by design, so the Space
-      // path routes through handlePress (proven by the call above) without
-      // reaching the native module.
+      // Haptics wrapper no-ops on web, so selection is not called.
       expect(selection).not.toHaveBeenCalled();
     } finally {
       Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
@@ -1268,9 +1167,7 @@ describe('SectionHeader', () => {
     const scope = screen.getByText('30D', { includeHiddenElements: true });
     expect(scope.props.accessibilityElementsHidden).toBe(true);
     expect(scope.props.importantForAccessibility).toBe('no-hide-descendants');
-    // The bottom margin stays owned here: several call sites render the
-    // header in an ungapped View/Surface where it is the only space before
-    // the content, so dropping it centrally would collapse those headers.
+    // Bottom margin is owned here (ungapped call sites rely on it).
     expect(
       flatStyleOf(header.parent as unknown as { props: { style?: unknown } }).marginBottom
     ).toBe(capturedTheme?.spacing.sm);
@@ -1280,9 +1177,7 @@ describe('SectionHeader', () => {
     const titleRef = React.createRef<React.ComponentRef<typeof Text>>();
     await renderInTheme(<SectionHeader title="Spend by model" scope="30D" titleRef={titleRef} />);
     expect(titleRef.current).not.toBeNull();
-    // The ref lands on the header-role title node itself, not a sibling:
-    // a screen moving AT focus to its heading after e.g. a refresh must
-    // land on the element heading navigation stops at.
+    // Ref lands on the header-role title node itself.
     expect(screen.getByRole('header')).toBeTruthy();
     expect(
       (titleRef.current as unknown as { props: { accessibilityLabel?: string } }).props
@@ -1360,9 +1255,7 @@ describe('MoneyDisplay exact copy', () => {
       fireEvent(screen.getByLabelText('$1.23K'), 'longPress');
       await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
 
-      // The shared claim carries both caveats: the clear only happens while
-      // the app stays open to run its timer, and keyboard history may
-      // still retain a copy.
+      // Shared claim carries both caveats.
       expect(CLIPBOARD_AUTO_CLEAR_CLAIM).toContain('if the app stays open');
       expect(CLIPBOARD_AUTO_CLEAR_CLAIM).toContain('keyboard history may retain it');
       const expected = `Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`;
@@ -1405,9 +1298,7 @@ describe('MoneyDisplay exact copy', () => {
   it('makes no toggle promise when compact and exact render identically', async () => {
     await renderInTheme(<MoneyDisplay amount={12.4} />);
     const target = screen.getByLabelText('$12.40');
-    // Name is the displayed string (label-in-name), and the hint carries
-    // only the long-press copy instruction — no "activate to show exact"
-    // for a switch that would change nothing in this band.
+    // Label-in-name; hint promises only the copy, no no-op toggle.
     expect(target.props.accessibilityHint).toBe('Long press to copy exact amount');
     await fireEvent.press(target);
     expect(screen.getByLabelText('$12.40')).toBeTruthy();
@@ -1540,23 +1431,24 @@ describe('MoneyDisplay exact copy', () => {
   });
 
   it('on web, offers a visible copy button that copies the exact amount', async () => {
-    const originalOS = Platform.OS;
-    Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    resetClipboardSecretRegistry();
-    const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
-    try {
-      await renderInTheme(<MoneyDisplay amount={1234.5} caption="Credits balance" />);
-      const copyButton = screen.getByTestId('money-display-copy-exact');
-      expect(screen.getByLabelText('Copy exact amount')).toBeTruthy();
-      await fireEvent.press(copyButton);
-      await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
-      // The identical full confirmation text/announcement as native.
-      expect(screen.getByText(`Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`)).toBeTruthy();
-    } finally {
-      setString.mockRestore();
+    await withWebPlatform(async () => {
       resetClipboardSecretRegistry();
-      Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
-    }
+      const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
+      try {
+        await renderInTheme(<MoneyDisplay amount={1234.5} caption="Credits balance" />);
+        const copyButton = screen.getByTestId('money-display-copy-exact');
+        expect(screen.getByLabelText('Copy exact amount')).toBeTruthy();
+        await fireEvent.press(copyButton);
+        await waitFor(() => expect(setString).toHaveBeenCalledWith('$1,234.50'));
+        // The identical full confirmation text/announcement as native.
+        expect(
+          screen.getByText(`Copied exact amount — ${CLIPBOARD_AUTO_CLEAR_CLAIM}`)
+        ).toBeTruthy();
+      } finally {
+        setString.mockRestore();
+        resetClipboardSecretRegistry();
+      }
+    });
   });
 
   it('on web, activation copies when formats match and toggles when they differ (Enter + Space via onPress only)', async () => {
@@ -1565,13 +1457,9 @@ describe('MoneyDisplay exact copy', () => {
     resetClipboardSecretRegistry();
     const setString = jest.spyOn(Clipboard, 'setStringAsync').mockResolvedValue(true);
     try {
-      // No toggle available (compact === exact): the figure's own
-      // activation is the copy. RNW's PressResponder activates a
-      // button-role element on Space keyup as well as Enter, so both keys
-      // arrive through `onPress` exactly once — the figure must carry NO
-      // hand-wired `onKeyDown`, which would double-fire (keydown copy +
-      // keyup copy; toggle + toggle-back). The label says so; the hint
-      // RNW would drop is not set.
+      // No toggle (compact === exact): activation is the copy. RNW fires
+      // `onPress` once per Enter/Space for button-role, so no hand-wired
+      // `onKeyDown` (would double-fire); the dropped hint is not set.
       const { rerender } = await renderInTheme(<MoneyDisplay amount={12.4} />);
       const figure = screen.getByLabelText('$12.40, copy exact amount');
       expect(figure.props.accessibilityHint).toBeUndefined();
@@ -1580,12 +1468,8 @@ describe('MoneyDisplay exact copy', () => {
       await waitFor(() => expect(setString).toHaveBeenCalledTimes(1));
       expect(setString).toHaveBeenCalledWith('$12.40');
 
-      // Formats differ: activation toggles, and never copies. RNW drops
-      // the hint, so the label itself carries the toggle's purpose (the
-      // figure stays its prefix), and the toggle announces the figure it
-      // lands on instead of swapping silently. On web `announce()` writes
-      // to its singleton DOM live region (the RNW stub never speaks), so
-      // observe that node with the fake-document pattern `States` pins.
+      // Formats differ: activation toggles (never copies), announces the
+      // landed figure via the web live-region node faked below.
       const announceNode = {
         textContent: '',
         style: { cssText: '' },
@@ -1636,9 +1520,7 @@ describe('MoneyDisplay exact copy', () => {
   });
 
   it('re-reserves caption slots on a real fontScale change, not on width-only resizes', async () => {
-    // The single shared Dimensions subscription is refcounted, so a mock
-    // installed before mount captures it; each change event carries a full
-    // window frame, exactly as RN delivers them.
+    // Mock installed before mount captures the refcounted subscription.
     const changeHandlers: ((event: {
       window: { width: number; height: number; scale: number; fontScale: number };
       screen: { width: number; height: number; scale: number; fontScale: number };
@@ -1676,43 +1558,9 @@ describe('MoneyDisplay exact copy', () => {
     }
   });
 
-  /**
-   * The composite `Pressable`'s style callback for the pressable wrapping
-   * `host`: RNTL's tree is host-only, so walk the fiber chain above the
-   * host node (the same `unstable_fiber` fallback RNTL's own `fireEvent`
-   * uses to reach composite handlers) to the nearest `Pressable` fiber
-   * carrying a function style. Needed because RN's native `Pressable`
-   * passes only `{pressed}` to its style callback — `hovered`/`focused`
-   * are supplied by react-native-web at runtime, so the callback itself
-   * is the contract under test here.
-   */
-  function pressableStyleOf(host: unknown) {
-    type Fiber = {
-      type?: unknown;
-      memoizedProps?: Record<string, unknown>;
-      return?: Fiber | null;
-    };
-    let fiber = (host as { unstable_fiber?: Fiber }).unstable_fiber;
-    while (fiber) {
-      if (
-        typeof fiber.type === 'function' &&
-        (fiber.type as { name?: string }).name === 'Pressable' &&
-        typeof fiber.memoizedProps?.style === 'function'
-      ) {
-        return fiber.memoizedProps.style as (state: {
-          pressed: boolean;
-          hovered?: boolean;
-          focused?: boolean;
-        }) => unknown;
-      }
-      fiber = fiber.return ?? undefined;
-    }
-    return null;
-  }
-
   it('takes the surfacePressed wash on hover as well as press, and neither at idle', async () => {
     await renderInTheme(<MoneyDisplay amount={12.4} />);
-    const styleFn = pressableStyleOf(screen.getByLabelText('$12.40'));
+    const styleFn = pressableStyleFn(screen.getByLabelText('$12.40'));
     expect(styleFn).not.toBeNull();
     const flatFor = (state: { pressed: boolean; hovered?: boolean }) =>
       (StyleSheet.flatten(styleFn!(state) as never) ?? {}) as Record<string, unknown>;
@@ -1730,19 +1578,15 @@ describe('MoneyDisplay exact copy', () => {
 
   it('never washes a non-inspectable (null) figure on hover or press', async () => {
     await renderInTheme(<MoneyDisplay amount={null} />);
-    const styleFn = pressableStyleOf(screen.getByText('—'));
+    const styleFn = pressableStyleFn(screen.getByText('—'));
     expect(styleFn).not.toBeNull();
     const flat = (StyleSheet.flatten(styleFn!({ pressed: true, hovered: true }) as never) ??
       {}) as Record<string, unknown>;
     expect(flat.backgroundColor).toBeUndefined();
   });
   it('guards a copy landing after an epoch change or unmount: registers for coverage, clears on epoch change, announces nothing', async () => {
-    // Both scenarios share one test at the end of this suite, with a
-    // clipboard write that settles on a real macrotask — the order a
-    // bridge round-trip gives (the write cannot land before the commit
-    // that unmounts or re-epochs this figure). Resolving a deferred write
-    // by hand inside `act` left this library's screen binding pointing at
-    // the dead tree for the *next* test, so there is no next test.
+    // Both scenarios in one (last) test, with a macrotask-settling write
+    // (bridge order) so it lands after the unmount/re-epoch commit.
     resetClipboardSecretRegistry();
     const epochBefore = useCredentialStore.getState().epoch;
     const delayedWrite = () =>

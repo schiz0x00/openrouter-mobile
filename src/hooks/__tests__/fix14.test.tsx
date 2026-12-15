@@ -1,26 +1,6 @@
-/**
- * fix-14 lane pins for `src/hooks/queries.ts`:
- *
- *  - `useApiKey` carries the list's 5-minute gated cadence, so a beyond-page
- *    key's detail keeps refreshing after the list observer switches off;
- *  - the catalog seed cancels the detail query `exact: true`, leaving an
- *    in-flight endpoints fetch alive to resolve (no permanent skeleton);
- *  - the Retry-After deadline timer honours the per-card stagger;
- *  - `withTotal` keeps array identity across a total-only refetch;
- *  - the credential-write revocation counter aborts a pinned-secret guard
- *    synchronously, while an ordinary supersession claim does not;
- *  - guardrail secondary reads stagger their return edge;
- *  - `useModels` keeps structural sharing so memoised rows bail out;
- *  - guardrail update/delete invalidate the list on error (a lost response
- *    may still have committed server-side).
- */
+/** Behaviour pins for `src/hooks/queries.ts`. */
 
-import {
-  QueryClient,
-  QueryClientProvider,
-  focusManager,
-  onlineManager,
-} from '@tanstack/react-query';
+import { focusManager, onlineManager } from '@tanstack/react-query';
 import { act, renderHook } from '@testing-library/react-native';
 import React from 'react';
 
@@ -53,52 +33,20 @@ import {
   useWorkspaceBudgetsWithEpoch,
   withTotal,
 } from '../queries';
+import {
+  closeTrackedClients,
+  deferred,
+  flush,
+  invalidateCallsWith,
+  makeClient,
+  wrapper,
+} from './queriesHarness';
 /* eslint-enable import/first */
 
 const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
 const mockedOpenrouter = openrouter as jest.Mocked<typeof openrouter>;
 
 const EPOCH = 71;
-
-function wrapper(client: QueryClient) {
-  return function Wrapper({ children }: { children: React.ReactNode }) {
-    return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
-  };
-}
-
-const openClients: QueryClient[] = [];
-
-function makeClient(): QueryClient {
-  const client = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false, gcTime: 30 * 60_000 },
-      mutations: { retry: false, gcTime: 60_000 },
-    },
-  });
-  openClients.push(client);
-  return client;
-}
-
-async function flush(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  });
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-function invalidateCallsWith(client: QueryClient, key: readonly unknown[]) {
-  const spy = client.invalidateQueries as unknown as jest.Mock;
-  return spy.mock.calls.filter((call) => JSON.stringify(call[0]?.queryKey) === JSON.stringify(key));
-}
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -109,11 +57,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  while (openClients.length > 0) {
-    const client = openClients.pop();
-    client?.clear();
-    client?.unmount();
-  }
+  closeTrackedClients();
   focusManager.setFocused(true);
   onlineManager.setOnline(true);
   jest.useRealTimers();
@@ -121,7 +65,7 @@ afterEach(() => {
 
 /* ------------------------------------------------------------- #0 ------ */
 
-describe('useApiKey polling cadence (#0)', () => {
+describe('useApiKey polling cadence', () => {
   it('polls on the 5-minute list cadence while focused', async () => {
     jest.useFakeTimers();
     mockedOpenrouter.fetchApiKey.mockResolvedValue({ hash: 'h1' } as never);
@@ -164,7 +108,7 @@ describe('useApiKey polling cadence (#0)', () => {
 
 /* ------------------------------------------------------------- #1 ------ */
 
-describe('catalog seed cancel is exact (#1)', () => {
+describe('catalog seed cancel is exact', () => {
   it('seeds the detail without aborting the in-flight endpoints fetch', async () => {
     const detailFetch = deferred<never>();
     const endpointsFetch = deferred<never>();
@@ -215,7 +159,7 @@ describe('catalog seed cancel is exact (#1)', () => {
 
 /* ------------------------------------------------------------- #2 ------ */
 
-describe('Retry-After timer stagger (#2)', () => {
+describe('Retry-After timer stagger', () => {
   it('fires the deadline refetch refetchDelayMs past the server-named wait', async () => {
     jest.useFakeTimers();
     // Pick an id with a non-zero stagger bucket.
@@ -263,7 +207,7 @@ describe('Retry-After timer stagger (#2)', () => {
 
 /* ------------------------------------------------------------- #3 ------ */
 
-describe('withTotal identity (#3)', () => {
+describe('withTotal identity', () => {
   it('keeps the same array reference when only totalCount changes', () => {
     const rows = [{ id: 'a' }, { id: 'b' }];
     const first = withTotal(rows, 2);
@@ -286,7 +230,7 @@ describe('withTotal identity (#3)', () => {
 
 /* ------------------------------------------------------------- #4 ------ */
 
-describe('credential-write revocation (#4)', () => {
+describe('credential-write revocation', () => {
   it('a revocation claim aborts an in-flight guard synchronously; settle does not un-abort', () => {
     const guard = credentialWriteGuard();
     expect(guard.signal.aborted).toBe(false);
@@ -312,7 +256,7 @@ describe('credential-write revocation (#4)', () => {
 
 /* ------------------------------------------------------------- #5 ------ */
 
-describe('guardrail return-edge stagger (#5)', () => {
+describe('guardrail return-edge stagger', () => {
   function useCountsWithFlippableFocus() {
     const [focused, setFocused] = React.useState(false);
     mockUseIsFocused.mockReturnValue(focused);
@@ -356,7 +300,7 @@ describe('guardrail return-edge stagger (#5)', () => {
 
 /* ------------------------------------------------------------- #6 ------ */
 
-describe('useModels structural sharing (#6)', () => {
+describe('useModels structural sharing', () => {
   it('reuses row identity across a byte-identical refetch', async () => {
     mockedOpenrouter.fetchModels.mockImplementation(() =>
       Promise.resolve([{ id: 'm_1', name: 'Same' }] as never)
@@ -382,7 +326,7 @@ describe('useModels structural sharing (#6)', () => {
 
 /* ------------------------------------------------------------- #8 ------ */
 
-describe('guardrail mutation error invalidation (#8)', () => {
+describe('guardrail mutation error invalidation', () => {
   it('useUpdateGuardrail invalidates the list on error', async () => {
     mockedOpenrouter.updateGuardrail.mockRejectedValue(
       new ApiError({ kind: 'server', status: 503, message: 'down' })

@@ -1,38 +1,16 @@
 /**
- * The tab shell contract (W2-7).
+ * The tab shell contract. Native: all five labels present, Android label
+ * visibility pinned to `labeled` except above the 1.3x font-scale cap where
+ * it falls back to `selected` (iOS stays `labeled`); indicator/tint tokens
+ * and the Models cube glyph on both platforms. Web: all five pills render
+ * at the 44pt minimum, the active pill rests on `accentSubtle`, pressed
+ * pills wash (hover shares the wash variable, so pressed pins hover too),
+ * and below 480px the pills tighten so all five fit a phone.
  *
- * Native: all five labels present with Android's label visibility pinned to
- * `labeled` (the SDK 57 name for Material's all-labels mode — `auto` shows
- * only the selected label at five tabs, so mixed presence shipped by
- * default) — except above the charts' 1.3x font-scale cap, where Android
- * falls back to `selected` so enlarged labels fit their widened active slot
- * instead of ellipsizing (iOS stays `labeled` at every scale). The indicator
- * sits on the dedicated `tabIndicatorActive` token, the inactive tint on
- * `tabIconInactive`, and the Models cube is verified on both platforms
- * (`cube.fill` SF / `box` Material).
- *
- * Web: all five pill labels render, every pill meets the 44pt touch minimum
- * in its rendered style, and the active pill rests on `accentSubtle`. The
- * pressed branch is simulated with the responder grant `Button.test.tsx`
- * uses; hover shares the same wash variable on web (react-native-web
- * supplies `hovered`, the native renderer never does), so pinning the
- * pressed wash pins the hover wash choice too. Below a 480px viewport the
- * pills tighten to `Spacing.md` padding so all five fit a 360px phone.
- *
- * The web mock below is deliberately faithful where the layout's DOM
- * contract lives: `TabList`'s `role`/`accessibilityLabel` are captured (the
- * scroll-active-pill effect finds the bar by `[role="navigation"]
- * [aria-label="Main"]`), and `TabTrigger`'s focused tab follows the
- * per-test pathname (a `/settings` deep link is the effect's stated case —
- * a mock that always focuses Overview cannot catch a broken active pill
- * anywhere else). The reveal arithmetic itself is pinned against a fake DOM
- * in `webTabBarScroll.test.ts`; the effect that calls it no-ops here
- * because RNTL has no `document`.
- *
- * Both native modules (`unstable-native-tabs`, `expo-router/ui`) are mocked
- * as passthroughs that capture the props the layouts hand them — the real
- * tab hosts need a native/web runtime this suite does not have, and the
- * contract under test is exactly those props plus the pill styles.
+ * The native modules are mocked as passthroughs capturing the props the
+ * layouts hand them; the web mock captures `TabList`'s landmark props (the
+ * scroll effect selects `[role="navigation"][aria-label="Main"]`) and
+ * tracks focus from the per-test pathname, so deep links render truly.
  */
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
@@ -127,11 +105,7 @@ jest.mock('expo-router/ui', () => {
   const ReactMock = require('react') as typeof React;
   const { View } = require('react-native') as typeof import('react-native');
 
-  // The focused tab follows the pathname the test pins (see
-  // `setWebPathname`), exactly as the real `TabTrigger` knows the navigator's
-  // focused route — including deep links like `/settings`, which the
-  // scroll-active-pill effect exists to reveal. A mock that always focuses
-  // Overview would make a broken active pill on every other route invisible.
+  // Focus follows the per-test pathname (see `setWebPathname`), deep links included.
   const PATHNAME_TO_TAB_NAME: Record<string, string> = {
     '/': 'index',
     '/usage': 'usage',
@@ -153,9 +127,7 @@ jest.mock('expo-router/ui', () => {
       role?: string;
       accessibilityLabel?: string;
     }) => {
-      // Capture the landmark contract the production effect selects on
-      // (`[role="navigation"][aria-label="Main"]` in `webTabBarScroll`), and
-      // forward the label to the host so `getByLabelText('Main')` resolves.
+      // Capture the landmark props, and forward the label for `getByLabelText`.
       const store = globalThis as unknown as {
         __tabsLayoutCapture?: {
           nativeIcons: unknown[];
@@ -191,12 +163,7 @@ jest.mock('expo-router/ui', () => {
   };
 });
 
-/**
- * The house `announce()` singleton, captured at the `components/ui` boundary
- * (the real barrel re-exported untouched otherwise) so the web layout's
- * route-change announcement can be pinned without a DOM live region — the
- * RNTL environment has no `document`, where the real web announce no-ops.
- */
+/** Captures the house `announce()` so route-change announcements can be pinned without a DOM. */
 jest.mock('../../../components/ui', () => {
   const actual = jest.requireActual('../../../components/ui') as Record<string, unknown>;
   return {
@@ -229,11 +196,7 @@ function flatStyleOf(style: unknown): Record<string, unknown> {
   return (StyleSheet.flatten(style as never) ?? {}) as Record<string, unknown>;
 }
 
-/**
- * The responder events a real touch drives through Pressability, as in
- * `Button.test.tsx`: granting the responder flips the pill into its pressed
- * state, so the host style re-resolves with the pressed wash applied.
- */
+/** Responder grant that flips a pill into its pressed state (as in `Button.test.tsx`). */
 const touchEvent = {
   persist: () => {},
   stopPropagation: () => {},
@@ -259,11 +222,8 @@ function setPlatformOS(os: string) {
 }
 
 /**
- * Pins the system font scale the layout reads. The Android wrapper reads
- * the shared `useDisplayFontScale` store, which re-syncs from
- * `Dimensions.get('window')` when its first subscriber mounts (the
- * Controls.test.tsx precedent) — a `PixelRatio.getFontScale` spy no longer
- * reaches the layout.
+ * Pins the font scale via `Dimensions.get` (the shared store re-syncs from
+ * it on first subscribe; a `PixelRatio` spy no longer reaches the layout).
  */
 function mockFontScale(scale: number) {
   return jest
@@ -271,17 +231,49 @@ function mockFontScale(scale: number) {
     .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: scale }) as never);
 }
 
-/**
- * Pins the route the web layout believes it is on: both the `usePathname`
- * the layout itself reads and the pathname the `expo-router/ui` mock's
- * `TabTrigger` derives focus from, so the two halves of the production
- * contract cannot drift apart inside one test.
- */
+/** Pins the route for both `usePathname` and the mock `TabTrigger` focus. */
 function setWebPathname(pathname: string) {
   const routerModule = jest.requireMock('expo-router') as Record<string, unknown>;
   routerModule.usePathname = () => pathname;
   const store = globalThis as unknown as { __tabsLayoutPathname?: string };
   store.__tabsLayoutPathname = pathname;
+}
+
+function requireTheme(): Theme {
+  if (!capturedTheme) throw new Error('tab layout did not render under a theme');
+  return capturedTheme;
+}
+
+async function renderNativeLayout(os: string, fontScale: number, withProbe = false) {
+  setPlatformOS(os);
+  const spy = mockFontScale(fontScale);
+  try {
+    await renderScreen(
+      withProbe ? (
+        <>
+          <ThemeProbe />
+          <TabsLayout />
+        </>
+      ) : (
+        <TabsLayout />
+      )
+    );
+  } finally {
+    spy.mockRestore();
+  }
+}
+
+async function renderWebLayout(withProbe = false) {
+  await renderScreen(
+    withProbe ? (
+      <>
+        <ThemeProbe />
+        <WebTabsLayout />
+      </>
+    ) : (
+      <WebTabsLayout />
+    )
+  );
 }
 
 describe('native tab layout', () => {
@@ -295,32 +287,18 @@ describe('native tab layout', () => {
   });
 
   it('shows all five labels, pins Android visibility to labeled, and tints from the tab tokens', async () => {
-    // At a normal font scale Android keeps every label on screen.
-    setPlatformOS('android');
-    const spy = mockFontScale(1);
-    try {
-      await renderScreen(
-        <>
-          <ThemeProbe />
-          <TabsLayout />
-        </>
-      );
-    } finally {
-      spy.mockRestore();
-    }
+    await renderNativeLayout('android', 1, true);
 
     for (const label of TAB_LABELS) {
       expect(screen.getByText(label)).toBeTruthy();
     }
 
     const props = capture().nativeTabsProps;
-    const theme = capturedTheme;
-    if (!theme || !props) throw new Error('tab layout did not render under a theme');
+    const theme = requireTheme();
+    if (!props) throw new Error('tab layout did not render under a theme');
     expect(props.labelVisibilityMode).toBe('labeled');
-    // The bar ground is `surface`, one step lifted from the page background
-    // both themes share with the screen ground: on Android (no blur, a
-    // transparent shadow) a background-coloured bar has no visible top edge
-    // against content scrolling flush into it.
+    // Bar ground is `surface`: lifted from the page ground so the edge
+    // stays visible on Android (no blur) against flush-scrolling content.
     expect(props.backgroundColor).toBe(theme.colors.surface);
     expect(props.indicatorColor).toBe(theme.colors.tabIndicatorActive);
     expect(props.tintColor).toBe(theme.colors.accent);
@@ -328,9 +306,8 @@ describe('native tab layout', () => {
       default: theme.colors.tabIconInactive,
       selected: theme.colors.accent,
     });
-    // The selected label sits on the indicator pill on Android, so in
-    // light it is `accentPressed`, not `accent` (4.24:1 on the fill, under
-    // AA for the 11pt micro label). Dark keeps `accent` (11.97:1 there).
+    // Selected label sits on the indicator: light needs `accentPressed`
+    // (`accent` fails AA there); dark keeps `accent`.
     expect(props.labelStyle?.selected?.color).toBe(
       theme.name === 'light' ? theme.colors.accentPressed : theme.colors.accent
     );
@@ -338,12 +315,8 @@ describe('native tab layout', () => {
   });
 
   it('sets the selected label at text contrast on the indicator in both themes', async () => {
-    // Token-level pin for the pairing the Android indicator creates: the
-    // label colour the layout chooses must clear AA (4.5:1) on
-    // `tabIndicatorActive` — not merely the 3:1 graphical floor the
-    // selected *icon* is held to. `accent` fails that in light (4.24:1,
-    // the `accentMuted` trap the same fill duplicates), which is exactly
-    // why the Android-light label uses `accentPressed` (6.08:1).
+    // The Android-light label colour must clear AA on the indicator fill:
+    // `accent` fails there (4.24:1); `accentPressed` passes (6.08:1).
     expect(
       contrastRatio(lightTheme.colors.accentPressed, lightTheme.colors.tabIndicatorActive)
     ).toBeGreaterThanOrEqual(4.5);
@@ -354,77 +327,40 @@ describe('native tab layout', () => {
       contrastRatio(lightTheme.colors.accent, lightTheme.colors.tabIndicatorActive)
     ).toBeLessThan(4.5);
 
-    // iOS has no indicator pill — its selected label sits on the bar
-    // surface, where `accent` already clears AA — so iOS keeps `accent`
-    // in either theme; only Android-light switches.
-    setPlatformOS('ios');
-    const spy = mockFontScale(1);
-    try {
-      await renderScreen(
-        <>
-          <ThemeProbe />
-          <TabsLayout />
-        </>
-      );
-    } finally {
-      spy.mockRestore();
-    }
-    const theme = capturedTheme;
+    // iOS has no indicator pill and `accent` clears AA on the bar surface.
+    await renderNativeLayout('ios', 1, true);
+    const theme = requireTheme();
     const props = capture().nativeTabsProps;
-    if (!theme || !props) throw new Error('tab layout did not render under a theme');
+    if (!props) throw new Error('tab layout did not render under a theme');
     expect(props.labelStyle?.selected?.color).toBe(theme.colors.accent);
   });
 
   it('falls back to selected-only labels on Android above a 1.3x font scale', async () => {
-    setPlatformOS('android');
-    const spy = mockFontScale(2);
-    try {
-      await renderScreen(<TabsLayout />);
-    } finally {
-      spy.mockRestore();
-    }
+    await renderNativeLayout('android', 2);
 
     expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('selected');
-    // The labels stay in the tree for TalkBack; only Material's sighted
-    // rendering narrows to the selected tab.
+    // Labels stay in the tree for TalkBack; only sighted rendering narrows.
     for (const label of TAB_LABELS) {
       expect(screen.getByText(label)).toBeTruthy();
     }
   });
 
   it('keeps Android labels labeled at exactly the 1.3x cap', async () => {
-    setPlatformOS('android');
-    const spy = mockFontScale(1.3);
-    try {
-      await renderScreen(<TabsLayout />);
-    } finally {
-      spy.mockRestore();
-    }
+    await renderNativeLayout('android', 1.3);
 
     expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('labeled');
   });
 
   it('keeps labels labeled on iOS even above a 1.3x font scale', async () => {
-    // The visibility gate is Android-only: iOS labels are fixed-size, so a
-    // large font scale cannot ellipsize them and the mode stays pinned.
-    setPlatformOS('ios');
-    const spy = mockFontScale(2);
-    try {
-      await renderScreen(<TabsLayout />);
-    } finally {
-      spy.mockRestore();
-    }
+    // The visibility gate is Android-only; iOS labels stay pinned.
+    await renderNativeLayout('ios', 2);
 
     expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('labeled');
   });
 
   it('applies a mid-session font-scale change without a relaunch', async () => {
-    // The font scale is enlarged in system Settings while the app is
-    // backgrounded; the user returns to the same mount. The Android
-    // wrapper subscribes through the shared `useDisplayFontScale` store
-    // (seeded from `Dimensions.get` on first subscribe, then driven by
-    // Dimensions `change`), so the selected-only fallback engages then,
-    // not only on the next cold start.
+    // Scale enlarged in Settings while backgrounded: the live subscription
+    // (not a cold-start read) must engage the selected-only fallback.
     setPlatformOS('android');
     const scaleSpy = mockFontScale(1);
     const changeHandlers: ((event: {
@@ -450,8 +386,7 @@ describe('native tab layout', () => {
       });
       expect(capture().nativeTabsProps?.labelVisibilityMode).toBe('selected');
 
-      // And back down again: the subscription is live for the whole mount,
-      // not a one-shot re-read.
+      // And back down: the subscription is live for the whole mount.
       await act(async () => {
         for (const handler of changeHandlers)
           handler({ window: { ...frame, fontScale: 1 }, screen: { ...frame, fontScale: 1 } });
@@ -466,17 +401,14 @@ describe('native tab layout', () => {
   it('uses a verified cube glyph for Models on both platforms', async () => {
     await renderScreen(<TabsLayout />);
 
-    // The theme gate renders children twice while it settles, so the same
-    // five icons can be captured twice; the contract is the set, in order.
+    // The theme gate may render twice while settling; the contract is the set.
     const icons = capture().nativeIcons;
     const distinct = icons.filter(
       (icon, index) => icons.findIndex((candidate) => candidate.sf === icon.sf) === index
     );
     expect(distinct).toHaveLength(5);
-    // SF `cube.fill` is in sf-symbols-typescript; Material `box` is a key of
-    // expo-symbols' shipped Android symbol table (which has no `cube` key).
-    // Both are type-checked AndroidSymbol/SFSymbol names, so a rename that
-    // leaves the tables fails pnpm typecheck rather than shipping blank.
+    // `cube.fill` (SF) / `box` (Material) are type-checked symbol names, so
+    // a rename leaving the tables fails typecheck rather than shipping blank.
     expect(distinct[2]).toEqual({ sf: 'cube.fill', md: 'box' });
   });
 });
@@ -492,12 +424,7 @@ describe('web tab layout', () => {
   });
 
   it('renders all five pill labels', async () => {
-    await renderScreen(
-      <>
-        <ThemeProbe />
-        <WebTabsLayout />
-      </>
-    );
+    await renderWebLayout(true);
 
     for (const label of TAB_LABELS) {
       expect(screen.getByText(label)).toBeTruthy();
@@ -508,8 +435,7 @@ describe('web tab layout', () => {
   it('gives every pill the 44pt touch minimum in its rendered style', async () => {
     await renderScreen(<WebTabsLayout />);
 
-    // Pills render in tab order (Overview first); the resting host style is
-    // the trigger style with the style-callback branches resolved idle.
+    // Pills render in tab order with style-callback branches resolved idle.
     for (const pill of screen.getAllByRole('link')) {
       const flat = flatStyleOf(pill.props.style);
       expect(typeof flat.minHeight).toBe('number');
@@ -518,14 +444,8 @@ describe('web tab layout', () => {
   });
 
   it('rests the active pill on accentSubtle and leaves the others unfilled', async () => {
-    await renderScreen(
-      <>
-        <ThemeProbe />
-        <WebTabsLayout />
-      </>
-    );
-    const theme = capturedTheme;
-    if (!theme) throw new Error('web layout did not render under a theme');
+    await renderWebLayout(true);
+    const theme = requireTheme();
 
     const pills = screen.getAllByRole('link');
     const activePill = pills[0];
@@ -537,40 +457,24 @@ describe('web tab layout', () => {
   });
 
   it('washes the pressed active pill with selectedSubtle, never accentMuted', async () => {
-    await renderScreen(
-      <>
-        <ThemeProbe />
-        <WebTabsLayout />
-      </>
-    );
-    const theme = capturedTheme;
-    if (!theme) throw new Error('web layout did not render under a theme');
+    await renderWebLayout(true);
+    const theme = requireTheme();
 
     const pills = screen.getAllByRole('link');
     const activePill = pills[0];
     if (!activePill) throw new Error('no web pills rendered');
     await fireEvent(activePill, 'responderGrant', touchEvent);
 
-    // The focused label is `accent` on this wash in both themes, so the
-    // pressed/hover wash must be a ground `accent` clears 4.5:1 on.
-    // `accentMuted` fails that in light (4.24:1 — pinned in tokens.test.ts),
-    // while `selectedSubtle` is one step stronger than the resting
-    // `accentSubtle` and clears it in both themes. Hover uses the same
-    // `activeWash` variable on web, so this pins the hover wash as well.
+    // Pressed/hover wash must be a ground `accent` clears 4.5:1 on:
+    // `selectedSubtle` does in both themes; `accentMuted` fails in light.
     const pressedWash = flatStyleOf(activePill.props.style).backgroundColor;
     expect(pressedWash).toBe(theme.colors.selectedSubtle);
     expect(pressedWash).not.toBe(theme.colors.accentMuted);
   });
 
   it('washes a pressed inactive pill with surfacePressed', async () => {
-    await renderScreen(
-      <>
-        <ThemeProbe />
-        <WebTabsLayout />
-      </>
-    );
-    const theme = capturedTheme;
-    if (!theme) throw new Error('web layout did not render under a theme');
+    await renderWebLayout(true);
+    const theme = requireTheme();
 
     const pills = screen.getAllByRole('link');
     const inactivePill = pills[1];
@@ -583,11 +487,7 @@ describe('web tab layout', () => {
   it('renders the navigation landmark the scroll-active-pill effect selects on', async () => {
     await renderScreen(<WebTabsLayout />);
 
-    // `webTabBarScroll` finds the bar via
-    // `[role="navigation"][aria-label="Main"]` and the active pill via
-    // `[aria-current="page"]`. The mock captures the TabList props and the
-    // trigger clones below carry the attribute, so a rename on either side
-    // of that contract fails here instead of stranding a deep link.
+    // The scroll effect selects this landmark by role + label.
     expect(capture().tabListProps).toEqual({
       role: 'navigation',
       accessibilityLabel: 'Main',
@@ -596,18 +496,10 @@ describe('web tab layout', () => {
   });
 
   it('grounds the floating bar on surface with a borderElevated hairline', async () => {
-    await renderScreen(
-      <>
-        <ThemeProbe />
-        <WebTabsLayout />
-      </>
-    );
-    const theme = capturedTheme;
-    if (!theme) throw new Error('web layout did not render under a theme');
+    await renderWebLayout(true);
+    const theme = requireTheme();
 
-    // On the page-ground colour with no border the pill bar's edge was
-    // invisible in light; the lifted surface plus the elevated hairline is
-    // what separates the floating chrome from content scrolling under it.
+    // Lifted surface + elevated hairline separates the bar from content under it.
     const barStyle = flatStyleOf(screen.getByLabelText('Main').props.style);
     expect(barStyle.backgroundColor).toBe(theme.colors.surface);
     expect(barStyle.borderColor).toBe(theme.colors.borderElevated);
@@ -615,12 +507,8 @@ describe('web tab layout', () => {
   });
 
   it('suppresses the classic scrollbar on the overflowing pill bar', async () => {
-    // The bar is the app's only horizontally scrolling chrome, fixed at
-    // 52px: a desktop browser's classic scrollbar inside it clips the pills
-    // at high zoom. The RNW style carries `scrollbarWidth: 'none'` as
-    // belt-and-braces; the production rule (incl. `::-webkit-scrollbar`,
-    // which a style object cannot express) is the injected stylesheet
-    // pinned in `webTabBarScrollbar.test.ts`.
+    // `scrollbarWidth: 'none'` here; the full injected stylesheet (incl.
+    // `::-webkit-scrollbar`) is pinned in `webTabBarScrollbar.test.ts`.
     await renderScreen(<WebTabsLayout />);
 
     const barStyle = flatStyleOf(screen.getByLabelText('Main').props.style);
@@ -629,19 +517,10 @@ describe('web tab layout', () => {
   });
 
   it('marks the Settings pill current on a /settings deep link', async () => {
-    // The effect's stated case: a direct load on the last tab, whose pill
-    // starts scrolled out of view. Focus must follow the pathname — the
-    // previous mock hardcoded Overview, so this route never rendered its
-    // active state under test at all.
+    // A direct load on the last tab: focus must follow the pathname.
     setWebPathname('/settings');
-    await renderScreen(
-      <>
-        <ThemeProbe />
-        <WebTabsLayout />
-      </>
-    );
-    const theme = capturedTheme;
-    if (!theme) throw new Error('web layout did not render under a theme');
+    await renderWebLayout(true);
+    const theme = requireTheme();
 
     const pills = screen.getAllByRole('link');
     expect(pills).toHaveLength(5);
@@ -655,10 +534,8 @@ describe('web tab layout', () => {
   });
 
   it('announces the new tab when the pathname changes, and not on mount', async () => {
-    // The pills are real links swapped client-side: pressing Enter on a pill
-    // keeps focus there and `aria-current` moves silently, so the layout
-    // names the new tab through `announce()` — but a direct load (the ref
-    // seeds with the initial pathname) must not announce the landing tab.
+    // Client-side pill swaps move `aria-current` silently, so the layout
+    // announces the new tab — but a direct load must not announce on mount.
     setWebPathname('/');
     const makeUi = () => (
       <SafeAreaProvider
@@ -702,9 +579,7 @@ describe('web tab layout', () => {
   });
 
   it('subscribes to window dimensions once for the whole bar, not once per pill', async () => {
-    // Five pills each calling `useWindowDimensions` meant five `change`
-    // subscriptions re-rendering the bar on every mobile scroll-resize. The
-    // layout now owns the one subscription and passes `dense` down.
+    // The layout owns one subscription and passes `dense` down per pill.
     const changeHandlers: unknown[] = [];
     const dimensionsSpy = jest.spyOn(Dimensions, 'addEventListener').mockImplementation(((
       type: string,
@@ -739,9 +614,7 @@ describe('web tab layout', () => {
   });
 
   it('only tightens the pills when a resize crosses the 480px boundary, not on every tick', async () => {
-    // The primitive-boolean snapshot: a resize staying wide must not
-    // re-render the bar (mobile browsers fire resize continuously while
-    // scrolling); crossing into dense tightens every pill at once.
+    // A resize staying wide must not re-render; crossing tightens all pills.
     let windowWidth = 1024;
     const getSpy = jest
       .spyOn(Dimensions, 'get')

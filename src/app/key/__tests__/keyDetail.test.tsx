@@ -1,29 +1,8 @@
 /**
- * Key detail screen — the one link off the app that has to name a single key,
- * plus the Wave-2 behaviour pins:
- *
- *   - form-first hierarchy: Edit precedes the facts, the facts no longer
- *     duplicate the editable Name/Status (keys-models#4);
- *   - at most ONE status notice — connected > uncapped > disabled, the rest
- *     chip-only;
- *   - expiry is a read-only fact with a warning tone when past/soon, and BYOK
- *     windows appear only for a key that spends through BYOK (keys-models#14);
- *   - pull-to-refresh refetches BOTH the list and the per-hash detail
- *     (keys-models#7);
- *   - the delete sheet cannot be dismissed while the DELETE is in flight, its
- *     actions stack Keep-over-filled-Danger, and the connected-key
- *     acknowledgement gates Delete (keys-models#5/#6);
- *   - leaving while dirty presents a discard confirmation instead of silently
- *     dropping cap edits (keys-models#15).
- *
- * The deep-link tests from the original suite are preserved verbatim at the
- * bottom.
- *
- * Navigation is mocked locally (not the shared setup stub) because this screen
- * now reads two hooks the shared stub does not provide: `useNavigation` (the
- * beforeRemove dirty guard — SDK 57 does not export `usePreventRemove` from
- * the expo-router top level) and a controllable `useIsFocused` (the
- * post-delete pop guard). Everything else mirrors the shared stub.
+ * Key detail screen tests: hierarchy, notices, refresh authority,
+ * delete/dirty-guard flows, credential gates, save payloads, and the
+ * key deep link. Navigation is mocked locally for `useNavigation`
+ * (beforeRemove guard) and a controllable `useIsFocused`.
  */
 
 import { act, fireEvent } from '@testing-library/react-native';
@@ -33,8 +12,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AccessibilityInfo, InteractionManager, Linking, Platform, StyleSheet } from 'react-native';
 
 const mockUseIsFocused = jest.fn(() => true);
-// Every options object handed to Stack.Screen, in render order, so a test can
-// pin object identity across keystrokes (the memoized-title fix).
+// Every options object handed to Stack.Screen, for identity pins across keystrokes.
 const mockStackScreenOptions: ({ title?: string } | undefined)[] = [];
 
 type BeforeRemoveHandler = (event: {
@@ -43,8 +21,7 @@ type BeforeRemoveHandler = (event: {
 }) => void;
 
 let mockBeforeRemoveHandler: BeforeRemoveHandler | null = null;
-// The fresh preventDefault spy handed to the handler on dispatch re-entry,
-// exposed so a test can assert the re-entry was NOT prevented.
+// The preventDefault spy from the last dispatch re-entry.
 let mockDispatchPreventDefault: jest.Mock | null = null;
 
 const mockNavigation = {
@@ -54,10 +31,8 @@ const mockNavigation = {
       if (mockBeforeRemoveHandler === handler) mockBeforeRemoveHandler = null;
     };
   }),
-  // Re-invoke the registered beforeRemove handler with the dispatched
-  // action, as real navigation does: the discard path's allow-once flag is
-  // only exercised by that re-entry actually passing through the listener,
-  // and a bare jest.fn() left it (and the double-tap guard) dead in tests.
+  // Re-invoke the handler on dispatch, as real navigation does, so the
+  // allow-once flag is actually exercised through the listener.
   dispatch: jest.fn((action: unknown) => {
     mockDispatchPreventDefault = jest.fn();
     mockBeforeRemoveHandler?.({ preventDefault: mockDispatchPreventDefault, data: { action } });
@@ -158,26 +133,26 @@ beforeEach(() => {
 });
 
 /**
- * Index of an exact rendered text token in render order, for order pins.
- * Walks `children` only: the JSON tree's props carry circular references
- * (context providers), so stringifying the whole tree throws.
+ * Walks the JSON tree (children only: props carry circular refs).
+ * `visit` sees every node, strings included.
  */
+function walkTree(node: unknown, visit: (node: unknown) => void): void {
+  visit(node);
+  if (Array.isArray(node)) {
+    node.forEach((child) => walkTree(child, visit));
+    return;
+  }
+  if (node && typeof node === 'object') {
+    walkTree((node as { children?: unknown }).children, visit);
+  }
+}
+
+/** Index of an exact rendered text token in render order (order pins). */
 function textIndex(result: Awaited<ReturnType<typeof renderScreen>>, token: string): number {
   const texts: string[] = [];
-  const collect = (node: unknown): void => {
-    if (typeof node === 'string') {
-      texts.push(node);
-      return;
-    }
-    if (Array.isArray(node)) {
-      node.forEach(collect);
-      return;
-    }
-    if (node && typeof node === 'object') {
-      collect((node as { children?: unknown }).children);
-    }
-  };
-  collect(result.toJSON());
+  walkTree(result.toJSON(), (node) => {
+    if (typeof node === 'string') texts.push(node);
+  });
   return texts.indexOf(token);
 }
 
@@ -185,20 +160,11 @@ function textIndex(result: Awaited<ReturnType<typeof renderScreen>>, token: stri
  * their text for a spinner, so label order is the stable pin). */
 function a11yLabelIndex(result: Awaited<ReturnType<typeof renderScreen>>, label: string): number {
   const labels: string[] = [];
-  const collect = (node: unknown): void => {
-    if (Array.isArray(node)) {
-      node.forEach(collect);
-      return;
-    }
-    if (node && typeof node === 'object') {
-      const record = node as { props?: { accessibilityLabel?: unknown }; children?: unknown };
-      if (typeof record.props?.accessibilityLabel === 'string') {
-        labels.push(record.props.accessibilityLabel);
-      }
-      collect(record.children);
-    }
-  };
-  collect(result.toJSON());
+  walkTree(result.toJSON(), (node) => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+    const value = (node as { props?: { accessibilityLabel?: unknown } }).props?.accessibilityLabel;
+    if (typeof value === 'string') labels.push(value);
+  });
   return labels.indexOf(label);
 }
 
@@ -213,12 +179,35 @@ async function renderKey(overrides: KeyOverrides = {}) {
   setSearchParams({ hash: HASH });
   const result = await renderScreen(<KeyDetailScreen />);
   await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
-  // The below-the-fold sections mount behind the deferred latch (they must
-  // not ride the push transition), so "settled" for these tests includes
-  // the latch having fired — otherwise every facts/danger assertion below
-  // would race the InteractionManager drain.
+  // Settled includes the below-fold latch having fired (Usage by window).
   await waitFor(() => expect(result.getByText('Usage by window')).toBeTruthy());
   return result;
+}
+
+function refreshControlOf(result: Awaited<ReturnType<typeof renderScreen>>) {
+  return result.getByTestId('key-detail-screen').props.refreshControl as React.ReactElement<{
+    onRefresh: () => void;
+    enabled?: boolean;
+  }>;
+}
+
+function lastSubmittedUpdate(): [string, Record<string, unknown>] {
+  const calls = (mockedOpenrouter.updateApiKey as jest.Mock).mock.calls;
+  return calls[calls.length - 1] as [string, Record<string, unknown>];
+}
+
+async function openDeleteSheet(
+  result: Awaited<ReturnType<typeof renderKey>>,
+  buttonText = 'Delete CI runner'
+) {
+  await fireEvent.press(result.getByText(buttonText));
+  await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+}
+
+async function acknowledgeSignOut(result: Awaited<ReturnType<typeof renderKey>>) {
+  await fireEvent.press(
+    result.getByLabelText('I understand this may sign the app out if this is the connected key')
+  );
 }
 
 describe('key detail hierarchy', () => {
@@ -229,11 +218,8 @@ describe('key detail hierarchy', () => {
     expect(textIndex(result, 'Edit')).toBeGreaterThanOrEqual(0);
     expect(textIndex(result, 'Edit')).toBeLessThan(textIndex(result, 'Key'));
 
-    // Status is carried by the chip alone now — the facts card's restating
-    // Status row is gone, as is the read-only Name row (the editable Name
-    // field carries the value). The name appears exactly once: as the
-    // visually-hidden heading naming this key (the native Stack title is
-    // not a heading-rotor stop), never as a duplicated body row.
+    // Status/name are not duplicated in the facts: the name appears once,
+    // as the sr-only heading.
     expect(result.getAllByText('Active')).toHaveLength(1);
     expect(result.getAllByText('CI runner')).toHaveLength(1);
     expect(result.getByRole('header', { name: 'CI runner' })).toBeTruthy();
@@ -266,18 +252,14 @@ describe('key detail hierarchy', () => {
   it('does not duplicate the uncapped warning inline for a seeded-uncapped key', async () => {
     const result = await renderKey({ limit: null, limit_remaining: null });
 
-    // The top notice carries the warning; the inline caption under the
-    // still-selected "No limit" must not repeat it.
+    // The top notice carries the warning; the inline caption must not
+    // repeat it, and the notice states the consequence in plain words.
     expect(result.getByText('This key has no spend cap')).toBeTruthy();
     expect(result.queryByText('This key can spend the entire balance')).toBeNull();
-    // The notice spells out the concrete consequence in plain words —
-    // never the abstract "largest blast radius on the account".
     expect(result.getByText(/can spend your entire balance/)).toBeTruthy();
     expect(result.queryByText(/blast radius/)).toBeNull();
 
-    // Once the user chooses No limit this session, the inline warning is
-    // the only place the choice itself is warned about, so it appears —
-    // in the create screen's icon + accessible-group treatment.
+    // Once the user chooses No limit this session, the inline warning appears.
     await fireEvent.press(result.getByLabelText('Cap it'));
     await fireEvent.press(result.getByLabelText('No limit'));
     expect(result.getByLabelText('Warning: This key can spend the entire balance')).toBeTruthy();
@@ -294,8 +276,7 @@ describe('key detail hierarchy', () => {
 
     expect(result.getByText('This looks like the key this app is connected with')).toBeTruthy();
     expect(result.queryByText('This key has no spend cap')).toBeNull();
-    // The connected notice says nothing about the missing cap, so the
-    // inline warning under "No limit" is not a duplicate here.
+    // The connected notice says nothing about the cap, so this is no duplicate.
     expect(result.getByText('This key can spend the entire balance')).toBeTruthy();
   });
 
@@ -305,15 +286,11 @@ describe('key detail hierarchy', () => {
       disabled.getByText(/^If this key is enabled and unexpired, OpenRouter will keep serving/)
     ).toBeTruthy();
     expect(disabled.queryByText(/^OpenRouter will keep serving requests/)).toBeNull();
-    // The balance sentence is prospective for a key that can currently spend
-    // nothing — never the unconditional present-tense claim beside the
-    // Disabled chip.
+    // Prospective: never the present-tense claim beside the Disabled chip.
     expect(disabled.getByText(/would be able to spend your entire balance/)).toBeTruthy();
     expect(disabled.queryByText(/An uncapped key can spend your entire balance/)).toBeNull();
 
-    // The inline warning under the selector (shown once the user re-selects
-    // "No limit") carries the same conditional claim — never the
-    // unconditional "can spend the entire balance" beside a Disabled chip.
+    // Same conditional claim inline, never the unconditional one.
     await fireEvent.press(disabled.getByLabelText('Cap it'));
     await fireEvent.press(disabled.getByLabelText('No limit'));
     expect(disabled.queryByText('This key can spend the entire balance')).toBeNull();
@@ -338,8 +315,7 @@ describe('key detail hierarchy', () => {
     const soon = new Date(Date.now() + 10 * 86_400_000).toISOString();
     const result = await renderKey({ limit: null, limit_remaining: null, expires_at: soon });
 
-    // Serving certainly stops at expiry, long before the balance runs out —
-    // the notice must say so instead of promising "until the balance".
+    // Serving stops at expiry, long before the balance: say so.
     expect(
       result.getByText(
         /^OpenRouter will keep serving requests for it until it expires or the account balance runs out\./
@@ -402,10 +378,7 @@ describe('key detail hierarchy', () => {
     const expired = '2020-01-01T00:00:00.000Z';
     const expiredResult = await renderKey({ expires_at: expired });
 
-    // One fact, one severity: the Expired chip is danger red, so the Expiry
-    // fact value must wear danger too — not the softer warning amber it
-    // shared with expiring-soon. (The Created row formats to the same
-    // string, so the danger match is found among all matches.)
+    // The Expiry value wears the chip's severity (danger for expired).
     const dangerColors = [themes.light.colors.danger, themes.dark.colors.danger];
     expect(
       coloredValues(expiredResult, expired).some((c) => c !== undefined && dangerColors.includes(c))
@@ -426,9 +399,7 @@ describe('key detail hierarchy', () => {
     await fireEvent.changeText(result.getByLabelText('Name'), 'R');
     await fireEvent.changeText(result.getByLabelText('Name'), 'Re');
 
-    // The title derives from the server record, so typing must not mint a
-    // fresh options literal per keystroke (expo-router would dispatch
-    // setOptions + a native header update every render).
+    // Typing must not mint a fresh options literal per keystroke.
     expect(mockStackScreenOptions.length).toBeGreaterThan(1);
     for (const options of mockStackScreenOptions) {
       expect(options).toBe(mockStackScreenOptions[0]);
@@ -452,18 +423,13 @@ describe('key detail name validation', () => {
   it('shows no name error on mount for an unnamed key, then validates after an edit', async () => {
     const result = await renderKey({ name: null });
 
-    // A label-only key is the common case: the field opens empty and must
-    // not greet the reader with a red (and screen-reader-announced) error
-    // for a field they have not touched.
+    // An untouched unnamed key must not greet the reader with an error.
     expect(result.queryByText('A key needs a name.', { hidden: true })).toBeNull();
     // …while Save stays gated by the internal validation + dirty state.
     expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(true);
 
-    // The title's promise, actually exercised: typing a name and clearing
-    // it back to the (empty) server value is an edit to a key that never
-    // had a name — no error appears and nothing is dirty. (The wedge this
-    // pins against: touched-and-empty blocked Save forever, even for an
-    // unrelated Disabled toggle — see the urgent-save pin below.)
+    // Typing then clearing back to the empty server value: still no
+    // error, nothing dirty (clearing an *existing* name is pinned below).
     await fireEvent.changeText(result.getByLabelText('Name'), 'x');
     await fireEvent.changeText(result.getByLabelText('Name'), '');
     expect(result.queryByText('A key needs a name.', { hidden: true })).toBeNull();
@@ -517,8 +483,7 @@ describe('name length cap', () => {
     await fireEvent.press(result.getByLabelText('Save changes'));
 
     await waitFor(() => expect(mockedOpenrouter.updateApiKey).toHaveBeenCalled());
-    const calls = (mockedOpenrouter.updateApiKey as jest.Mock).mock.calls;
-    const submitted = calls[calls.length - 1]?.[1] as { name?: string };
+    const submitted = lastSubmittedUpdate()[1] as { name?: string };
     expect(submitted.name).toBe('x'.repeat(256));
     expect(submitted.name).toHaveLength(256);
   });
@@ -529,19 +494,14 @@ describe('name length cap', () => {
     const field = result.getByLabelText('Name');
 
     // 255 ASCII + one astral char = 256 code points in 257 UTF-16 units:
-    // a unit-based slice(0, 256) would split the pair into a lone high
-    // surrogate, which JSON escapes and the server stores as U+FFFD.
+    // a unit slice would split the pair into a lone surrogate.
     await fireEvent.changeText(field, 'a'.repeat(255) + ASTRAL);
     givenApi({ updateApiKey: { ...KEY, name: 'x'.repeat(255) } });
     await fireEvent.press(result.getByLabelText('Save changes'));
 
     await waitFor(() => expect(mockedOpenrouter.updateApiKey).toHaveBeenCalled());
-    const calls = (mockedOpenrouter.updateApiKey as jest.Mock).mock.calls;
-    const submitted = calls[calls.length - 1]?.[1] as { name?: string };
-    // The harness field truncates by UTF-16 units under maxLength, so the
-    // submitted name is either the whole astral char at code point 256 or
-    // the 255 ASCII chars with the split pair dropped by the submit cap —
-    // either way within 256 code points and free of lone surrogates.
+    const submitted = lastSubmittedUpdate()[1] as { name?: string };
+    // Within 256 code points and free of lone surrogates either way.
     expect(submitted.name?.startsWith('a'.repeat(255))).toBe(true);
     expect([...(submitted.name ?? '')].length).toBeLessThanOrEqual(256);
     expect(
@@ -555,12 +515,8 @@ describe('name length cap', () => {
 
 describe('key detail refresh', () => {
   it('refetches only the per-hash detail once it is the answering authority', async () => {
-    // The key is beyond the held list page, so the record on screen came from
-    // useApiKey — the query a list-only refresh used to skip (keys-models#7).
-    // With the detail answered and the key known to be outside the list, the
-    // list observer is switched off for the session, and pull-to-refresh
-    // refetches the authority alone instead of re-reading up to 100 list rows
-    // that cannot change this screen.
+    // Beyond-page key: the per-hash read answered, so pull-to-refresh
+    // refetches that authority alone (list observer switched off).
     givenCredential('management');
     givenApi({ fetchApiKeys: [], fetchApiKey: KEY });
     setSearchParams({ hash: HASH });
@@ -570,14 +526,9 @@ describe('key detail refresh', () => {
     (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
     (mockedOpenrouter.fetchApiKey as jest.Mock).mockClear();
 
-    const scroller = result.getByTestId('key-detail-screen');
-    const refreshControl = scroller.props.refreshControl as React.ReactElement<{
-      onRefresh: () => void;
-    }>;
-    // Direct invocation, deliberately NOT wrapped in act(): calling RNTL's
-    // act() around a bare handler here corrupts the act environment for every
-    // later render in this file (queries stop firing). The refetch itself is
-    // asserted via waitFor below, which wraps the updates properly.
+    const refreshControl = refreshControlOf(result);
+    // Deliberately NOT wrapped in act(): that corrupts the act
+    // environment for later renders in this file. Assert via waitFor.
     refreshControl.props.onRefresh();
 
     await waitFor(() => {
@@ -600,38 +551,21 @@ describe('key detail refresh inside a Retry-After wait', () => {
       })
     );
 
-    const scroller = result.getByTestId('key-detail-screen');
-    const refreshControl = scroller.props.refreshControl as React.ReactElement<{
-      onRefresh: () => void;
-      enabled: boolean;
-    }>;
+    const refreshControl = refreshControlOf(result);
     refreshControl.props.onRefresh();
     await waitFor(() => expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1));
-    // The retained error's deadline reaches the Screen: the pull control
-    // renders disabled instead of inviting a pull the handler would refuse.
-    await waitFor(() =>
-      expect(
-        (
-          result.getByTestId('key-detail-screen').props.refreshControl as React.ReactElement<{
-            enabled: boolean;
-          }>
-        ).props.enabled
-      ).toBe(false)
-    );
+    // The deadline reaches the Screen: the pull renders disabled.
+    await waitFor(() => expect(refreshControlOf(result).props.enabled).toBe(false));
 
-    const gatedScroller = result.getByTestId('key-detail-screen');
-    (
-      gatedScroller.props.refreshControl as React.ReactElement<{ onRefresh: () => void }>
-    ).props.onRefresh();
+    refreshControlOf(result).props.onRefresh();
     expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('key detail delete flow', () => {
   it('cannot be dismissed while the DELETE is in flight, and stacks Keep over Delete', async () => {
-    // A DELETE that stays in flight until the assertions are done — then
-    // resolved, because a never-settling mutation keeps Jest's event loop
-    // alive via its gc timer long after the test ends.
+    // A DELETE held in flight until resolved below (a never-settling
+    // mutation keeps Jest's event loop alive via its gc timer).
     let resolveDelete: (value: unknown) => void = () => {};
     (mockedOpenrouter.deleteApiKey as jest.Mock).mockImplementationOnce(
       () =>
@@ -641,23 +575,20 @@ describe('key detail delete flow', () => {
     );
     const result = await renderKey();
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
 
     await fireEvent.press(result.getByText('Delete permanently'));
 
-    // Keep is disabled while pending… (waitFor: the mutation's pending state
-    // lands on React Query's macrotask notify, after the press returns).
+    // Keep disabled while pending (pending lands on a macrotask notify).
     await waitFor(() =>
       expect(result.getByLabelText('Keep the key').props.accessibilityState.disabled).toBe(true)
     );
 
-    // …the scrim cannot dismiss either (its handler is unset while pending)…
+    // The scrim cannot dismiss either (handler unset while pending).
     await fireEvent.press(
       result.getByTestId('delete-key-sheet-scrim', { includeHiddenElements: true })
     );
-    // Still open: the Delete button is in its loading (spinner) state, so it
-    // answers to its accessibility label rather than visible text.
+    // Still open: Delete is in its loading state (label, not visible text).
     expect(result.getByLabelText('Delete permanently')).toBeTruthy();
     expect(result.getByLabelText('Delete permanently').props.accessibilityState.busy).toBe(true);
 
@@ -677,16 +608,13 @@ describe('key detail delete flow', () => {
       is_management_key: true,
     });
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
 
     expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
       true
     );
 
-    await fireEvent.press(
-      result.getByLabelText('I understand this may sign the app out if this is the connected key')
-    );
+    await acknowledgeSignOut(result);
 
     expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
       false
@@ -697,8 +625,7 @@ describe('key detail delete flow', () => {
     givenApi({ deleteApiKey: { deleted: true } });
     const result = await renderKey();
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
     await fireEvent.press(result.getByText('Delete permanently'));
 
     await waitFor(() => expect(mockedOpenrouter.deleteApiKey).toHaveBeenCalled());
@@ -710,8 +637,7 @@ describe('key detail delete flow', () => {
     givenApi({ deleteApiKey: { deleted: true } });
     const result = await renderKey();
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
     await fireEvent.press(result.getByText('Delete permanently'));
 
     await waitFor(() => expect(mockedOpenrouter.deleteApiKey).toHaveBeenCalled());
@@ -727,8 +653,7 @@ describe('delete sheet usage sentence', () => {
 
   async function openDelete(overrides: KeyOverrides) {
     const result = await renderKey(overrides);
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
     return result;
   }
 
@@ -769,21 +694,20 @@ describe('key detail dirty guard', () => {
     expect(preventDefault).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(result.getByText('Discard changes to this key?')).toBeTruthy());
 
-    // Keep editing closes the sheet and stays on the screen, still dirty.
+    // Keep editing closes the sheet, still dirty.
     await fireEvent.press(result.getByText('Keep editing'));
     await waitFor(() => expect(result.queryByText('Discard changes to this key?')).toBeNull());
     expect(result.getByText('Unsaved changes')).toBeTruthy();
 
-    // A second back attempt is intercepted again; Discard lets it through.
+    // Intercepted again; Discard lets it through.
     mockBeforeRemoveHandler?.({ preventDefault: jest.fn(), data: { action } });
     await waitFor(() => expect(result.getByText('Discard changes to this key?')).toBeTruthy());
     await fireEvent.press(result.getByText('Discard changes'));
     expect(mockNavigation.dispatch).toHaveBeenCalledWith(action);
     expect(mockNavigation.dispatch).toHaveBeenCalledTimes(1);
 
-    // The mock dispatch re-entered the REAL handler with the stored action:
-    // the allow-once flag let it through unprevented — that re-entry is the
-    // only path that actually pops in production.
+    // The mock dispatch re-entered the real handler: the allow-once
+    // flag let it through unprevented (the only production pop path).
     expect(mockDispatchPreventDefault).not.toBeNull();
     expect(mockDispatchPreventDefault).not.toHaveBeenCalled();
 
@@ -835,9 +759,7 @@ describe('the key deep link', () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
     try {
       givenCredential('management');
-      // The list answers with one page, so a key outside it arrives from the
-      // per-hash route — and a record without a `hash` is still this screen's
-      // key as far as the link is concerned: the route param is what opened it.
+      // Per-hash record without a hash: the route param names the key.
       givenApi({ fetchApiKeys: [], fetchApiKey: { ...KEY, hash: null } });
       setSearchParams({ hash: HASH });
 
@@ -854,10 +776,7 @@ describe('the key deep link', () => {
   it('encodes the hash rather than letting it steer the URL', async () => {
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(true);
     try {
-      // 64 hex characters is the documented shape, not a guarantee about what
-      // arrives: an unencoded `/` or `#` in a route parameter would send the
-      // user to a different page of the site, silently, from the screen whose
-      // whole job is opening the right one.
+      // An unencoded slash or `#` would steer the user to a different page.
       const hostile = 'abc/def#x';
       givenCredential('management');
       givenApi({
@@ -910,17 +829,14 @@ describe('the key deep link', () => {
   it('never fires a management-credential fetch for an implausible deep-link hash', async () => {
     givenCredential('management');
     givenApi({ fetchApiKeys: [], fetchApiKey: KEY });
-    // '.' survives encodeURIComponent and path-normalises; the route param
-    // is untrusted, so anything outside a conservative charset/length must
-    // not reach GET /keys/{hash} — or a query key — at all.
+    // '.' path-normalises; untrusted params must not reach the fetch or a query key.
     setSearchParams({ hash: '..' });
 
     const result = await renderScreen(<KeyDetailScreen />);
 
     await waitFor(() => expect(result.getByText('Key not found')).toBeTruthy());
     expect(mockedOpenrouter.fetchApiKey).not.toHaveBeenCalled();
-    // The copy claims only that the *identifier* was not looked up — the
-    // list read above still ran and settled the branch.
+    // The copy claims only that the identifier was not looked up.
     expect(result.getByText(/identifier itself was not looked up/)).toBeTruthy();
     expect(result.queryByText('Edit')).toBeNull();
   });
@@ -932,9 +848,7 @@ describe('unnamed key: dirtying elsewhere saves without inventing a name', () =>
     expect(result.queryByText('A key needs a name.', { hidden: true })).toBeNull();
 
     await fireEvent.press(result.getByRole('switch', { name: /Disabled/ }));
-    // Untouched-empty is not an error: the wire omits an untouched name, so
-    // requiring one here would block disabling a leaked unnamed key — the
-    // most urgent save — behind inventing a name.
+    // Untouched-empty is not an error: requiring a name would block the urgent save.
     await waitFor(() =>
       expect(result.queryByText('A key needs a name.', { hidden: true })).toBeNull()
     );
@@ -991,11 +905,7 @@ describe('offline first load', () => {
     try {
       const result = await renderScreen(<KeyDetailScreen />);
       await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
-      // A fetch paused offline is NOT busy: the shared latch resolves
-      // instantly against a dead network (`settleOrPaused`), and painting
-      // a spinner for it misreads as "working". The paused term disables
-      // the retry instead — disabled without the spinner (the ErrorState
-      // paused contract the pending branch now passes through).
+      // Paused-offline is not busy (latch resolves instantly); paused disables.
       const retryState = result.getByLabelText('Try again').props.accessibilityState;
       expect(retryState.disabled).toBe(true);
       expect(retryState.busy).not.toBe(true);
@@ -1004,10 +914,6 @@ describe('offline first load', () => {
     }
   });
 });
-
-/* ------------------------------------------------------------------ */
-/* Round-5 pins: credential gates, save payloads, form sync, deletes. */
-/* ------------------------------------------------------------------ */
 
 const GATE_TITLE = 'Key management needs a Management key';
 
@@ -1023,35 +929,24 @@ describe('credential gates mirror the sibling management surfaces', () => {
   });
 
   it('uses one skeleton geometry for the credential-pending and data-loading branches', async () => {
-    // Heights of every skeleton block in the tree, in render order. The two
-    // loading branches previously rendered different block sets (the
-    // credential one carried a trailing line the other lacked), so the
-    // layout visibly dropped a line when the credential resolved.
+    // One skeleton geometry for both loading branches (no layout drop).
     const skeletonHeights = (result: Awaited<ReturnType<typeof renderScreen>>): number[] => {
       const heights: number[] = [];
-      const collect = (node: unknown): void => {
-        if (Array.isArray(node)) {
-          node.forEach(collect);
-          return;
-        }
-        if (node && typeof node === 'object') {
-          const record = node as { props?: { style?: unknown }; children?: unknown };
-          const style = record.props?.style;
-          const entries = Array.isArray(style) ? style : [style];
-          for (const entry of entries) {
-            if (
-              entry &&
-              typeof entry === 'object' &&
-              'height' in entry &&
-              'backgroundColor' in entry
-            ) {
-              heights.push((entry as { height: number }).height);
-            }
+      walkTree(result.toJSON(), (node) => {
+        if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+        const style = (node as { props?: { style?: unknown } }).props?.style;
+        const entries = Array.isArray(style) ? style : [style];
+        for (const entry of entries) {
+          if (
+            entry &&
+            typeof entry === 'object' &&
+            'height' in entry &&
+            'backgroundColor' in entry
+          ) {
+            heights.push((entry as { height: number }).height);
           }
-          collect(record.children);
         }
-      };
-      collect(result.toJSON());
+      });
       return heights;
     };
 
@@ -1088,12 +983,8 @@ describe('credential gates mirror the sibling management surfaces', () => {
     setSearchParams({ hash: HASH });
     const result = await renderScreen(<KeyDetailScreen />, { tier: 'management', hydrated: false });
 
-    // The settled retryable shape the vault leaves behind: hydrated, still
-    // 'checking', no profile, error retained. `useCredentialPending` also
-    // reports this shape as pending, so this screen must key its retry
-    // branch off the raw triple *ahead* of the pending skeleton — the shape
-    // the previous pin missed by leaving `hydrated: false` (and a profile)
-    // in place.
+    // Settled retryable shape: hydrated, 'checking', no profile, error
+    // retained. The retry branch keys off this triple, not pending.
     const verifySpy = jest.fn(async () => undefined);
     await act(async () => {
       useCredentialStore.setState({
@@ -1180,21 +1071,9 @@ describe('credential gates mirror the sibling management surfaces', () => {
         }),
       });
     });
-    await waitFor(() =>
-      expect(
-        (
-          result.getByTestId('key-detail-screen').props.refreshControl as React.ReactElement<{
-            onRefresh: () => void;
-          }>
-        ).props.onRefresh
-      ).toBeTruthy()
-    );
+    await waitFor(() => expect(refreshControlOf(result).props.onRefresh).toBeTruthy());
 
-    (
-      result.getByTestId('key-detail-screen').props.refreshControl as React.ReactElement<{
-        onRefresh: () => void;
-      }>
-    ).props.onRefresh();
+    refreshControlOf(result).props.onRefresh();
     expect(verifySpy).not.toHaveBeenCalled();
   });
 
@@ -1235,9 +1114,8 @@ describe('credential gates mirror the sibling management surfaces', () => {
 
 describe('settled screen does not re-render per credential probe', () => {
   it('commits zero times when isRevalidating flips around a foreground verify', async () => {
-    // Mirrors the Keys tab pin: the root must not subscribe to the volatile
-    // `isRevalidating` flag (nor the error object) — the checking+error
-    // child owns those, so a settled detail renders zero times per probe.
+    // The root must not subscribe to `isRevalidating`/`error`: the
+    // checking+error child owns those, so a settled detail commits 0 times.
     let commits = 0;
     givenCredential('management');
     givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
@@ -1253,8 +1131,7 @@ describe('settled screen does not re-render per credential probe', () => {
       </React.Profiler>
     );
     await waitFor(() => expect(profiled.getByText('Edit')).toBeTruthy());
-    // Let the deferred below-the-fold latch fire before zeroing the counter:
-    // its reveal commit is a legitimate mount commit, not a probe commit.
+    // Zero after the below-fold latch fires (a legitimate mount commit).
     await waitFor(() => expect(profiled.getByText('Usage by window')).toBeTruthy());
     await act(async () => {});
     commits = 0;
@@ -1310,8 +1187,6 @@ describe('expiry chips and the BYOK-in-cap fact', () => {
   });
 
   it('pairs a neutral BYOK subtitle with Off and Not reported alike', async () => {
-    // The subtitle glosses BYOK in place: spend billed to your own
-    // provider keys, counted toward (or not) this key's cap.
     const gloss = 'Whether spend billed to your own provider keys (BYOK) counts toward this cap';
     const off = await renderKey({ include_byok_in_limit: false });
     expect(off.getByText('Off')).toBeTruthy();
@@ -1343,7 +1218,6 @@ describe('expiry chips and the BYOK-in-cap fact', () => {
 describe('reserved announcement/echo slots', () => {
   it('reserves the Unsaved header slot and the Saved slot while clean', async () => {
     const result = await renderKey();
-    // AT-hidden while empty, so queried as a hidden element (cf. line 945).
     expect(result.getByTestId('unsaved-changes-placeholder', { hidden: true })).toBeTruthy();
     expect(result.queryByText('Unsaved changes')).toBeNull();
     expect(
@@ -1365,8 +1239,7 @@ describe('reserved announcement/echo slots', () => {
 describe('status-strip label caption', () => {
   it('states a label-only key’s label once — the caption does not repeat the nav title', async () => {
     const result = await renderKey({ name: null });
-    // `displayName` falls back to the label, so the nav title / sr heading
-    // already states it; the caption under the chips must not say it again.
+    // displayName falls back to the label, so the caption must not repeat it.
     expect(result.getAllByText(KEY.label)).toHaveLength(1);
   });
 
@@ -1390,10 +1263,7 @@ describe('web announcements ride the announce() singleton', () => {
 
   it('routes the uncapped warning through the singleton only, re-announcing identical repeats', async () => {
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
-    // The harness has no DOM; stub the singleton's document (the
-    // States.test / keys.test pattern) so the web path can actually write.
-    // Installed only around the press: with a document present, web
-    // feature-detects elsewhere in the tree during render.
+    // No DOM in the harness: stub the singleton's document around the press.
     const node = {
       textContent: '',
       style: { cssText: '' },
@@ -1418,13 +1288,11 @@ describe('web announcements ride the announce() singleton', () => {
       await waitFor(() =>
         expect(node.textContent).toContain('Warning: This key can spend the entire balance')
       );
-      // No screen-local region: a second one would double-speak on web,
-      // and the native path is never also called there.
+      // No screen-local region (would double-speak on web).
       expect(result.queryByTestId('key-detail-live-region')).toBeNull();
       expect(announceSpy).not.toHaveBeenCalled();
 
-      // An identical repeat re-announces: the singleton alternates a
-      // trailing suffix so the region value still changes in browsers.
+      // Identical repeats re-announce via the singleton's alternated suffix.
       const first = node.textContent;
       await fireEvent.press(result.getByLabelText('No limit'));
       await waitFor(() => expect(node.textContent).not.toBe(first));
@@ -1442,17 +1310,14 @@ describe('web announcements ride the announce() singleton', () => {
 describe('status strip meter copy', () => {
   it('states the remaining amount once for a capped key, with no second percentage', async () => {
     const result = await renderKey();
-    // The caption row is hidden from assistive tech (the track carries the
-    // one progressbar stop), so it is queried as a hidden element.
+    // The caption row is AT-hidden (the track carries the progressbar stop).
     expect(result.getByText('$7.50 of $20.00', { hidden: true })).toBeTruthy();
     expect(result.getByText('$12.50 remaining')).toBeTruthy();
     expect(result.queryByText(/of the cap used/)).toBeNull();
   });
 
   it('clamps a negative limit_remaining to $0.00 remaining beside the full meter', async () => {
-    // In-flight overshoot: the server reports -$5 against a $20 cap. The
-    // meter/caption clamp to the cap; the remaining line must agree —
-    // never "-$5.00 remaining" under a full meter.
+    // Overshoot: -$5 reported against a $20 cap; remaining must clamp to $0.00.
     const result = await renderKey({ limit_remaining: -5 });
     expect(result.getByText('$20.00 of $20.00', { hidden: true })).toBeTruthy();
     expect(result.getByText('$0.00 remaining')).toBeTruthy();
@@ -1473,11 +1338,8 @@ describe('status strip meter copy', () => {
   });
 
   it('shows no percent line under a capped meter with a fraction but no remaining figure', async () => {
-    // No `limit_remaining`, so no remaining line can be derived — but
-    // reported usage still yields a fraction, and the meter caption above
-    // already states "$7.50 of $20.00". A second "… of the cap used" line
-    // below the track only restates it, so none is rendered (and the
-    // spend is reported, so "Spend unreported" is wrong here too).
+    // No remaining figure to derive, and the caption already states spend
+    // vs cap: no second line (and spend is reported, so not "unreported").
     const result = await renderKey({ limit_remaining: null });
     expect(result.getByText('$7.50 of $20.00', { hidden: true })).toBeTruthy();
     expect(result.queryByText(/of the cap used/)).toBeNull();
@@ -1487,8 +1349,7 @@ describe('status strip meter copy', () => {
 
   it('does not stack three “no cap” lines for an uncapped key', async () => {
     const result = await renderKey({ limit: null, limit_remaining: null });
-    // The meter is the one "No spend cap" statement; the status strip
-    // carries no duplicate chip, only the spent figure underneath it.
+    // One "No spend cap" statement (the meter); only the spent figure below.
     expect(result.getAllByText('No spend cap')).toHaveLength(1);
     expect(result.getByText('$7.50 spent')).toBeTruthy();
   });
@@ -1536,8 +1397,7 @@ describe('hash-less per-hash record', () => {
     const result = await renderScreen(<KeyDetailScreen />);
     await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
     await fireEvent.press(result.getByText('Delete permanently'));
 
     await waitFor(() =>
@@ -1559,8 +1419,7 @@ describe('save payloads are per-field diffs', () => {
     givenApi({ updateApiKey: updated });
     await fireEvent.press(result.getByLabelText('Save changes'));
     await waitFor(() => expect(mockedOpenrouter.updateApiKey).toHaveBeenCalled());
-    const calls = (mockedOpenrouter.updateApiKey as jest.Mock).mock.calls;
-    return calls[calls.length - 1] as [string, Record<string, unknown>];
+    return lastSubmittedUpdate();
   }
 
   it('sends only the name for a rename', async () => {
@@ -1629,8 +1488,7 @@ describe('save in flight', () => {
       await fireEvent.changeText(result.getByLabelText('Name'), 'Renamed runner');
       await fireEvent.press(result.getByLabelText('Save changes'));
 
-      // Every control is inert while the write is in flight, so nothing can
-      // be edited and then silently clobbered by the success resync.
+      // Every control inert while the write is in flight.
       await waitFor(() =>
         expect(result.getByLabelText('Name').props.accessibilityState.disabled).toBe(true)
       );
@@ -1642,9 +1500,7 @@ describe('save in flight', () => {
       expect(
         result.getByRole('switch', { name: /Disabled/ }).props.accessibilityState.disabled
       ).toBe(true);
-      // The danger zone is inert too: confirming a delete mid-PATCH would
-      // let the late save resurrect the deleted cache entry. (The optimistic
-      // rename has already rewritten the record, hence the new name.)
+      // Danger zone inert too: a mid-PATCH delete would resurrect on save.
       expect(result.getByLabelText('Delete Renamed runner').props.accessibilityState.disabled).toBe(
         true
       );
@@ -1654,8 +1510,7 @@ describe('save in flight', () => {
       await fireEvent.press(result.getByLabelText('No limit'));
       expect(result.getByLabelText('Cap it').props.accessibilityState.selected).toBe(true);
 
-      // Back is held with a Saving announcement instead of the discard sheet:
-      // popping now would announce "Saved" over whatever screen is on top.
+      // Back held with a Saving announcement, not the discard sheet.
       await waitFor(() => expect(mockBeforeRemoveHandler).not.toBeNull());
       const preventDefault = jest.fn();
       mockBeforeRemoveHandler?.({ preventDefault, data: { action: { type: 'GO_BACK' } } });
@@ -1701,13 +1556,9 @@ describe('whitespace and cadence edges', () => {
 
   it('preserves a picker-inexpressible cadence on a rename, warns only when dropping it', async () => {
     const result = await renderKey({ limit_reset: 'yearly' });
-    // Untouched, the picker reads Never over the server's "yearly": the cap
-    // hint carries the cadence verbatim instead of the generic
-    // "does not refill automatically" caption (which would assert a policy
-    // the server never set), and the saving-strips-it warning stays off
-    // until the user actually touches Never.
-    // The cap hint is AT-hidden natively (the input's composed hint carries
-    // it), so hint queries include hidden elements.
+    // Untouched: the hint carries "yearly" verbatim (the generic caption
+    // would assert a policy never set); the warning waits for a touch.
+    // Hint queries include hidden elements (AT-hidden natively).
     expect(result.getByText(/reports this cap as resetting yearly/, { hidden: true })).toBeTruthy();
     expect(
       result.queryByText('The cap does not refill automatically.', { hidden: true })
@@ -1736,8 +1587,7 @@ describe('whitespace and cadence edges', () => {
         )
       ).toBeTruthy()
     );
-    // The verbatim cadence appears once (in the cap hint above), not again
-    // as the warning's first sentence.
+    // The cadence appears once (the hint), not again in the warning.
     expect(
       result.getAllByText(/reports this cap as resetting yearly/, { hidden: true })
     ).toHaveLength(1);
@@ -1768,9 +1618,7 @@ describe('whitespace and cadence edges', () => {
     await waitFor(() =>
       expect(result.getByText(/so saving will set it to no reset period/)).toBeTruthy()
     );
-    // Never alone is a change: both sides of the picker comparison map to
-    // 'never', so dirty must come from the wire diff — otherwise the
-    // announced consequence is uncommittable without an unrelated edit.
+    // Dirty must come from the wire diff: both picker sides map to 'never'.
     expect(result.getByLabelText('Save changes').props.accessibilityState.disabled).toBe(false);
 
     givenApi({ updateApiKey: { ...KEY, limit_reset: null } });
@@ -1806,11 +1654,7 @@ describe('whitespace and cadence edges', () => {
     await fireEvent.changeText(result.getByLabelText('Name'), 'My rename');
 
     givenApi({ fetchApiKeys: [{ ...KEY, limit: 30, limit_remaining: 22.5 }] });
-    const scroller = result.getByTestId('key-detail-screen');
-    const refreshControl = scroller.props.refreshControl as React.ReactElement<{
-      onRefresh: () => void;
-    }>;
-    refreshControl.props.onRefresh();
+    refreshControlOf(result).props.onRefresh();
 
     await waitFor(() => expect(result.getByLabelText('Cap amount (USD)').props.value).toBe('30'));
     expect(result.getByLabelText('Name').props.value).toBe('My rename');
@@ -1874,27 +1718,19 @@ describe('read authority: list settling beats a fast per-hash failure', () => {
     const result = await renderScreen(<KeyDetailScreen />);
     await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
 
-    // The key is deleted elsewhere: the refresh's per-hash read 404s while
-    // its earlier success is still retained in the cache.
+    // Deleted elsewhere: the refresh 404s over the retained success.
     (mockedOpenrouter.fetchApiKey as jest.Mock).mockRejectedValueOnce(
       new ApiError({ kind: 'not_found', message: 'No such key.' })
     );
-    const scroller = result.getByTestId('key-detail-screen');
-    const refreshControl = scroller.props.refreshControl as React.ReactElement<{
-      onRefresh: () => void;
-    }>;
-    refreshControl.props.onRefresh();
+    refreshControlOf(result).props.onRefresh();
 
     await waitFor(() => expect(result.getByText('Key not found')).toBeTruthy(), { timeout: 4000 });
     expect(result.queryByText('Edit')).toBeNull();
   });
 
   it('renders Key not found — not the retained ghost — when the list failed with no data and a refresh 404s', async () => {
-    // The nastier half of the ghost residual: the list never produced data
-    // (it errored), so `query.data` stays undefined while `isError` settles
-    // it. Keying the early-404 guard on data-presence alone ignored the
-    // per-hash 404 here and kept rendering the retained record as a live,
-    // editable form for a deleted key.
+    // List errored with no data: `data` stays undefined while settled, so
+    // the early-404 guard must not key on data presence alone.
     givenCredential('management');
     givenApi({ fetchApiKey: KEY });
     givenApiFailure(
@@ -1905,28 +1741,21 @@ describe('read authority: list settling beats a fast per-hash failure', () => {
     const result = await renderScreen(<KeyDetailScreen />);
     await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
 
-    // Deleted elsewhere: the refresh's per-hash read 404s (the list fails
-    // again too, still with no data).
+    // Deleted elsewhere: refresh 404s (list fails again, still no data).
     (mockedOpenrouter.fetchApiKey as jest.Mock).mockRejectedValueOnce(
       new ApiError({ kind: 'not_found', message: 'No such key.' })
     );
-    const scroller = result.getByTestId('key-detail-screen');
-    const refreshControl = scroller.props.refreshControl as React.ReactElement<{
-      onRefresh: () => void;
-    }>;
-    refreshControl.props.onRefresh();
+    refreshControlOf(result).props.onRefresh();
 
     await waitFor(() => expect(result.getByText('Key not found')).toBeTruthy(), { timeout: 4000 });
     expect(result.queryByText('Edit')).toBeNull();
   });
 });
 
-describe('error precedence when the reads fail (#22)', () => {
+describe('error precedence when the reads fail', () => {
   it('shows the per-hash server error — not Key not found — when the settled-empty list misses and the detail 500s, and retry re-reads both', async () => {
-    // A settled-empty list only proves the key is beyond the held page; the
-    // per-hash read is the authority on the key itself. Its non-404 failure
-    // is a failure to look, so the screen must say so (the server error),
-    // never "Key not found" — a verdict only a 404 can earn.
+    // A settled-empty list only proves beyond-page; the per-hash failure
+    // is a failed look, never a "not found" verdict (only a 404 earns that).
     givenCredential('management');
     givenApi({ fetchApiKeys: [] });
     givenApiFailure(
@@ -1942,9 +1771,7 @@ describe('error precedence when the reads fail (#22)', () => {
     expect(result.queryByText('Key not found')).toBeNull();
     expect(result.queryByText('Edit')).toBeNull();
 
-    // Neither read has answered: the retry latch goes through
-    // settleOrPaused with BOTH refetches, so one press re-asks the list and
-    // the per-hash route instead of betting on whichever failed last.
+    // Neither read answered: one press re-asks both reads.
     (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
     (mockedOpenrouter.fetchApiKey as jest.Mock).mockClear();
     givenApi({ fetchApiKeys: [], fetchApiKey: KEY });
@@ -1956,9 +1783,7 @@ describe('error precedence when the reads fail (#22)', () => {
   });
 
   it('prefers the per-hash failure over the list failure when both reads fail', async () => {
-    // The detail branch precedes the list-error branch: the per-hash read is
-    // the authority on this key, so its failure is the one the user sees
-    // (and retries) — the list error must not mask it.
+    // The per-hash read is the authority on this key: its failure wins.
     givenCredential('management');
     givenApiFailure(
       'fetchApiKeys',
@@ -1980,9 +1805,8 @@ describe('error precedence when the reads fail (#22)', () => {
   });
 
   it('shows the list error alone when the per-hash read cannot run, and retry re-reads through settleOrPaused', async () => {
-    // An implausible route hash never fires the per-hash read, so the list
-    // error is the only failure to show: a failed lookup must not be dressed
-    // up as the implausible-hash "Key not found" verdict below it either.
+    // Implausible hash: the per-hash read never ran, so only the list
+    // failure shows (never dressed as a not-found verdict).
     givenCredential('management');
     givenApi({ fetchApiKey: KEY });
     givenApiFailure(
@@ -1996,12 +1820,8 @@ describe('error precedence when the reads fail (#22)', () => {
     expect(mockedOpenrouter.fetchApiKey).not.toHaveBeenCalled();
     expect(result.queryByText('Key not found')).toBeNull();
 
-    // The shared retry latch re-reads through settleOrPaused. `refetch()`
-    // ignores `enabled:false`, so the per-hash task stays gated on the
-    // implausible hash here: only the list is re-read, and the recovered
-    // list (carrying the key under the route string) renders the form —
-    // a list-matched record needs no per-hash call, and '..' must never
-    // reach GET /keys/{encodeURIComponent(hash)} with the credential.
+    // Only the list re-reads: a list-matched record needs no per-hash
+    // call, and '..' must never reach GET /keys/{hash} with the credential.
     (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
     (mockedOpenrouter.fetchApiKey as jest.Mock).mockClear();
     givenApi({ fetchApiKeys: [{ ...KEY, hash: '..' }], fetchApiKey: KEY });
@@ -2018,8 +1838,7 @@ describe('connected-key cross-check', () => {
     const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: false });
     expect(result.queryByText('This looks like the key this app is connected with')).toBeNull();
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
     expect(
       result.queryByLabelText('I understand this may sign the app out if this is the connected key')
     ).toBeNull();
@@ -2033,14 +1852,10 @@ describe('credential swap clears confirmation state', () => {
   it('closes the delete sheet and its acknowledgement when the credential swaps', async () => {
     const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
-    await fireEvent.press(
-      result.getByLabelText('I understand this may sign the app out if this is the connected key')
-    );
+    await openDeleteSheet(result);
+    await acknowledgeSignOut(result);
 
-    // Foreground verify rejects the old credential; a different key connects
-    // (epoch bump) while the sheet state still lives in this component.
+    // Credential swaps (epoch bump) while the sheet state still lives here.
     await act(async () => {
       useCredentialStore.setState({
         epoch: 42,
@@ -2065,19 +1880,15 @@ describe('delete completion', () => {
   it('announces and signs out when the connected key is deleted', async () => {
     const spy = spyAnnounce();
     givenApi({ deleteApiKey: { deleted: true } });
-    // The post-delete probe: the stored credential now answers 401, proving
-    // the deleted key really was the connected one.
+    // Probe: the stored credential now answers 401 (really the connected key).
     givenApiFailure(
       'fetchKeyInfo',
       new ApiError({ kind: 'unauthorized', message: 'No such key.' })
     );
     const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
-    await fireEvent.press(
-      result.getByLabelText('I understand this may sign the app out if this is the connected key')
-    );
+    await openDeleteSheet(result);
+    await acknowledgeSignOut(result);
     await fireEvent.press(result.getByText('Delete permanently'));
 
     await waitFor(() => expect(spy).toHaveBeenCalledWith('Key deleted. You have been signed out.'));
@@ -2097,11 +1908,8 @@ describe('delete completion', () => {
     );
     const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
-    await fireEvent.press(
-      result.getByLabelText('I understand this may sign the app out if this is the connected key')
-    );
+    await openDeleteSheet(result);
+    await acknowledgeSignOut(result);
     await fireEvent.press(result.getByText('Delete permanently'));
     await waitFor(() =>
       expect(result.getByLabelText('Keep the key').props.accessibilityState.disabled).toBe(true)
@@ -2148,22 +1956,17 @@ describe('delete completion', () => {
       );
       const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
-      await fireEvent.press(result.getByText('Delete CI runner'));
-      await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
-      await fireEvent.press(
-        result.getByLabelText('I understand this may sign the app out if this is the connected key')
-      );
+      await openDeleteSheet(result);
+      await acknowledgeSignOut(result);
       await fireEvent.press(result.getByText('Delete permanently'));
 
-      // One combined announcement: a second say() in the same turn would
-      // clobber the signed-out fact before it is ever heard.
+      // One combined announcement: a second say() would clobber the first.
       const combined =
         'Key deleted. You have been signed out. The copied key could not be cleared from the clipboard.';
       await waitFor(() => expect(spy).toHaveBeenCalledWith(combined));
       expect(spy).not.toHaveBeenCalledWith('Key deleted. You have been signed out.');
       await waitFor(() => expect(routerMock.back).toHaveBeenCalled());
-      // The error is announced before the navigation it precedes, so it is
-      // not swallowed by leaving this screen.
+      // Announced before the navigation it precedes.
       const errorCall = spy.mock.calls.findIndex(([message]) => message === combined);
       expect(spy.mock.invocationCallOrder[errorCall]).toBeLessThan(
         (routerMock.back as jest.Mock).mock.invocationCallOrder[0] as number
@@ -2197,16 +2000,11 @@ describe('delete completion', () => {
       );
       const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
-      await fireEvent.press(result.getByText('Delete CI runner'));
-      await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
-      await fireEvent.press(
-        result.getByLabelText('I understand this may sign the app out if this is the connected key')
-      );
+      await openDeleteSheet(result);
+      await acknowledgeSignOut(result);
       await fireEvent.press(result.getByText('Delete permanently'));
 
-      // The dead credential is still stored and the just-deleted key is
-      // still on screen: the signed-out claim must never have been made,
-      // only the store error, and the screen stays put.
+      // Still stored and still on screen: only the store error, never signed-out.
       await waitFor(() => expect(spy).toHaveBeenCalledWith('The keychain could not be cleared.'));
       expect(spy).not.toHaveBeenCalledWith('Key deleted. You have been signed out.');
       expect(routerMock.back).not.toHaveBeenCalled();
@@ -2222,15 +2020,11 @@ describe('delete completion', () => {
       givenApi({ deleteApiKey: { deleted: true }, fetchKeyInfo: { label: CONNECTED_LABEL } });
       const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
-      await fireEvent.press(result.getByText('Delete CI runner'));
-      await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
-      await fireEvent.press(
-        result.getByLabelText('I understand this may sign the app out if this is the connected key')
-      );
+      await openDeleteSheet(result);
+      await acknowledgeSignOut(result);
       await fireEvent.press(result.getByText('Delete permanently'));
 
-      // The stored credential still answers GET /key, so it is a different
-      // key sharing the label: the session survives and says so.
+      // Credential still answers GET /key: a different same-label key.
       await waitFor(() =>
         expect(spy).toHaveBeenCalledWith(
           'Key deleted. This app is still connected with a different key that shares the same label.'
@@ -2250,8 +2044,7 @@ describe('delete completion', () => {
     const result = await renderKey();
     givenApiFailure('deleteApiKey', new ApiError({ kind: 'not_found', message: 'No such key.' }));
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
     await fireEvent.press(result.getByText('Delete permanently'));
 
     await waitFor(() => expect(spy).toHaveBeenCalledWith('Key deleted.'));
@@ -2261,7 +2054,7 @@ describe('delete completion', () => {
   });
 });
 
-describe('disabling the connected key warns before Save (#0)', () => {
+describe('disabling the connected key warns before Save', () => {
   it('shows the sign-out warning, adjusts the toggle detail, and never announces a plain Saved', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -2269,10 +2062,8 @@ describe('disabling the connected key warns before Save (#0)', () => {
     try {
       const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
 
-      // The toggle detail no longer claims a plain "Reversible." for the
-      // connected key — this app cannot re-enable it with the disabled
-      // secret. (The detail text is AT-hidden inside the row; the switch's
-      // accessible name carries label + detail, which is what is pinned.)
+      // No plain "Reversible." for the connected key (cannot re-enable it).
+      // The switch's accessible name carries label + detail.
       expect(
         result.queryByRole('switch', { name: /without deleting it\. Reversible\./ })
       ).toBeNull();
@@ -2282,14 +2073,11 @@ describe('disabling the connected key warns before Save (#0)', () => {
       await waitFor(() =>
         expect(result.getByText('Disabling this key may sign the app out')).toBeTruthy()
       );
-      // The toggle announcement scopes its recovery claim to the connected
-      // case: in the false-match case the connected credential in this same
-      // form could simply toggle back on.
+      // Scoped to the connected case (false-match could toggle back on).
       expect(spy).toHaveBeenCalledWith(
         'Warning: Disabling this key looks like it would sign the app out. If it is the connected key, this app cannot re-enable it — re-enabling then requires openrouter.ai or another management key.'
       );
-      // The Notice body sits inside its accessible group, so it is queried
-      // as a hidden element.
+      // Inside its accessible group: queried as hidden.
       expect(
         result.getByText(/this app cannot re-enable the key with the disabled secret/, {
           hidden: true,
@@ -2319,7 +2107,7 @@ describe('disabling the connected key warns before Save (#0)', () => {
   });
 });
 
-describe('form copy parity with create (#5/#6/#9)', () => {
+describe('form copy parity with create', () => {
   it('gives the Name field the create hint and placeholder, not its own label repeated', async () => {
     const result = await renderKey();
     const nameField = result.getByLabelText('Name');
@@ -2348,7 +2136,7 @@ describe('form copy parity with create (#5/#6/#9)', () => {
   });
 });
 
-describe('disabled notice on an expired key (#8)', () => {
+describe('disabled notice on an expired key', () => {
   it('does not promise re-enabling restores access when the key has also expired', async () => {
     const result = await renderKey({ disabled: true, expires_at: '2020-01-01T00:00:00.000Z' });
     expect(result.getByText(/Re-enabling it alone will not restore access/)).toBeTruthy();
@@ -2361,7 +2149,7 @@ describe('disabled notice on an expired key (#8)', () => {
   });
 });
 
-describe('key type fact tri-state (#10)', () => {
+describe('key type fact tri-state', () => {
   it('reads an unreported is_management_key as Not reported, never Inference key', async () => {
     const result = await renderKey({ is_management_key: null });
     expect(result.getByText('Not reported')).toBeTruthy();
@@ -2370,15 +2158,12 @@ describe('key type fact tri-state (#10)', () => {
   });
 });
 
-describe('delete sheet danger hierarchy (#7)', () => {
+describe('delete sheet danger hierarchy', () => {
   it('keeps one danger slab for the connected key and demotes clients-fail to a caption', async () => {
     const result = await renderKey({ label: CONNECTED_LABEL, is_management_key: true });
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
 
-    // The connected notice is the sheet's danger slab (the same title also
-    // sits on the screen behind the sheet); clients-fail is plain caption
-    // text now, not a second identical danger Notice.
+    // Connected notice is the danger slab; clients-fail is a plain caption.
     expect(result.queryByText('Every client using this key will start failing')).toBeNull();
     expect(
       result.getByText(/Every client using this key will start failing\. The key is invalid/)
@@ -2387,13 +2172,12 @@ describe('delete sheet danger hierarchy (#7)', () => {
 
   it('keeps the clients-fail danger notice when the key is not connected', async () => {
     const result = await renderKey();
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result);
     expect(result.getByText('Every client using this key will start failing')).toBeTruthy();
   });
 });
 
-describe('unsaved-changes announcement (#13)', () => {
+describe('unsaved-changes announcement', () => {
   it('announces Unsaved changes once on the clean-to-dirty edge, never per keystroke', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -2416,7 +2200,7 @@ describe('unsaved-changes announcement (#13)', () => {
   });
 });
 
-describe('beyond-page cold open never flashes the no-hash verdict (#11)', () => {
+describe('beyond-page cold open never flashes the no-hash verdict', () => {
   it('shows the skeleton — not “no hash to look up” — while the per-hash read is pending', async () => {
     let resolveDetail: (value: unknown) => void = () => {};
     givenCredential('management');
@@ -2430,10 +2214,8 @@ describe('beyond-page cold open never flashes the no-hash verdict (#11)', () => 
     setSearchParams({ hash: HASH });
     const result = await renderScreen(<KeyDetailScreen />);
 
-    // The list has settled empty and the (now-enabled) per-hash read is in
-    // flight: that is a skeleton, never the false "This screen has no hash"
-    // verdict the idle-commit fallthrough used to paint. Wait for the
-    // per-hash call itself so the resolver is armed before resolving.
+    // List settled empty, per-hash read in flight: skeleton, never the
+    // false no-hash verdict. Wait for the fetch itself before resolving.
     await waitFor(() => expect(mockedOpenrouter.fetchApiKey).toHaveBeenCalled());
     await waitFor(() => expect(result.queryAllByLabelText('Loading').length).toBeGreaterThan(0));
     expect(result.queryByText(/This screen has no hash to look up/)).toBeNull();
@@ -2443,11 +2225,6 @@ describe('beyond-page cold open never flashes the no-hash verdict (#11)', () => 
     await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
   });
 });
-
-/* ------------------------------------------------------------------ */
-/* Final-round pins: tri-state disabled, deferred below-fold mount,   */
-/* probe busy state, epoch/hash reset completeness, scoped waits.     */
-/* ------------------------------------------------------------------ */
 
 describe('unreported disabled state', () => {
   it('wears no green Active chip and keeps the uncapped serving claim conditional', async () => {
@@ -2486,8 +2263,7 @@ describe('below-the-fold sections defer past the push transition', () => {
       const result = await renderScreen(<KeyDetailScreen />);
       await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
 
-      // Strip + form mounted in the first commit; the below-fold sections
-      // (and the delete path living in the danger zone) have not.
+      // Strip + form mounted; below-fold sections have not.
       expect(result.queryByText('Usage by window')).toBeNull();
       expect(result.queryByText('Danger zone')).toBeNull();
       expect(result.queryByText('Delete CI runner')).toBeNull();
@@ -2524,20 +2300,13 @@ describe('post-delete probe busy state', () => {
           })
       );
 
-      await fireEvent.press(result.getByText('Delete CI runner'));
-      await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
-      await fireEvent.press(
-        result.getByLabelText('I understand this may sign the app out if this is the connected key')
-      );
+      await openDeleteSheet(result);
+      await acknowledgeSignOut(result);
       await fireEvent.press(result.getByText('Delete permanently'));
       await waitFor(() => expect(mockedOpenrouter.fetchKeyInfo).toHaveBeenCalled());
 
-      // The DELETE has settled but the probe is still out: the sheet stays
-      // open, Keep is disabled, Delete is busy, and the scrim is dead. The
-      // deleted key's form behind the sheet must not be live and editable.
-      // (Waited on the busy state: between the DELETE settling and the
-      // probe latch landing there is one commit where the button is
-      // momentarily neither pending-queried by label nor busy.)
+      // DELETE settled, probe still out: sheet open, Keep disabled,
+      // Delete busy, scrim dead. (Waited on busy: one commit lands neither.)
       await waitFor(() =>
         expect(result.getByLabelText('Delete permanently').props.accessibilityState.busy).toBe(true)
       );
@@ -2554,8 +2323,7 @@ describe('post-delete probe busy state', () => {
       await fireEvent.press(result.getByLabelText('Delete permanently'));
       expect(mockedOpenrouter.deleteApiKey).not.toHaveBeenCalled();
 
-      // The probe proves a same-label different key: session survives,
-      // sheet closes, we pop — exactly the previous completion path.
+      // Same-label different key: session survives, sheet closes, we pop.
       resolveProbe({ label: CONNECTED_LABEL });
       await waitFor(() =>
         expect(spy).toHaveBeenCalledWith(
@@ -2584,8 +2352,7 @@ describe('credential swap settles mutation and form state', () => {
     await fireEvent.press(result.getByLabelText('Save changes'));
     await waitFor(() => expect(mockedOpenrouter.updateApiKey).toHaveBeenCalled());
 
-    // Credential swaps while the save is in flight: its reset is deferred,
-    // not skipped — the settle below must still clear the error.
+    // Swap mid-save: the reset is deferred to settle, not skipped.
     await act(async () => {
       useCredentialStore.setState({
         epoch: 42,
@@ -2622,8 +2389,7 @@ describe('credential swap settles mutation and form state', () => {
       });
     });
 
-    // The reconnected record seeds the form afresh: no resurrected edits,
-    // no unsaved state, and no Saved banner from the previous session.
+    // No resurrected edits, unsaved state, or Saved banner.
     await waitFor(() => expect(result.getByLabelText('Name').props.value).toBe('CI runner'));
     expect(
       String(result.getByTestId('saved-confirmation', { hidden: true }).props.children ?? '')
@@ -2651,8 +2417,7 @@ describe('Retry-After scoping to the answering authority', () => {
 
     (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
     (mockedOpenrouter.fetchApiKey as jest.Mock).mockClear();
-    const refreshControl = result.getByTestId('key-detail-screen').props
-      .refreshControl as React.ReactElement<{ onRefresh: () => void; enabled?: boolean }>;
+    const refreshControl = refreshControlOf(result);
     // The pull control is not disabled by the non-authoritative list wait…
     expect(refreshControl.props.enabled).not.toBe(false);
     refreshControl.props.onRefresh();
@@ -2724,17 +2489,13 @@ describe('skeleton pull-to-refresh', () => {
 describe('in-place route-hash change', () => {
   it('closes the delete sheet and clears the acknowledgement for the new key', async () => {
     const otherHash = 'b'.repeat(64);
-    // Rendered manually (not via renderScreen/renderKey) so the SAME tree —
-    // same QueryClient, same component instance — can be rerendered with a
-    // changed route param: that in-place instance reuse is the production
-    // shape under test (navigate-in-place), which a fresh mount cannot model.
+    // Manual render so the same instance can rerender with a changed
+    // route param (in-place reuse a fresh mount cannot model).
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: 0 } },
     });
     registerHarnessQueryClient(client);
-    // A factory, not a reused element: rerendering the identical element
-    // object lets React bail out without re-rendering (and re-reading the
-    // route params) at all.
+    // Factory, not a reused element (identical rerender would bail out).
     const makeUi = () => (
       <SafeAreaProvider
         initialMetrics={{
@@ -2759,11 +2520,8 @@ describe('in-place route-hash change', () => {
     await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
     await waitFor(() => expect(result.getByText('Usage by window')).toBeTruthy());
 
-    await fireEvent.press(result.getByText('Delete CI runner'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
-    await fireEvent.press(
-      result.getByLabelText('I understand this may sign the app out if this is the connected key')
-    );
+    await openDeleteSheet(result);
+    await acknowledgeSignOut(result);
     expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
       false
     );
@@ -2783,8 +2541,7 @@ describe('in-place route-hash change', () => {
     // No resurrected sheet over the newly addressed key…
     expect(result.queryByText('Delete permanently')).toBeNull();
     // …and reopening its own delete sheet starts un-acknowledged.
-    await fireEvent.press(result.getByText('Delete Other key'));
-    await waitFor(() => expect(result.getByText('Delete permanently')).toBeTruthy());
+    await openDeleteSheet(result, 'Delete Other key');
     expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
       true
     );

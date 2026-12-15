@@ -1,19 +1,9 @@
 /**
- * The credential supersession token.
- *
- * One monotonic counter that every credential operation that probes the
- * network (`connect`/`verify`/`disconnect`/`hydrate` in
- * `state/credential.ts`) claims up front and re-checks on resumption: if a
- * newer claim has landed since, the operation is superseded and must refuse
- * to touch the store or the vault. This module is its home precisely so the
- * wipe (`clearAll.ts`, in this package) can claim it too: the wipe is a
- * credential mutation like any other, and an in-flight connect started
- * *before* the wipe must not pass its superseded checks after the wipe's
- * keychain clear, call `saveCredential`, and resurrect the key the user was
- * just told had been deleted. Housing the counter here — below both the
- * state layer and the wipe — keeps `lib/storage` free of a `state/` import
- * (and the cycle that would risk), while `vault.ts` re-exports it for the
- * modules that bundle credential primitives together.
+ * Credential supersession token: one monotonic counter claimed synchronously
+ * by every credential operation (and by the wipe) before any `await`, and
+ * re-checked on resumption. A newer claim means the operation is superseded
+ * and must not touch the store or the vault. Lives below `state/` and the
+ * wipe so `lib/storage` needs no `state/` import; `vault.ts` re-exports it.
  */
 let supersessionGeneration = 0;
 

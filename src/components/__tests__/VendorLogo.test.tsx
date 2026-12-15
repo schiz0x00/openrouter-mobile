@@ -1,17 +1,8 @@
 /**
- * VendorLogo's hoisting and recycling contracts (performance#6/#8,
- * design-system#15):
- *
- *   - a caller-supplied `icons` map is used WITHOUT subscribing to the
- *     provider-icons query (one map build per list, not per logo);
- *   - without the prop the subscribing fallback still serves the logo;
- *   - the image carries `recyclingKey={uri}` for cell reuse;
- *   - initials sit behind the image while it loads, and scale with `size`;
- *   - the tile chrome is the muted theme ground (`surfaceElevated`, or
- *     `surfaceSunken` in light theme where the elevated ground is white on
- *     a white card), but the glyph sits on a fixed white inner plate in
- *     both themes, so black-on-transparent marks (OpenAI, Anthropic)
- *     cannot vanish on the dark tile.
+ * VendorLogo contracts: a hoisted `icons` map never subscribes; the fallback
+ * subscribes; `recyclingKey` is the URI; initials sit behind the image while
+ * loading and scale with `size`; the glyph sits on a fixed white plate in
+ * both themes over a themed tile ground.
  */
 
 import { onlineManager } from '@tanstack/react-query';
@@ -27,18 +18,14 @@ import { themes } from '../../theme/tokens';
 import { renderScreen } from '../../testing/screen';
 import { VendorLogo } from '../VendorLogo';
 
-// The subscribing hooks are rigged to explode / stamp zero by default: a
-// logo handed an `icons` map must never call them. The fallback tests
-// re-arm them explicitly.
+// Rigged to throw by default: a logo handed `icons` must never call it.
 jest.mock('../../hooks/queries', () => ({
   useProviderIconsWithMeta: jest.fn(() => {
     throw new Error('VendorLogo subscribed despite a provided icons map');
   }),
 }));
 
-// Count candidate lookups so the memoised core's bail-out is observable:
-// a bailed re-render never reaches `vendorLogoCandidates`, a real one
-// calls it exactly once per render.
+// Counts candidate lookups so the core's bail-out is observable.
 jest.mock('../../lib/catalog/vendorLogos', () => {
   const actual = jest.requireActual('../../lib/catalog/vendorLogos') as Record<string, unknown>;
   return {
@@ -94,6 +81,29 @@ function anyImage(result: RenderResult) {
   return allHosts(result).find((node) => typeof node.props.recyclingKey === 'string');
 }
 
+function styleOf(result: RenderResult, pick: (style: Record<string, unknown>) => boolean) {
+  return allHosts(result)
+    .map((node) => flattenStyle(node.props.style))
+    .find(pick);
+}
+
+/** The tile chrome style for a `size`pt tile. */
+function tileStyle(result: RenderResult, size: number) {
+  return styleOf(
+    result,
+    (style) => style.width === size && style.height === size && style.borderRadius !== undefined
+  );
+}
+
+/** The white inner plate style (glyph box of a 48pt tile). */
+function plateStyle(result: RenderResult) {
+  return styleOf(
+    result,
+    (style) =>
+      style.backgroundColor === '#FFFFFF' && style.position === 'absolute' && style.width === 32
+  );
+}
+
 async function fireLoad(image: { props: Record<string, unknown> }): Promise<void> {
   await act(async () => {
     await fireEvent(image as never, 'load', {
@@ -110,11 +120,7 @@ async function fireError(image: { props: Record<string, unknown> }): Promise<voi
   });
 }
 
-/**
- * One logo whose vendor / focus / online signals a press can flip, so a test
- * can blur, recycle and reconnect the SAME mounted instance — `rerender` on
- * a `renderScreen` result would replace the provider stack above it.
- */
+// A logo whose vendor/focus/online a press can flip on the same instance.
 function LogoHarness({
   icons,
   vendorA,
@@ -165,8 +171,7 @@ afterEach(() => {
 
 describe('VendorLogo with a hoisted icons map', () => {
   it('never subscribes when `icons` is provided (performance#6)', async () => {
-    // The mocked hook throws if called, so a successful render with the
-    // initials shown is itself the proof; assert the call count too.
+    // The mocked hook throws if called; assert the call count too.
     const result = await renderScreen(<VendorLogo vendor="zzz-unknown" icons={{}} />);
 
     expect(mockedUseProviderIconsWithMeta).not.toHaveBeenCalled();
@@ -174,13 +179,8 @@ describe('VendorLogo with a hoisted icons map', () => {
   });
 
   it('resolves the mark from the provided map and stamps recyclingKey (performance#8)', async () => {
-    // `new-lab` exists ONLY in the supplied map: the static author table has
-    // no `newlab` entry, so a component that ignored `icons` and fell back
-    // to that table (or the throwing subscribing hook) could not produce
-    // this URL. The literal is pinned outright — computing the expectation
-    // via `vendorLogoCandidates` (the unit under test) would pass even if
-    // VendorLogo never consulted the map, because the static OpenAI entry
-    // resolves to the same OpenAI.svg.
+    // `new-lab` exists only in the supplied map, so this URL proves the
+    // map was consulted (pin the literal, not the unit under test).
     const result = await renderScreen(
       <VendorLogo vendor="new-lab" kind="provider" icons={{ newlab: '/images/icons/NewLab.svg' }} />
     );
@@ -199,22 +199,13 @@ describe('VendorLogo with a hoisted icons map', () => {
   it('shows initials behind the image while it loads, on the theme tile ground', async () => {
     const result = await renderScreen(<VendorLogo vendor="openai" size={48} icons={{}} />);
 
-    // Loading state: initials are in the tree behind the (not yet loaded) image.
+    // Initials sit behind the not-yet-loaded image.
     expect(result.getByText('O', { includeHiddenElements: true })).toBeTruthy();
-    expect(allHosts(result).some((node) => typeof node.props.recyclingKey === 'string')).toBe(true);
+    expect(anyImage(result)).toBeTruthy();
 
-    // The tile ground/border are the theme's tile pair — token-driven muted
-    // tile in either theme, not the old hardcoded pure-white TILE constant.
-    // The ground is theme-conditional: `surfaceElevated`, except in light
-    // theme where that is `#FFFFFF` on a white card (white-on-white, the
-    // container vanishes), so light tiles use `surfaceSunken`. The border
-    // is `borderStrong` in both. Matched against either theme so the
-    // assertion does not depend on the harness's default scheme.
-    const tile = allHosts(result)
-      .map((node) => flattenStyle(node.props.style))
-      .find(
-        (style) => style.width === 48 && style.height === 48 && style.borderRadius !== undefined
-      );
+    // Tile pair per theme: sunken ground in light, elevated in dark,
+    // `borderStrong` in both (matched against either theme).
+    const tile = tileStyle(result, 48);
     expect(tile).toBeTruthy();
     const pair = Object.values(themes).some(
       (theme) =>
@@ -223,32 +214,22 @@ describe('VendorLogo with a hoisted icons map', () => {
         tile?.borderColor === theme.colors.borderStrong
     );
     expect(pair).toBe(true);
-    // Regression pin for the white-on-white tile: in light theme the ground
-    // is the sunken token, never the plain white card surface it sits on.
+    // Light ground is never the white card surface.
     expect(tile?.backgroundColor).not.toBe(themes.light.colors.surface);
   });
 
   it('puts a fixed white plate behind the glyph in both themes, with dark-ink initials on it', async () => {
     const result = await renderScreen(<VendorLogo vendor="openai" size={48} icons={{}} />);
 
-    // The white inner plate is exactly the glyph box: 48 − 2·inset(8) = 32pt,
-    // centred inside the dark tile chrome, present behind the
-    // (transparent, black) mark. A plate wider than the glyph read as a
-    // dotted field of white squircles down a dark list.
-    const plate = allHosts(result)
-      .map((node) => flattenStyle(node.props.style))
-      .find(
-        (style) =>
-          style.backgroundColor === '#FFFFFF' && style.position === 'absolute' && style.width === 32
-      );
+    // The plate is exactly the glyph box: 48 - 2*inset(8) = 32pt.
+    const plate = plateStyle(result);
     expect(plate).toBeTruthy();
     expect(plate?.width).toBe(32);
     expect(plate?.height).toBe(32);
     expect(plate?.top).toBe(8);
     expect(plate?.left).toBe(8);
 
-    // Initials on the plate are set in the plate's fixed dark ink, readable
-    // on white in both themes (never the theme secondary tone).
+    // Initials use the plate's fixed dark ink.
     const initials = result.getByText('O', { includeHiddenElements: true });
     expect(flattenStyle(initials.props.style).color).toBe('#09090B');
   });
@@ -266,8 +247,7 @@ describe('VendorLogo with a hoisted icons map', () => {
   });
 
   it('derives initials from a fully non-ASCII vendor instead of ?', async () => {
-    // The shared `initialsForVendor` helper is Unicode-aware; the deleted
-    // local ASCII copy split a CJK name away to nothing and showed '?'.
+    // `initialsForVendor` is Unicode-aware (no '?' for CJK names).
     const result = await renderScreen(<VendorLogo vendor="中文实验室" icons={{}} />);
     expect(result.getByText('中', { includeHiddenElements: true })).toBeTruthy();
     expect(result.queryByText('?', { includeHiddenElements: true })).toBeNull();
@@ -288,11 +268,9 @@ describe('VendorLogo with a hoisted icons map', () => {
     const result = await renderScreen(<VendorLogo vendor="aion-labs" icons={{}} />);
     const initials = result.getByText('AL', { includeHiddenElements: true });
     const style = flattenStyle(initials.props.style);
-    // 700 matches the house Avatar: at caption weight a single letter in a
-    // 36pt tile was near-invisible (the only content on screen offline).
+    // Bold: a single letter at caption weight was near-invisible.
     expect(style.fontWeight).toBe('700');
-    // The size ladder already sizes type to the tile; system scaling at 2x
-    // would clip the monogram inside the overflow-hidden plate.
+    // System scaling at 2x would clip the monogram in the plate.
     expect(initials.props.allowFontScaling).toBe(false);
   });
 
@@ -303,53 +281,39 @@ describe('VendorLogo with a hoisted icons map', () => {
       return typeof transition === 'number' ? transition : transition?.duration;
     };
     const withDefault = await renderScreen(<VendorLogo vendor="openai" icons={{}} />);
-    const defaultImage = allHosts(withDefault).find(
-      (node) => typeof node.props.recyclingKey === 'string'
-    );
+    const defaultImage = anyImage(withDefault);
     expect(durationOf(defaultImage)).toBe(120);
 
     const inList = await renderScreen(<VendorLogo vendor="openai" icons={{}} transitionMs={0} />);
-    const listImage = allHosts(inList).find((node) => typeof node.props.recyclingKey === 'string');
+    const listImage = anyImage(inList);
     expect(durationOf(listImage)).toBe(0);
   });
 
   it('skips the initials beat on remount once the mark has loaded once', async () => {
-    // Map keys are normalised vendor spellings (`cachetestvendor`), as the
-    // live provider-icon build produces them.
+    // Map keys are normalised vendor spellings.
     const icons = { cachetestvendor: '/images/icons/CacheTestVendor.svg' };
     const first = await renderScreen(<VendorLogo vendor="cachetest-vendor" icons={icons} />);
     expect(first.getByText('CV', { includeHiddenElements: true })).toBeTruthy();
 
-    const image = allHosts(first).find((node) => typeof node.props.recyclingKey === 'string');
+    const image = anyImage(first);
     expect(image).toBeTruthy();
-    await act(async () => {
-      await fireEvent(image as never, 'load', {
-        nativeEvent: { source: { width: 24, height: 24 } },
-      });
-    });
+    await fireLoad(image as never);
     expect(first.queryByText('CV', { includeHiddenElements: true })).toBeNull();
     await first.unmount();
 
-    // Same icons identity, same URI: the cross-instance loaded set means the
-    // remounted tile shows the mark without replaying initials → onLoad.
+    // Same identity/URI: the loaded set skips the initials replay.
     const remounted = await renderScreen(<VendorLogo vendor="cachetest-vendor" icons={icons} />);
     expect(remounted.queryByText('CV', { includeHiddenElements: true })).toBeNull();
-    expect(allHosts(remounted).some((node) => typeof node.props.recyclingKey === 'string')).toBe(
-      true
-    );
+    expect(anyImage(remounted)).toBeTruthy();
   });
 
   it('drops the initials once the image loads', async () => {
     const result = await renderScreen(<VendorLogo vendor="openai" icons={{}} />);
     expect(result.getByText('O', { includeHiddenElements: true })).toBeTruthy();
 
-    const image = allHosts(result).find((node) => typeof node.props.recyclingKey === 'string');
+    const image = anyImage(result);
     expect(image).toBeTruthy();
-    await act(async () => {
-      await fireEvent(image as never, 'load', {
-        nativeEvent: { source: { width: 24, height: 24 } },
-      });
-    });
+    await fireLoad(image as never);
     expect(result.queryByText('O', { includeHiddenElements: true })).toBeNull();
   });
 });
@@ -363,9 +327,7 @@ describe('VendorLogo without a hoisted map', () => {
     }));
     const result = await renderScreen(<VendorLogo vendor="zzz-unknown" />);
 
-    // One subscription carries both the map and its success stamp, so the
-    // fallback's `retryKey` recovers on a successful refetch (pinned
-    // below) — and a hoisted-map logo never reaches it (pinned above).
+    // One subscription carries the map and its success stamp.
     expect(mockedUseProviderIconsWithMeta).toHaveBeenCalledTimes(1);
     expect(result.getByText('ZU', { includeHiddenElements: true })).toBeTruthy();
   });
@@ -380,11 +342,8 @@ describe('VendorLogo without a hoisted map', () => {
       error: null,
     }));
 
-    // The subscribing path: no `icons`, no `retryKey` from the caller —
-    // `VendorLogoSubscribed` must supply the stamp itself. Bumping it
-    // (a successful icons refetch returning the same URLs, so the map
-    // identity and candidate list are unchanged) re-enables the failed
-    // first candidate.
+    // No caller `retryKey`: the subscribing path supplies the stamp,
+    // and bumping it re-enables the failed first candidate.
     function SubscribedRetryHarness() {
       const [tick, setTick] = useState(0);
       return (
@@ -416,7 +375,7 @@ describe('VendorLogo without a hoisted map', () => {
   });
 });
 
-describe('VendorLogo tile hides initials from TalkBack (item 34)', () => {
+describe('VendorLogo tile hides initials from assistive tech', () => {
   it('marks the tile no-hide-descendants', async () => {
     const result = await renderScreen(<VendorLogo vendor="openai" icons={{}} />);
     const found = allHosts(result).some(
@@ -436,8 +395,7 @@ describe('VendorLogo tile hides initials from TalkBack (item 34)', () => {
       expect(tile?.props['aria-hidden']).toBe(true);
       const image = anyImage(result);
       expect(image?.props.accessible).toBe(false);
-      // (`alt=""` is also set in code, but the expo-image test double does
-      // not forward it to the host, so it cannot be pinned here.)
+      // (`alt=` cannot be pinned: the test double drops it.)
     } finally {
       Object.defineProperty(Platform, 'OS', { value: originalOS, configurable: true });
     }
@@ -446,15 +404,9 @@ describe('VendorLogo tile hides initials from TalkBack (item 34)', () => {
 
 describe('VendorLogo corner geometry (concentric plate)', () => {
   it('rounds the plate and the image at size/6 — tile radius minus inset', async () => {
-    // 48pt tile: radius 16, inset 8, so the concentric plate/image radius is
-    // 8 — not plateSize/3 (~10.7), which thinned the ring on the diagonals.
+    // 48pt tile: concentric plate/image radius is 8.
     const result = await renderScreen(<VendorLogo vendor="openai" size={48} icons={{}} />);
-    const plate = allHosts(result)
-      .map((node) => flattenStyle(node.props.style))
-      .find(
-        (style) =>
-          style.backgroundColor === '#FFFFFF' && style.position === 'absolute' && style.width === 32
-      );
+    const plate = plateStyle(result);
     expect(plate?.borderRadius).toBe(8);
     const image = anyImage(result);
     expect(image).toBeTruthy();
@@ -469,16 +421,14 @@ describe('VendorLogo focus gate and hoisted signals', () => {
     const result = await renderScreen(<LogoHarness icons={icons} vendorA="focuslatch-vendor" />);
     expect(imageWithKey(result, uri)).toBeTruthy();
 
-    // Blur BEFORE first load: no image is mounted (the gate's whole point),
-    // initials carry the tile.
+    // Blur before first load: no image, initials carry the tile.
     await act(async () => {
       await fireEvent(result.getByLabelText('flip-focus'), 'press');
     });
     expect(imageWithKey(result, uri)).toBeUndefined();
     expect(result.getByText('FV', { includeHiddenElements: true })).toBeTruthy();
 
-    // Focus again and let it load, then blur: the decoded mark stays mounted
-    // — blur/focus must not churn the native image view per tab switch.
+    // After load, blur keeps the decoded mark mounted.
     await act(async () => {
       await fireEvent(result.getByLabelText('flip-focus'), 'press');
     });
@@ -498,10 +448,8 @@ describe('VendorLogo focus gate and hoisted signals', () => {
     routerMock.useIsFocused = useIsFocusedSpy;
     const subscribeSpy = jest.spyOn(onlineManager, 'subscribe');
     try {
-      // Baseline: the harness's own QueryClientProvider subscribes to the
-      // online manager once per mount (reconnect refetch), so "no per-logo
-      // subscription" means the harness mount adds nothing beyond the count
-      // an empty screen mount already makes.
+      // Baseline: the harness itself subscribes once per mount, so
+      // per-logo means adding nothing beyond an empty screen's count.
       const baseline = await renderScreen(<RNText>baseline</RNText>);
       const baselineSubscriptions = subscribeSpy.mock.calls.length;
       await baseline.unmount();
@@ -521,9 +469,7 @@ describe('VendorLogo focus gate and hoisted signals', () => {
 });
 
 describe('VendorLogo candidate fallback chain', () => {
-  // Author-kind ordering: the static table candidate first, the live-list
-  // candidate second (vendorLogos.ts). `openai` is the table vendor with a
-  // list override, so both candidates exist and are pinned literally.
+  // Author ordering: static table first, live list second (pinned literally).
   const TABLE_URI = 'https://openrouter.ai/images/icons/OpenAI.svg';
   const LIST_URI = 'https://openrouter.ai/images/icons/ChainOpenAI.svg';
   const icons = { openai: '/images/icons/ChainOpenAI.svg' };
@@ -539,7 +485,7 @@ describe('VendorLogo candidate fallback chain', () => {
     expect(imageWithKey(result, LIST_URI)).toBeTruthy();
   });
 
-  it('keeps a failed URI blocked on a same-URIs refresh, but retries after the candidate list changes (#16)', async () => {
+  it('keeps a failed URI blocked on a same-URIs refresh, but retries after the candidate list changes', async () => {
     const REFRESHED_URI = 'https://openrouter.ai/images/icons/RefreshedOpenAI.svg';
     function RefreshHarness() {
       const [map, setMap] = useState<Record<string, string>>(icons);
@@ -565,17 +511,14 @@ describe('VendorLogo candidate fallback chain', () => {
     await fireError(imageWithKey(result, TABLE_URI) as never);
     expect(imageWithKey(result, LIST_URI)).toBeTruthy();
 
-    // A refreshed map object carrying the SAME URIs: the candidate list is
-    // unchanged, so the failed table URI stays blocked within this cycle.
+    // Same URIs: the failed URI stays blocked this cycle.
     await act(async () => {
       await fireEvent(result.getByLabelText('refresh-same'), 'press');
     });
     expect(imageWithKey(result, TABLE_URI)).toBeUndefined();
     expect(imageWithKey(result, LIST_URI)).toBeTruthy();
 
-    // A refreshed map with a NEW URI changes the candidate list: the failed
-    // set is keyed by that list, so loading re-enables from the first
-    // candidate instead of staying blocked until an offline → online flap.
+    // New URI: loading re-enables from the first candidate.
     await act(async () => {
       await fireEvent(result.getByLabelText('refresh-new'), 'press');
     });
@@ -607,8 +550,7 @@ describe('VendorLogo candidate fallback chain', () => {
       await act(async () => {
         onlineManager.setOnline(true);
       });
-      // The failure memory was cleared on reconnect: the first candidate is
-      // retried rather than the tile staying on the fallback (or initials).
+      // Reconnect cleared the failure memory: first candidate retried.
       expect(imageWithKey(result, tableUri)).toBeTruthy();
     } finally {
       onlineManager.setOnline(true);
@@ -623,17 +565,15 @@ describe('VendorLogo candidate fallback chain', () => {
     await fireLoad(imageWithKey(first, uri) as never);
     await first.unmount();
 
-    // A fresh instance skips the initials beat for the loaded mark…
+    // A fresh instance skips the initials beat for the loaded mark.
     const second = await renderScreen(<VendorLogo vendor="evictvendor" icons={evictIcons} />);
     expect(second.queryByText('E', { includeHiddenElements: true })).toBeNull();
-    // …until that mark errors there: the URI is evicted, the candidate fails,
-    // and initials return.
+    // Until that mark errors: evicted, candidate fails, initials return.
     await fireError(imageWithKey(second, uri) as never);
     expect(second.getByText('E', { includeHiddenElements: true })).toBeTruthy();
     await second.unmount();
 
-    // The next instance must NOT skip initials for a URI that errored — if
-    // eviction regressed, `LOADED_URIS` would still claim it loaded.
+    // The next instance must not skip initials for an errored URI.
     const third = await renderScreen(<VendorLogo vendor="evictvendor" icons={evictIcons} />);
     expect(third.getByText('E', { includeHiddenElements: true })).toBeTruthy();
   });
@@ -654,16 +594,14 @@ describe('VendorLogo loaded state across cell recycling', () => {
     await fireLoad(imageWithKey(result, appleUri) as never);
     expect(result.queryByText('AV', { includeHiddenElements: true })).toBeNull();
 
-    // Recycled to B (never loaded): B's initials must show behind B's image.
-    // A bare (unkeyed) loadedUri === appleUri would also pass the initials
-    // check for B — the keyed state is what rolls it over.
+    // Recycled to B: B's initials show behind B's image.
     await act(async () => {
       await fireEvent(result.getByLabelText('show-b'), 'press');
     });
     expect(result.getByText('BV', { includeHiddenElements: true })).toBeTruthy();
     expect(imageWithKey(result, bananaUri)).toBeTruthy();
 
-    // Back to A while its URI is still in the loaded set: no initials replay.
+    // Back to A (still loaded): no initials replay.
     await act(async () => {
       await fireEvent(result.getByLabelText('show-a'), 'press');
     });
@@ -672,8 +610,7 @@ describe('VendorLogo loaded state across cell recycling', () => {
   });
 
   it('restores A’s initials when its URI was evicted while the cell showed B', async () => {
-    // Two mounted instances of A: the under-test one (recycled below) and a
-    // bystander whose error evicts A's URI from the shared loaded set.
+    // Two A instances: the recycled one and a bystander that evicts A's URI.
     function TwoLogoHarness() {
       const [vendor, setVendor] = useState('apple-vendor');
       return (
@@ -697,16 +634,14 @@ describe('VendorLogo loaded state across cell recycling', () => {
     await fireLoad(appleImages()[0] as never);
     expect(result.queryAllByText('AV', { includeHiddenElements: true })).toHaveLength(0);
 
-    // Recycle the first instance to B, then evict A via the bystander.
+    // Recycle to B, then evict A via the bystander.
     await act(async () => {
       await fireEvent(result.getByLabelText('show-b'), 'press');
     });
     expect(appleImages()).toHaveLength(1);
     await fireError(appleImages()[0] as never);
 
-    // Back to A on the recycled instance: its keyed loaded state was rolled
-    // over at B and the URI is evicted, so initials show until it reloads —
-    // no blank plate.
+    // Back to A: rolled-over state + evicted URI, so initials show.
     await act(async () => {
       await fireEvent(result.getByLabelText('show-a'), 'press');
     });
@@ -714,8 +649,7 @@ describe('VendorLogo loaded state across cell recycling', () => {
     const reloaded = imageWithKey(result, appleUri);
     expect(reloaded).toBeTruthy();
     await fireLoad(reloaded as never);
-    // The recycled instance drops its initials on load (the bystander's
-    // failed tile keeps its own).
+    // The recycled instance drops initials on load.
     expect(result.getAllByText('AV', { includeHiddenElements: true })).toHaveLength(1);
   });
 });
@@ -725,10 +659,8 @@ describe('VendorLogo retryKey (successful icons refetch retries identical URLs)'
   const LIST_URI = 'https://openrouter.ai/images/icons/ChainOpenAI.svg';
 
   it('re-enables a failed URI when the retry stamp changes, not on a plain rerender', async () => {
-    // One stable icons-map identity for the whole test: the candidate list
-    // never changes, which is exactly the transient-failure case (captive
-    // portal, proxy 500) where a successful icons refetch returns the same
-    // URLs and only the refetch stamp (`dataUpdatedAt`) can say so.
+    // One stable map identity: only the `dataUpdatedAt` stamp can say
+    // a refetch succeeded with identical URLs.
     function RetryHarness() {
       const [icons] = useState<Record<string, string>>({
         openai: '/images/icons/ChainOpenAI.svg',
@@ -752,17 +684,14 @@ describe('VendorLogo retryKey (successful icons refetch retries identical URLs)'
     await fireError(imageWithKey(result, TABLE_URI) as never);
     expect(imageWithKey(result, LIST_URI)).toBeTruthy();
 
-    // A rerender with the SAME stamp: the failure stays blocked within the
-    // cycle, exactly as the unchanged-candidate-list case above pins.
+    // Same stamp: the failure stays blocked.
     await act(async () => {
       await fireEvent(result.getByLabelText('rerender-same'), 'press');
     });
     expect(imageWithKey(result, TABLE_URI)).toBeUndefined();
     expect(imageWithKey(result, LIST_URI)).toBeTruthy();
 
-    // The stamp moves (a successful provider-icons refetch): the identical
-    // first candidate is retried instead of staying blocked until an
-    // offline → online flap or relaunch.
+    // Stamp moved: the identical first candidate is retried.
     await act(async () => {
       await fireEvent(result.getByLabelText('bump-retry'), 'press');
     });
@@ -779,17 +708,13 @@ describe('VendorLogo cache clearing (Delete-all pairing)', () => {
     await fireLoad(imageWithKey(result, uri) as never);
     expect(result.queryByText('CV', { includeHiddenElements: true })).toBeNull();
 
-    // Blur after load: the loaded latch keeps the mark mounted (the focus
-    // gate contract above)…
+    // Blur after load: the latch keeps the mark mounted.
     await act(async () => {
       await fireEvent(result.getByLabelText('flip-focus'), 'press');
     });
     expect(imageWithKey(result, uri)).toBeTruthy();
 
-    // …until the wipe clears the caches. `clearVendorLogoCaches` empties
-    // the cross-instance loaded set AND bumps the epoch folded into the
-    // candidate key, so the mounted tile's next render drops its loaded
-    // latch: initials behind the re-loading image, no blank white plate.
+    // Until the wipe clears the caches (loaded set + epoch).
     await act(async () => {
       clearVendorLogoCaches();
     });
@@ -800,7 +725,7 @@ describe('VendorLogo cache clearing (Delete-all pairing)', () => {
     expect(imageWithKey(result, uri)).toBeTruthy();
     await result.unmount();
 
-    // And a fresh mount no longer skips the initials beat either.
+    // A fresh mount no longer skips initials either.
     const remounted = await renderScreen(
       <VendorLogo vendor="clearcache-vendor" icons={icons} focused online />
     );
@@ -808,9 +733,7 @@ describe('VendorLogo cache clearing (Delete-all pairing)', () => {
   });
 
   it('uses memory-only cache policy on web, memory-disk elsewhere', async () => {
-    // On web the disk tier is the browser HTTP cache, which the wipe's
-    // `clearDiskCache` cannot clear (it resolves false there); memory-only
-    // keeps every web-cached mark inside the cache the wipe does clear.
+    // Web disk tier is the browser HTTP cache (unclearable by the wipe).
     const originalOS = Platform.OS;
     Object.defineProperty(Platform, 'OS', { value: 'web', configurable: true });
     try {
@@ -860,17 +783,14 @@ describe('VendorLogoCore memo (epoch-aware bail-out)', () => {
     await fireLoad(imageWithKey(result, uri) as never);
     expect(result.queryByText('MV', { includeHiddenElements: true })).toBeNull();
 
-    // A parent re-render with identical logo props (a sibling poll, a
-    // metric switch) bails out of the core: no candidate lookup, no image
-    // element churn. The lookup count is the observable.
+    // Identical props bail out: no candidate lookup (the observable).
     const callsAfterLoad = mockedVendorLogoCandidates.mock.calls.length;
     await act(async () => {
       await fireEvent(result.getByLabelText('rerender-same'), 'press');
     });
     expect(mockedVendorLogoCandidates.mock.calls.length).toBe(callsAfterLoad);
 
-    // A focus flip is a changed prop, so the leaf — and only the leaf —
-    // re-renders through the memo.
+    // A focus flip is a changed prop: the leaf re-renders.
     await act(async () => {
       await fireEvent(result.getByLabelText('flip-focus'), 'press');
     });
@@ -879,11 +799,7 @@ describe('VendorLogoCore memo (epoch-aware bail-out)', () => {
       await fireEvent(result.getByLabelText('flip-focus'), 'press');
     });
 
-    // The epoch fold survives the memo: after a Delete-all clear, a
-    // same-props re-render must NOT bail — the loaded latch drops and the
-    // initials come back behind the re-loading image instead of a blank
-    // plate over a cleared cache. (A plain shallow memo would fail this:
-    // identical props, stale tile.)
+    // After a clear, identical props must NOT bail: the latch drops.
     const callsBeforeClear = mockedVendorLogoCandidates.mock.calls.length;
     await act(async () => {
       await fireEvent(result.getByLabelText('clear-cache'), 'press');
@@ -918,49 +834,30 @@ describe('VendorLogo tile ground per theme (light white-on-white)', () => {
     );
   }
 
-  const styleOf = (result: RenderResult, pick: (style: Record<string, unknown>) => boolean) =>
-    allHosts(result)
-      .map((node) => flattenStyle(node.props.style))
-      .find(pick);
-  const tileOf = (result: RenderResult) =>
-    styleOf(
-      result,
-      (style) => style.width === 48 && style.height === 48 && style.borderRadius !== undefined
-    );
-  const plateOf = (result: RenderResult) =>
-    styleOf(
-      result,
-      (style) =>
-        style.backgroundColor === '#FFFFFF' && style.position === 'absolute' && style.width === 32
-    );
-
   it('uses surfaceSunken in light theme and surfaceElevated in dark, white plate in both', async () => {
     const result = await renderScreen(<ThemeHarness />);
     try {
-      // Light: `surfaceElevated` is `#FFFFFF` — identical to the white card
-      // surface the tile sits on — so the ground must be `surfaceSunken`,
-      // or tile, plate and card are three stacked whites behind a hairline.
+      // Light: sunken ground (elevated is white-on-white there).
       await act(async () => {
         await fireEvent(result.getByLabelText('to-light'), 'press');
       });
       expect(result.getByText('light')).toBeTruthy();
-      expect(tileOf(result)?.backgroundColor).toBe(themes.light.colors.surfaceSunken);
-      expect(tileOf(result)?.backgroundColor).not.toBe(themes.light.colors.surface);
-      expect(tileOf(result)?.borderColor).toBe(themes.light.colors.borderStrong);
-      // The glyph plate is unchanged: fixed white in both themes.
-      expect(plateOf(result)?.backgroundColor).toBe('#FFFFFF');
+      expect(tileStyle(result, 48)?.backgroundColor).toBe(themes.light.colors.surfaceSunken);
+      expect(tileStyle(result, 48)?.backgroundColor).not.toBe(themes.light.colors.surface);
+      expect(tileStyle(result, 48)?.borderColor).toBe(themes.light.colors.borderStrong);
+      // Plate: fixed white in both themes.
+      expect(plateStyle(result)?.backgroundColor).toBe('#FFFFFF');
 
-      // Dark: the lifted elevated ground, as before.
+      // Dark: elevated ground.
       await act(async () => {
         await fireEvent(result.getByLabelText('to-dark'), 'press');
       });
       expect(result.getByText('dark')).toBeTruthy();
-      expect(tileOf(result)?.backgroundColor).toBe(themes.dark.colors.surfaceElevated);
-      expect(tileOf(result)?.borderColor).toBe(themes.dark.colors.borderStrong);
-      expect(plateOf(result)?.backgroundColor).toBe('#FFFFFF');
+      expect(tileStyle(result, 48)?.backgroundColor).toBe(themes.dark.colors.surfaceElevated);
+      expect(tileStyle(result, 48)?.borderColor).toBe(themes.dark.colors.borderStrong);
+      expect(plateStyle(result)?.backgroundColor).toBe('#FFFFFF');
     } finally {
-      // Restore the default preference so the flip cannot leak into a later
-      // test in this file.
+      // Restore the default preference for later tests.
       await act(async () => {
         await fireEvent(result.getByLabelText('to-system'), 'press');
       });

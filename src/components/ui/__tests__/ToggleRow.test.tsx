@@ -1,11 +1,6 @@
-/**
- * ToggleRow contracts (W1-5):
- *   - One screen-reader stop: role switch, checked state, label+detail merged
- *     into a single announcement; visible texts hidden from AT.
- *   - Whole-row target at minHeight 44.
- *   - haptics.selection() inside the primitive, only on an actual toggle.
- *   - Danger tone paints the on-track danger; disabled inks from tokens.
- */
+/* ToggleRow contracts: one switch stop (role/state, merged announcement,
+ * visible texts hidden from AT), 44pt whole-row target, haptic only on an
+ * actual toggle, danger tone and disabled inks from tokens. */
 
 import { fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
@@ -33,12 +28,9 @@ function flatten(
   return (StyleSheet.flatten(resolved as never) ?? {}) as Record<string, unknown>;
 }
 
-/**
- * Flatten the composite `Pressable`'s style callback for `host` at a given
- * press/hover state (the `Button.test.tsx` pattern): RNTL's host style
- * arrives pre-resolved at idle, so walk the fiber chain to the nearest
- * `Pressable` fiber carrying the function style and invoke it directly.
- */
+/* RNTL's host style arrives pre-resolved at idle, so walk the fiber chain
+ * to the nearest `Pressable` fiber carrying the function style and invoke it
+ * at the given state. */
 function flatPressableStyle(
   host: unknown,
   state: { pressed: boolean; hovered?: boolean; focused?: boolean }
@@ -61,6 +53,26 @@ function flatPressableStyle(
     fiber = fiber.return ?? undefined;
   }
   throw new Error('no Pressable fiber found for host');
+}
+
+function walkTree(
+  node: unknown,
+  visit: (node: { props?: { style?: unknown }; children?: unknown[] }) => void
+): void {
+  if (!node || typeof node !== 'object') return;
+  const current = node as { props?: { style?: unknown }; children?: unknown[] };
+  visit(current);
+  (Array.isArray(current.children) ? current.children : []).forEach((c) => walkTree(c, visit));
+}
+
+/** The switch track's flattened style (the 46×28 hidden-descendants View). */
+function trackStyleOf(root: unknown): Record<string, unknown> | null {
+  let found: Record<string, unknown> | null = null;
+  walkTree(root, (node) => {
+    const style = flatten(node as never);
+    if (style.width === 46 && style.height === 28) found = style;
+  });
+  return found;
 }
 
 const eitherDanger = [themes.light.colors.danger, themes.dark.colors.danger];
@@ -88,9 +100,8 @@ describe('ToggleRow', () => {
   });
 
   it('uses a caller-supplied accessibilityLabel instead of the merged label and detail', async () => {
-    // Guardrails' ZDR rows: the visible label is a bare provider name under one
-    // shared heading, so the announcement needs the context the row does not
-    // show — without repeating it as a visible caption on every row.
+    // Guardrails' ZDR rows: bare provider names under one heading, so the
+    // announcement needs context the row does not show.
     await renderInTheme(
       <ToggleRow
         label="OpenAI"
@@ -103,8 +114,7 @@ describe('ToggleRow', () => {
     );
     const row = screen.getByRole('switch');
     expect(row.props.accessibilityLabel).toBe('Zero data retention for OpenAI where supported');
-    // The visible texts are unchanged by the override (they are hidden from
-    // AT by design, hence the include-hidden query).
+    // Visible texts unchanged by the override (hidden from AT by design).
     expect(screen.getByText('OpenAI', { includeHiddenElements: true })).toBeTruthy();
     expect(
       screen.getByText('visible detail stays visible', { includeHiddenElements: true })
@@ -115,8 +125,7 @@ describe('ToggleRow', () => {
     await renderInTheme(
       <ToggleRow label="Unlisted" detail="detail text" value={false} onToggle={jest.fn()} />
     );
-    // The texts are hidden from AT queries by design, so reach the wrapper
-    // structurally: it is the switch row's first child.
+    // Hidden from AT by design; reach the wrapper structurally (first child).
     const row = screen.getByRole('switch');
     const wrapper = row.children[0] as unknown as { props: Record<string, unknown> };
     expect(wrapper.props.accessibilityElementsHidden).toBe(true);
@@ -146,11 +155,9 @@ describe('ToggleRow', () => {
   });
 
   it('presses to surfacePressedSunken inset, in a RowGroup, and on a sunken surface', async () => {
-    // `surfacePressed` (#EFEFF2) on a light `surface`/`surfaceSunken`
-    // ground is ~1.1:1 — an invisible press. Inset rows, RowGroup rows
-    // (which carry no `inset` prop — key detail) and sunken-surface rows
-    // must take the further-stepped `surfacePressedSunken`; a plain row
-    // on the page ground keeps `surfacePressed`.
+    // `surfacePressed` on a light sunken ground is ~1.1:1 (invisible), so
+    // inset, RowGroup and sunken-surface rows take `surfacePressedSunken`;
+    // a plain row on the page ground keeps `surfacePressed`.
     await renderInTheme(
       <>
         <ToggleRow label="Plain" value={false} onToggle={jest.fn()} testID="plain-toggle" />
@@ -176,8 +183,7 @@ describe('ToggleRow', () => {
       expect(eitherPressedSunken).toContain(
         flatPressableStyle(screen.getByTestId(id), pressed).backgroundColor
       );
-      // Hover shares the one pressed-fill expression, so it takes the
-      // same stronger token in these contexts.
+      // Hover shares the pressed-fill expression.
       expect(eitherPressedSunken).toContain(
         flatPressableStyle(screen.getByTestId(id), { pressed: false, hovered: true })
           .backgroundColor
@@ -190,13 +196,9 @@ describe('ToggleRow', () => {
   });
 
   it('insets the web focus outline (outlineOffset -2) so a RowGroup card cannot clip it', async () => {
-    // `RowGroup`'s inner surface is `overflow: 'hidden'` (GroupedList.tsx),
-    // which clips pressed fills to the card radius. A default outside
-    // outline on a full-width row inside that surface loses its side bars
-    // entirely and its outer bar on the first/last rows — a degraded
-    // two-bars ring for web keyboard users. `ListRow` fixed this exact bug
-    // with `outlineOffset: -2`; the switch row must match it (mirrors the
-    // ListRow pin in Controls.test.tsx).
+    // A RowGroup card clips at its bounds (`overflow: 'hidden'`), so an
+    // outside outline on a full-width row loses its side bars; the inset
+    // outline (ListRow precedent) stays whole.
     await renderInTheme(
       <RowGroup>
         <ToggleRow label="Grouped" value={false} onToggle={jest.fn()} testID="grouped-toggle" />
@@ -243,19 +245,7 @@ describe('ToggleRow', () => {
     await renderInTheme(
       <ToggleRow label="Disable key" tone="danger" value onToggle={jest.fn()} testID="toggle" />
     );
-    const row = screen.getByTestId('toggle');
-    // Find the track: the hidden-descendants View carrying the 46pt width.
-    const stack: { props: { style?: unknown }; children?: unknown[] }[] = [row as never];
-    let trackStyle: Record<string, unknown> | null = null;
-    while (stack.length > 0) {
-      const node = stack.pop() as { props: { style?: unknown }; children?: unknown[] };
-      if (!node || typeof node !== 'object' || !node.props) continue;
-      const style = flatten(node);
-      if (style.width === 46 && style.height === 28) trackStyle = style;
-      (node.children ?? []).forEach((c) =>
-        stack.push(c as { props: { style?: unknown }; children?: unknown[] })
-      );
-    }
+    const trackStyle = trackStyleOf(screen.getByTestId('toggle'));
     expect(trackStyle).not.toBeNull();
     expect(eitherDanger).toContain(trackStyle?.backgroundColor);
     expect(eitherDanger).not.toContain(eitherAccent[0]);
@@ -264,17 +254,12 @@ describe('ToggleRow', () => {
   /** The thumb's translateX in the rendered tree (seeded at the switch state). */
   function thumbTranslateX(root: unknown): number | null {
     let found: number | null = null;
-    const walk = (node: unknown): void => {
-      if (!node || typeof node !== 'object') return;
-      const current = node as { props?: { style?: unknown }; children?: unknown[] };
-      const style = flatten(current as never);
-      const transform = style.transform as { translateX?: number }[] | undefined;
+    walkTree(root, (node) => {
+      const transform = flatten(node as never).transform as { translateX?: number }[] | undefined;
       transform?.forEach((entry) => {
         if (typeof entry.translateX === 'number') found = entry.translateX;
       });
-      (Array.isArray(current.children) ? current.children : []).forEach(walk);
-    };
-    walk(root);
+    });
     return found;
   }
 
@@ -302,8 +287,7 @@ describe('ToggleRow', () => {
       const rtl = await renderInTheme(
         <ToggleRow label="Flag" value onToggle={jest.fn()} testID="toggle" />
       );
-      // In RTL the thumb rests at the right and travels left; an unsigned
-      // positive travel would push it outside the track.
+      // RTL: thumb rests at the right and travels left.
       expect(thumbTranslateX(rtl.root)).toBe(-expectedTravel);
     } finally {
       I18nManager.isRTL = original;
@@ -312,52 +296,23 @@ describe('ToggleRow', () => {
 
   it('paints the track border at the theme hairline, not a fixed 0.5 literal', async () => {
     await renderInTheme(<ToggleRow label="Flag" value={false} onToggle={jest.fn()} />);
-    const row = screen.getByRole('switch');
-    const stack: { props: { style?: unknown }; children?: unknown[] }[] = [row as never];
-    let trackStyle: Record<string, unknown> | null = null;
-    while (stack.length > 0) {
-      const node = stack.pop() as { props: { style?: unknown }; children?: unknown[] };
-      if (!node || typeof node !== 'object' || !node.props) continue;
-      const style = flatten(node);
-      if (style.width === 46 && style.height === 28) trackStyle = style;
-      (node.children ?? []).forEach((c) =>
-        stack.push(c as { props: { style?: unknown }; children?: unknown[] })
-      );
-    }
+    const trackStyle = trackStyleOf(screen.getByRole('switch'));
     expect(trackStyle).not.toBeNull();
     const eitherHairline = [themes.light.hairline, themes.dark.hairline];
     expect(eitherHairline).toContain(trackStyle?.borderWidth);
   });
 
   it('centres the thumb vertically in the track', async () => {
-    // Track is 46×28 with a 22dp thumb and horizontal padding only; with
-    // `justifyContent: 'flex-start'` the thumb sat at y=0..22 touching the
-    // top border (6dp below) instead of centred (~3dp each side).
     await renderInTheme(<ToggleRow label="Flag" value={false} onToggle={jest.fn()} />);
-    const row = screen.getByRole('switch');
-    const stack: { props: { style?: unknown }; children?: unknown[] }[] = [row as never];
-    let trackStyle: Record<string, unknown> | null = null;
-    while (stack.length > 0) {
-      const node = stack.pop() as { props: { style?: unknown }; children?: unknown[] };
-      if (!node || typeof node !== 'object' || !node.props) continue;
-      const style = flatten(node);
-      if (style.width === 46 && style.height === 28) trackStyle = style;
-      (node.children ?? []).forEach((c) =>
-        stack.push(c as { props: { style?: unknown }; children?: unknown[] })
-      );
-    }
+    const trackStyle = trackStyleOf(screen.getByRole('switch'));
     expect(trackStyle).not.toBeNull();
     expect(trackStyle?.justifyContent).toBe('center');
     // Horizontal travel derivation is unchanged by the vertical centring.
     expect(trackStyle?.paddingHorizontal).toBe(2);
   });
 
-  /**
-   * Counts `withTiming` calls through the Reanimated mock (the codebase's
-   * chart-test pattern): the imported binding resolves through the module
-   * object under Jest's CommonJS interop, so swapping the export counts
-   * calls without changing behaviour. Restored in `finally` by the caller.
-   */
+  /** Counts `withTiming` calls via the Reanimated mock's module object;
+   * the caller restores it in `finally`. */
   function countTiming() {
     const mock = jest.requireMock('react-native-reanimated') as {
       withTiming: (...args: unknown[]) => unknown;
@@ -384,9 +339,8 @@ describe('ToggleRow', () => {
       const { rerender } = await renderInTheme(
         <ToggleRow label="Flag" value onToggle={jest.fn()} />
       );
-      // Mount seeds the shared value at the current state: animating to that
-      // same target is a full-duration no-op per instance (and per recycled
-      // row in a list), so it must never be scheduled.
+      // Mount seeds at the current state; animating to it is a no-op and
+      // must never be scheduled.
       expect(timingSpy).not.toHaveBeenCalled();
 
       await rerender(tree(true));
@@ -407,14 +361,10 @@ describe('ToggleRow', () => {
       await renderInTheme(
         <ToggleRow label="Unlisted" detail="detail text" value onToggle={jest.fn()} />
       );
-      // react-native-web forwards neither `accessibilityState` nor
-      // `accessibilityElementsHidden` to the DOM, so without the web-only
-      // mirrors the shipped switch is stateless and its label leaks into
-      // the accessibility tree as separate stops. The mirrors ride the
-      // same platform spread as the Space handler below: the native test
-      // renderer drops hyphenated props from host nodes (RNW forwards
-      // them), so here we pin the spread's observable host effect — the
-      // handler reaches the switch host on web and is absent on native.
+      // RNW drops `accessibilityState`/`accessibilityElementsHidden`, so
+      // the web-only mirrors carry state and hidden texts. The native test
+      // renderer drops hyphenated props, so pin the spread's observable
+      // effect: the handler reaches the switch host on web, absent native.
       const row = screen.getByRole('switch');
       expect(typeof row.props.onKeyDown).toBe('function');
     } finally {
@@ -432,18 +382,17 @@ describe('ToggleRow', () => {
       const keyDown = (key: string, repeat = false) =>
         fireEvent(row as never, 'onKeyDown', { key, repeat, preventDefault: jest.fn() });
 
-      // RNW's PressResponder treats Space as activation only for native
-      // buttons / role=button, so a role=switch div needs its own handler.
+      // RNW treats Space as activation only for native buttons/role=button,
+      // so role=switch needs its own handler.
       await keyDown(' ');
       expect(onToggle).toHaveBeenCalledTimes(1);
       expect(onToggle).toHaveBeenCalledWith(true);
 
-      // Held-key repeats must not toggle back and forth.
+      // Held-key repeats must not toggle.
       await keyDown(' ', true);
       expect(onToggle).toHaveBeenCalledTimes(1);
 
-      // Enter already activates via the PressResponder; handling it here
-      // too would double-toggle.
+      // Enter already activates via PressResponder; handling it would double-fire.
       await keyDown('Enter');
       expect(onToggle).toHaveBeenCalledTimes(1);
     } finally {

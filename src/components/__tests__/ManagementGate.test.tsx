@@ -1,23 +1,7 @@
 /**
- * §6.9's Management-key gate, wired.
- *
- * The two destinations are the whole reason this component exists: `create` is
- * an external page on openrouter.ai and `paste` is this app's key entry, and
- * the gate shipped for a while with the *second* handler on three screens
- * doing the *first* action's job — a copy-paste that reads as correct in the
- * source. These assertions are what stop that from coming back, and they pin
- * the wired gate itself — it is the only implementation of this surface now
- * (there is no separate unwired gate primitive underneath it whose two
- * callbacks could be asserted instead), so a swapped handler fails here
- * directly.
- *
- * The composition assertions pin the `NoKeyState` re-implementation: the
- * gate is the shared left-aligned bordered card (capability title as the one
- * header, capability body as the copy), ONE primary row holding the
- * Create-or-Paste pair, and the docs link as the single secondary. The
- * combined form (a capability *list*, for a credential missing more than
- * one) keeps that shape: every listed title/body in the one card, still
- * one docs link and one Create/Paste row.
+ * ManagementGate wiring: Create opens openrouter.ai externally, Paste
+ * pushes `/connect`, the docs link opens externally — each exactly as
+ * labelled, in both single and combined (capability list) forms.
  */
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
@@ -54,14 +38,7 @@ interface FakeWindowFrame {
 
 /**
  * Capture the `Dimensions` change handlers the shared font-scale store
- * (`useDisplayFontScale`) registers, so a test can emit a font-scale change
- * the way the OS would. The gate no longer reads `fontScale` live from
- * `Dimensions.get` on every render (that *was* its `useWindowDimensions`
- * subscription): the shared store re-syncs from `Dimensions.get` only when
- * its first listener installs, and after that only change events move it —
- * so mocking `Dimensions.get` alone no longer drives the threshold, and
- * these tests emit instead (`models.test.tsx`'s large-type test is the
- * precedent).
+ * registers, so a test can emit a font-scale change the way the OS would.
  */
 function captureDimensionChanges() {
   const handlers: ((event: { window: FakeWindowFrame; screen: FakeWindowFrame }) => void)[] = [];
@@ -78,6 +55,46 @@ function captureDimensionChanges() {
     });
   };
   return { spy, emit };
+}
+
+function spyOnWindow(width: number, fontScale: number) {
+  return jest
+    .spyOn(Dimensions, 'get')
+    .mockImplementation(() => ({ width, height: 800, scale: 2, fontScale }) as never);
+}
+
+function actionsStyle(): Record<string, unknown> {
+  return StyleSheet.flatten(
+    screen.getByTestId('management-gate-primary-actions').props.style as never
+  ) as unknown as Record<string, unknown>;
+}
+
+async function fireLayout(width: number) {
+  await fireEvent(screen.getByTestId('management-gate-primary-actions'), 'layout', {
+    nativeEvent: { layout: { width, height: 36, x: 0, y: 0 } },
+  });
+}
+
+function walkNodes(root: unknown, visit: (node: { props?: Record<string, unknown> }) => void) {
+  if (!root || typeof root !== 'object') return;
+  visit(root as { props?: Record<string, unknown> });
+  const children = (root as { children?: unknown[] }).children;
+  if (Array.isArray(children)) children.forEach((child) => walkNodes(child, visit));
+}
+
+function collectTexts(root: unknown): string[] {
+  const texts: string[] = [];
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    const children = (node as { children?: unknown[] }).children;
+    if (!Array.isArray(children)) return;
+    for (const child of children) {
+      if (typeof child === 'string') texts.push(child);
+      else walk(child);
+    }
+  };
+  walk(root);
+  return texts;
 }
 
 describe('ManagementGate', () => {
@@ -155,9 +172,7 @@ describe('ManagementGate', () => {
   it('gives both primary actions — and the docs link — an accessibility hint', async () => {
     await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
 
-    // The pair advertises its destinations symmetrically: Create said where
-    // it goes while Paste (and the docs link) said nothing, so a screen
-    // reader user heard two labels with no consequence attached to either.
+    // Both actions and the docs link advertise their destination.
     expect(
       screen.getByRole('button', { name: MANAGEMENT_REQUIRED_STATE.actions.createManagementKey })
         .props.accessibilityHint
@@ -176,9 +191,7 @@ describe('ManagementGate', () => {
       tier: 'regular',
     });
 
-    // Still a header (rotor navigation finds every missing capability), but
-    // at `bodyStrong`, not the card headline's own `headline` step — two
-    // competing screen titles in one card flattened the hierarchy.
+    // Still a header, but at `bodyStrong`, not `headline`.
     const secondTitle = screen.getByText(MANAGEMENT_REQUIRED_COPY['analytics.query'].title);
     expect(secondTitle.props.accessibilityRole).toBe('header');
     const flat = StyleSheet.flatten(secondTitle.props.style as never) as Record<string, unknown>;
@@ -202,20 +215,9 @@ describe('ManagementGate', () => {
   });
 
   it('re-arms Paste after blur→refocus, so returning from /connect can push again', async () => {
-    // The guard's reset rides `useFocusEffect`: if refocus stopped
-    // re-arming `connectPushedRef`, Paste would become a permanent silent
-    // no-op after first use with the gate still mounted beneath /connect.
-    // The double-tap test above never leaves the focus session, so it
-    // cannot catch that. Model the real round trip: press (pushes), press
-    // again (still one push), blur under the pushed /connect, refocus,
-    // press again (a second push — a fresh intent).
-    //
-    // The stub has no focus subscription (see `src/testing/routerFocus`),
-    // so each flip is paired with a rerender; a fresh `style` identity
-    // defeats the gate's memo (its comparator compares `style` by
-    // identity) so the inner `useFocusEffect` re-reads the focus value.
-    // Plain `render` + `ThemeProvider` suffices: the gate reads no
-    // credential store, query client or safe area.
+    // Real round trip: press (pushes), press (still one), blur, refocus,
+    // press (a second push). Each flip pairs with a rerender carrying a
+    // fresh `style` identity to defeat the memo.
     const gate = (marginTop: number) => (
       <ThemeProvider>
         <ManagementGate capability="analytics.query" style={{ marginTop }} />
@@ -251,9 +253,7 @@ describe('ManagementGate', () => {
 
     await fireEvent.press(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey));
 
-    // The title names the page, not the browser: on web a blocked popup
-    // resolves `false` while the browser is already open (the app runs in
-    // it), so "your browser" misdiagnosed the failure.
+    // Title names the page, not the browser (the web popup case).
     await waitFor(() => expect(screen.getByText("Couldn't open that page")).toBeTruthy());
     expect(screen.queryByText("Couldn't open your browser")).toBeNull();
     expect(screen.getByText('Go to openrouter.ai/settings/management-keys yourself.')).toBeTruthy();
@@ -261,9 +261,7 @@ describe('ManagementGate', () => {
   });
 
   it('treats a resolved-false open (blocked web popup) as a failure too', async () => {
-    // RNWeb's `window.open` resolves `false` when the popup is blocked
-    // rather than rejecting — a rejection-only handler reads that as success
-    // and the tap still does nothing.
+    // A blocked web popup resolves false rather than rejecting.
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(false as never);
     await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
 
@@ -285,10 +283,7 @@ describe('ManagementGate', () => {
     await fireEvent.press(screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey));
 
     await waitFor(() => expect(openURL).toHaveBeenCalled());
-    // Wait for the flight to settle (Create leaves its loading state) so
-    // the absence assertions below run *after* the outcome is applied —
-    // checked mid-flight, a regression that set the failure on success
-    // would not have rendered yet and would still pass.
+    // Wait for the flight to settle so absence asserts run after the outcome.
     await waitFor(() =>
       expect(
         screen.getByRole('button', {
@@ -296,9 +291,7 @@ describe('ManagementGate', () => {
         }).props.accessibilityState
       ).toMatchObject({ disabled: false, busy: false })
     );
-    // Assert on the shipped title/body (the failure tests above pin their
-    // presence); asserting only the retired "your browser" title could
-    // never fail if a spurious failure Notice appeared on success.
+    // Assert on the shipped title/body, not only the retired one.
     expect(screen.queryByText("Couldn't open that page")).toBeNull();
     expect(screen.queryByText('Go to openrouter.ai/settings/management-keys yourself.')).toBeNull();
     expect(screen.queryByText("Couldn't open your browser")).toBeNull();
@@ -306,11 +299,7 @@ describe('ManagementGate', () => {
   });
 
   it('announces a failed external open on native, where the Notice alert role is inert', async () => {
-    // The Notice mounting with this failure present never speaks on native
-    // (alert is inert there and its mount text is the seeded baseline), so
-    // without the gate's own announce a VoiceOver/TalkBack user hears the
-    // activation and then silence. Exactly one announcement, naming the
-    // address — the Notice's own change-announce must not add a second.
+    // A freshly mounted Notice never speaks on native: exactly one announce.
     const openURL = jest.spyOn(Linking, 'openURL').mockRejectedValue(new Error('no handler'));
     const announceSpy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -356,11 +345,7 @@ describe('ManagementGate', () => {
   });
 
   it('settles sequential opens in order: a failure, a success clearing it, then a failure again', async () => {
-    // The reachable settlement ordering (single-flight makes any other
-    // ordering impossible): each press settles fully before the next can
-    // start, and each settlement's Notice/announce state follows its own
-    // outcome — a success clears a prior failure, a later failure brings
-    // it back and announces afresh.
+    // Each press settles fully before the next starts (single-flight).
     const openURL = jest
       .spyOn(Linking, 'openURL')
       .mockRejectedValueOnce(new Error('no handler'))
@@ -391,20 +376,9 @@ describe('ManagementGate', () => {
   });
 
   it('stacks the primary pair full-width on a phone, side-by-side on a wide viewport', async () => {
-    const spyOnWindow = (width: number, fontScale: number) =>
-      jest
-        .spyOn(Dimensions, 'get')
-        .mockImplementation(() => ({ width, height: 800, scale: 2, fontScale }) as never);
-    const actionsStyle = () =>
-      StyleSheet.flatten(
-        screen.getByTestId('management-gate-primary-actions').props.style as never
-      ) as unknown as Record<string, unknown>;
     const dimensions = captureDimensionChanges();
     try {
-      // 360dp phone at 1.0x: card-inner width cannot hold the pair's 366pt, so
-      // the row stacks instead of wrapping 'Paste…' onto an orphaned line.
-      // (The width reaches the gate through the one-time `Dimensions.get`
-      // fallback seeded at mount — there is no live width subscription.)
+      // 360dp at 1.0x cannot hold the pair: stacks (mount-time fallback).
       let spy = spyOnWindow(360, 1);
       await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
       expect(actionsStyle().flexDirection).toBe('column');
@@ -416,11 +390,7 @@ describe('ManagementGate', () => {
       expect(actionsStyle().flexDirection).toBe('row');
       spy.mockRestore();
 
-      // Large type scales the pair's need past even a tablet's inner width:
-      // 768pt at 2.0x stacks rather than wrapping mid-label. Font scale now
-      // arrives through the shared store's change events, not a fresh
-      // `Dimensions.get` read, so emit the OS-style change (width unchanged
-      // at 768) and watch the threshold alone flip the decision.
+      // 2.0x via a change event (width still 768): threshold alone flips it.
       spy = spyOnWindow(768, 2);
       await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
       spy.mockRestore();
@@ -448,24 +418,15 @@ describe('ManagementGate', () => {
       tier: 'regular',
     });
 
-    // Sighted parity for the accessibility hint: Create leaves for
-    // openrouter.ai while Paste stays in-app, so Create carries the
-    // external glyph. On the accent fill it must take the label's
-    // `onAccent` ink, not the default secondary tone.
+    // Create carries the external glyph in the onAccent ink.
     const tints: unknown[] = [];
     const strokes: string[] = [];
-    const walk = (node: unknown): void => {
-      if (!node || typeof node !== 'object') return;
-      const props = (node as { props?: Record<string, unknown> }).props;
+    walkNodes(result.root, (node) => {
+      const props = node.props;
       if (props && 'tintColor' in props) tints.push(props.tintColor);
       if (props && 'stroke' in props) strokes.push(JSON.stringify(props.stroke));
-      const children = (node as { children?: unknown[] }).children;
-      if (Array.isArray(children)) children.forEach(walk);
-    };
-    walk(result.root);
-    // The unlabelled external glyph is a static SVG stroke now, so the
-    // onAccent ink arrives as an ARGB brush payload on `stroke` rather
-    // than a SymbolView `tintColor`.
+    });
+    // The glyph is an SVG stroke: onAccent arrives as an ARGB payload.
     const argbOf = (hex: string): string[] => {
       const rgb = Number.parseInt(hex.slice(1), 16);
       const argb = (0xff000000 | rgb) >>> 0;
@@ -486,25 +447,17 @@ describe('ManagementGate', () => {
       tier: 'regular',
     });
 
-    // The glyph sits in a `surfaceSunken` disc on the card's `surface` —
-    // ~1.05:1 in both themes, so the fill alone draws no boundary and the
-    // glyph floats. The disc needs the same `borderStrong` hairline the
-    // member Avatar carries (members.tsx) and every other sunken well
-    // pairs with its fill.
+    // The sunken disc needs a borderStrong hairline to draw its boundary.
     const sunkens = [themes.dark.colors.surfaceSunken, themes.light.colors.surfaceSunken];
     const borderStrongs = [themes.dark.colors.borderStrong, themes.light.colors.borderStrong];
     const discs: Record<string, unknown>[] = [];
-    const walk = (node: unknown): void => {
-      if (!node || typeof node !== 'object') return;
-      const props = (node as { props?: Record<string, unknown> }).props;
+    walkNodes(result.root, (node) => {
+      const props = node.props;
       if (props?.style) {
         const flat = (StyleSheet.flatten(props.style as never) ?? {}) as Record<string, unknown>;
         if (sunkens.includes(flat.backgroundColor as string)) discs.push(flat);
       }
-      const children = (node as { children?: unknown[] }).children;
-      if (Array.isArray(children)) children.forEach(walk);
-    };
-    walk(result.root);
+    });
     expect(discs.length).toBeGreaterThan(0);
     for (const disc of discs) {
       expect(disc.borderWidth).toBe(StyleSheet.hairlineWidth);
@@ -524,21 +477,8 @@ describe('ManagementGate', () => {
       );
       await waitFor(() => expect(screen.getByText("Couldn't open that page")).toBeTruthy());
 
-      // Document order: the Notice sits directly under the primary pair
-      // (after Paste) and before the docs link, so a failed Create tap
-      // explains itself beside the buttons instead of ~120pt below them,
-      // past the second button and the link, on a stacked phone.
-      const texts: string[] = [];
-      const walk = (node: unknown): void => {
-        if (!node || typeof node !== 'object') return;
-        const children = (node as { children?: unknown[] }).children;
-        if (!Array.isArray(children)) return;
-        for (const child of children) {
-          if (typeof child === 'string') texts.push(child);
-          else walk(child);
-        }
-      };
-      walk(result.root);
+      // Document order: Notice after Paste, before the docs link.
+      const texts = collectTexts(result.root);
       const pasteAt = texts.indexOf(MANAGEMENT_REQUIRED_STATE.actions.pasteDifferentKey);
       const noticeAt = texts.indexOf("Couldn't open that page");
       const docsAt = texts.indexOf('How Management keys work');
@@ -562,20 +502,10 @@ describe('ManagementGate', () => {
       await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
       const create = screen.getByText(MANAGEMENT_REQUIRED_STATE.actions.createManagementKey);
 
-      // Double-tap Create, then tap the docs link, all before the first
-      // open settles: one `openURL` — the pending guard drops the rest
-      // instead of stacking browser intents/choosers (Android). That is
-      // the guard's whole claim: while a flight is pending no second press
-      // can start, so no settlement ordering beyond the flight itself
-      // exists to race.
+      // Taps before settlement: one openURL; the guard drops the rest.
       await fireEvent.press(create);
 
-      // The flight is visible on both external controls, so the dropped
-      // taps below do not read as successful ones: Create is loading
-      // (disabled + busy, spinner in the glyph slot — no haptic or
-      // press-scale for a press `Button` will not deliver) and the docs
-      // link is disabled (no pressed underline). Paste is unaffected: it
-      // is not part of the external flight.
+      // Flight visible: Create loading/disabled, docs link disabled.
       expect(
         screen.getByRole('button', {
           name: MANAGEMENT_REQUIRED_STATE.actions.createManagementKey,
@@ -629,25 +559,9 @@ describe('ManagementGate', () => {
   });
 
   it('decides stack-vs-row from the capped effective width, the platform threshold, and measured layout', async () => {
-    const spyOnWindow = (width: number, fontScale: number) =>
-      jest
-        .spyOn(Dimensions, 'get')
-        .mockImplementation(() => ({ width, height: 800, scale: 2, fontScale }) as never);
-    const actionsStyle = () =>
-      StyleSheet.flatten(
-        screen.getByTestId('management-gate-primary-actions').props.style as never
-      ) as unknown as Record<string, unknown>;
-    const fireLayout = async (width: number) => {
-      await fireEvent(screen.getByTestId('management-gate-primary-actions'), 'layout', {
-        nativeEvent: { layout: { width, height: 36, x: 0, y: 0 } },
-      });
-    };
     const dimensions = captureDimensionChanges();
 
-    // Web renders the pair at `md`, whose labels need ~484pt at 1.0x: a
-    // 500px window (436pt inner) stacks even though the old native-`sm`
-    // 366pt calibration chose the row and orphaned "Paste…". A 768px
-    // window's capped inner width (576pt) still holds the web pair.
+    // Web `md` pair needs ~484pt: 500px stacks, 768px rows.
     const platform = Platform as unknown as { OS: string };
     const originalOS = platform.OS;
     let spy = spyOnWindow(500, 1);
@@ -665,21 +579,15 @@ describe('ManagementGate', () => {
       spy.mockRestore();
     }
 
-    // Capped column: a 1024pt window at 2.0x type credits the pair only
-    // with the 576pt inner width the 640pt cap leaves, which cannot hold
-    // the pair at that scale — stacked, where raw window width chose row.
-    // The 2.0x arrives as a change event (the shared font-scale store does
-    // not re-read `Dimensions.get` once subscribed), width fixed at 1024.
+    // 1024pt at 2.0x: credited only with the capped inner width.
+    // The 2.0x arrives as a change event.
     spy = spyOnWindow(1024, 2);
     await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
     spy.mockRestore();
     await dimensions.emit({ width: 1024, height: 800, scale: 2, fontScale: 2 });
     expect(actionsStyle().flexDirection).toBe('column');
 
-    // Measured layout overrides the window fallback: a wide window whose
-    // card actually lands narrow (deeper nesting) stacks, and a measured
-    // width that holds the pair rows again. Back to 1.0x first — the store
-    // still holds the 2.0x emitted above.
+    // Measured layout overrides the fallback; back to 1.0x first.
     spy = spyOnWindow(768, 1);
     await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
     spy.mockRestore();
@@ -693,28 +601,15 @@ describe('ManagementGate', () => {
   });
 
   it('does not re-render for a same-width layout, and re-derives on a changed width', async () => {
-    // Pin the window at 768pt / 1.0x so the pair threshold is the native
-    // 394pt the measured widths below are chosen around (the jest preset's
-    // own window reports fontScale 2, which would stack at 700 too).
+    // Pin 768pt/1.0x so measured widths bracket the 394pt threshold.
     const getSpy = jest
       .spyOn(Dimensions, 'get')
       .mockImplementation(() => ({ width: 768, height: 800, scale: 2, fontScale: 1 }) as never);
     await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
     getSpy.mockRestore();
     const actions = () => screen.getByTestId('management-gate-primary-actions');
-    const actionsStyle = () =>
-      StyleSheet.flatten(actions().props.style as never) as unknown as Record<string, unknown>;
-    const fireLayout = async (width: number) => {
-      await fireEvent(actions(), 'layout', {
-        nativeEvent: { layout: { width, height: 36, x: 0, y: 0 } },
-      });
-    };
 
-    // The measured-width guard: the first 320 report moves the card to the
-    // stacked layout (a re-render, hence a fresh style object); reporting
-    // the *same* width again — a pure y-shift `onLayout` — must not
-    // setState at all, so the rendered style object is the very same one.
-    // A changed width re-derives the decision.
+    // Same-width report must not setState: the style object is identical.
     await fireLayout(320);
     expect(actionsStyle().flexDirection).toBe('column');
     const styleAfter320 = actions().props.style;
@@ -732,27 +627,19 @@ describe('ManagementGate', () => {
       .mockImplementation(() => ({ width: 768, height: 800, scale: 2, fontScale: 1 }) as never);
     try {
       await renderScreen(<ManagementGate capability="analytics.query" />, { tier: 'regular' });
-      const actionsStyle = () =>
-        StyleSheet.flatten(
-          screen.getByTestId('management-gate-primary-actions').props.style as never
-        ) as unknown as Record<string, unknown>;
       expect(actionsStyle().flexDirection).toBe('row');
 
-      // A measured 500pt inner width holds the pair at 1.0x (threshold
-      // 394pt) — and because the width is *stored*, not re-derived from the
-      // window, a later font-scale change re-decides against that same 500.
+      // Stored width: a scale change re-decides against the same 500pt.
       await fireEvent(screen.getByTestId('management-gate-primary-actions'), 'layout', {
         nativeEvent: { layout: { width: 500, height: 36, x: 0, y: 0 } },
       });
       expect(actionsStyle().flexDirection).toBe('row');
 
-      // Only the font scale moves (window width still 768): at 2.0x the
-      // threshold is 788pt, the measured 500 no longer holds the pair.
+      // Only the scale moves: 2.0x threshold (788pt) exceeds measured 500.
       await dimensions.emit({ width: 768, height: 800, scale: 2, fontScale: 2 });
       expect(actionsStyle().flexDirection).toBe('column');
 
-      // And back: 1.0x against the same measured 500 rows again, with no
-      // intervening layout — the stored width survived the scale round trip.
+      // Back to 1.0x: rows again against the same stored width.
       await dimensions.emit({ width: 768, height: 800, scale: 2, fontScale: 1 });
       expect(actionsStyle().flexDirection).toBe('row');
     } finally {

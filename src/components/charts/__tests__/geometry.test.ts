@@ -1,14 +1,4 @@
-/**
- * Chart geometry, pinned directly.
- *
- * This file's header promises the scale maths "can be unit-tested without
- * mounting anything" (charts#14) — and for a long time nothing did, which is
- * how the sub-cent tick collapse and the peak-above-the-top-gridline defects
- * shipped with no safety net. Every export that a chart's correctness rests
- * on is exercised here, including the edges the components only reach
- * through real data (a $0.004-max account, a one-bucket series, a slice the
- * inset would swallow whole).
- */
+/** Chart geometry, pinned directly — including edges components reach only via real data. */
 
 import {
   arcPath,
@@ -40,8 +30,7 @@ function largeArcFlag(path: string): string {
 function outerArcEndpoints(path: string, outerRadius: number): [number, number][] {
   const start = /^M (-?[\d.]+) (-?[\d.]+)/.exec(path);
   const points: [number, number][] = start ? [[Number(start[1]), Number(start[2])]] : [];
-  // The outer arcs come first, all at the outer radius; the inner arcs
-  // follow the `L` to the inner radius and end the walk.
+  // Outer arcs come first (at outerRadius); inner arcs follow the `L`.
   for (const m of path.matchAll(/A ([\d.]+) [\d.]+ 0 \d \d (-?[\d.]+) (-?[\d.]+)/g)) {
     if (Number(m[1]) !== outerRadius) break;
     points.push([Number(m[2]), Number(m[3])]);
@@ -56,7 +45,7 @@ function angleOf([x, y]: [number, number]): number {
 }
 
 describe('niceTicks', () => {
-  it('keeps sub-cent steps distinct at max = 0.004 (charts#2)', () => {
+  it('keeps sub-cent steps distinct at max = 0.004', () => {
     const ticks = niceTicks(0, 0.004);
     expect(ticks).toEqual([0, 0.001, 0.002, 0.003, 0.004]);
     expect(new Set(ticks).size).toBe(ticks.length);
@@ -68,7 +57,7 @@ describe('niceTicks', () => {
   });
 
   it('does not emit ticks past a max that is below one step', () => {
-    // rawStep = 0.001/4 = 0.00025 → nice step 0.0005, two steps fit.
+    // Nice step 0.0005: two steps fit under 0.001.
     const ticks = niceTicks(0, 0.001);
     expect(ticks[0]).toBe(0);
     expect(ticks[ticks.length - 1]).toBeLessThanOrEqual(0.001);
@@ -76,17 +65,12 @@ describe('niceTicks', () => {
   });
 
   it('terminates when the step is below the float spacing at that magnitude', () => {
-    // Regression: step is 50 but ulp(1e18) is 128, so `v += step` never
-    // moves `v` — the old loop appended ticks forever (a hard freeze/ANR).
-    // The unchanged-value break must end it after the first tick.
+    // Step 50 < ulp(1e18)=128, so `v += step` never moves; must still terminate.
     expect(niceTicks(1e18, 1e18 + 128)).toEqual([1e18]);
   });
 
   it('emits an exact zero tick at the endpoint of an all-negative axis', () => {
-    // Regression (#20): the zero endpoint is reached by repeated addition
-    // (-0.4 + 0.1 + …) and the residue (-2.77e-17) survived `toPrecision(12)`
-    // as an exponential tick label ("-$2.77556e-17") that inflated the axis
-    // gutter. The endpoint must be emitted exactly so the `$0` tick exists.
+    // The zero endpoint must be exact, not an exponential residue like -2.77e-17.
     expect(niceTicks(-0.4, 0)).toEqual([-0.4, -0.3, -0.2, -0.1, 0]);
     expect(niceTicks(-0.04, 0)).toEqual([-0.04, -0.03, -0.02, -0.01, 0]);
     for (let cents = 2; cents <= 99; cents++) {
@@ -101,8 +85,7 @@ describe('niceTicks', () => {
   });
 
   it('breaks on a non-finite tick near MAX_VALUE instead of emitting Infinity', () => {
-    // `max + step * 1e-9` itself overflows to Infinity at MAX_VALUE, so
-    // the walk reached an Infinity tick and emitted it as a label.
+    // `max + step * 1e-9` overflows to Infinity at MAX_VALUE.
     for (const max of [1e308, 1.7e308, Number.MAX_VALUE]) {
       const ticks = niceTicks(0, max);
       expect(ticks.every((t) => Number.isFinite(t))).toBe(true);
@@ -110,20 +93,19 @@ describe('niceTicks', () => {
       expect(ticks[0]).toBe(0);
     }
     expect(niceTicks(0, Number.MAX_VALUE)).toEqual([0, 5e307, 1e308, 1.5e308]);
-    // A domain handed to the scale is likewise finite now.
+    // Domains handed to the scale are likewise finite.
     expect(niceTicks(0, domainMaxFor(Number.MAX_VALUE)).every((t) => Number.isFinite(t))).toBe(
       true
     );
   });
 
   it('keeps fractional steps for money-sized domains', () => {
-    // The count clamp must not leak into the generic axis: a $1 domain
-    // legitimately steps by $0.50.
+    // The count clamp must not leak in: a $1 domain legitimately steps by $0.50.
     expect(niceTicks(0, 1)).toEqual([0, 0.5, 1]);
   });
 });
 
-describe('domainMaxFor (charts#3)', () => {
+describe('domainMaxFor', () => {
   it('extends to the top nice tick so the peak sits below the top gridline', () => {
     expect(domainMaxFor(1.2)).toBe(1.5);
     expect(niceTicks(0, domainMaxFor(1.2))[niceTicks(0, domainMaxFor(1.2)).length - 1]).toBe(1.5);
@@ -145,8 +127,7 @@ describe('domainMaxFor (charts#3)', () => {
   });
 
   it('never overflows to Infinity near MAX_VALUE; returns the raw finite max', () => {
-    // `ceil(1.7e308 / 5e307) * 5e307` = 2e308 → Infinity used to collapse
-    // the whole series onto the baseline. The raw max is the ceiling.
+    // The nice extension overflows to Infinity here; the raw max is the ceiling.
     for (const max of [1e308, 1.6e308, 1.7e308, Number.MAX_VALUE]) {
       const domain = domainMaxFor(max);
       expect(Number.isFinite(domain)).toBe(true);
@@ -159,9 +140,7 @@ describe('domainMaxFor (charts#3)', () => {
 
 describe('countDomainMaxFor / countTicksFor', () => {
   it('never produces fractional ticks for a peak of 1–2', () => {
-    // The day-one failure: `niceTicks(0, 1)` steps by 0.5, so a brand-new
-    // account's axis read "0.5 requests". Count ticks step by at least 1
-    // over at most `floor(max)` intervals.
+    // `niceTicks(0, 1)` steps by 0.5; count ticks step by >= 1.
     expect(countTicksFor(1)).toEqual([0, 1]);
     expect(countTicksFor(2)).toEqual([0, 1, 2]);
     expect(countTicksFor(3)).toEqual([0, 1, 2, 3]);
@@ -191,9 +170,7 @@ describe('countDomainMaxFor / countTicksFor', () => {
   });
 
   it('never overflows near MAX_VALUE: finite domain, endpoint-only ticks, no RangeError', () => {
-    // The nice extension overflows to Infinity at these magnitudes, which
-    // made `intervals` Infinity and the tick loop throw (V8) or hang
-    // (Hermes) during render.
+    // The extension overflows to Infinity here; ticks must stay finite endpoints.
     for (const max of [1e308, 1.7e308, Number.MAX_VALUE]) {
       const domain = countDomainMaxFor(max);
       expect(Number.isFinite(domain)).toBe(true);
@@ -229,8 +206,7 @@ describe('linearScale', () => {
 
 describe('timeScale', () => {
   it('includes both domain endpoints and emits targetCount + 1 ticks', () => {
-    // The contract the x-axis rests on: the first and last buckets are always
-    // labelled, even where a nice-tick walk would skip the ends.
+    // First and last buckets are always labelled.
     const scale = timeScale([0, 100], [0, 500]);
     expect(scale.ticks).toEqual([0, 25, 50, 75, 100]);
     expect(scale.ticks).toHaveLength(5);
@@ -244,7 +220,7 @@ describe('timeScale', () => {
   it('honours a custom targetCount, including a single interval', () => {
     expect(timeScale([1000, 2000], [0, 100], 2).ticks).toEqual([1000, 1500, 2000]);
     expect(timeScale([1000, 2000], [0, 100], 1).ticks).toEqual([1000, 2000]);
-    // Millisecond timestamps on a divisible span end exactly on the domain.
+    // Millisecond timestamps end exactly on the domain.
     const t0 = Date.parse('2026-09-21T00:00:00.000Z');
     const t1 = t0 + 7 * 86_400_000;
     const ticks = timeScale([t0, t1], [0, 700], 7).ticks;
@@ -256,7 +232,7 @@ describe('timeScale', () => {
   it('keeps every tick at the single endpoint for a zero-span domain', () => {
     const scale = timeScale([5, 5], [0, 100]);
     expect(scale.ticks).toEqual([5, 5, 5, 5, 5]);
-    // Zero span still maps through the linear midpoint, never NaN.
+    // Zero span maps through the midpoint, never NaN.
     expect(scale(5)).toBe(50);
   });
 });
@@ -271,9 +247,7 @@ describe('linearPath', () => {
   });
 
   it('joins points with lineto commands and rounds coordinates to 2dp', () => {
-    // Every time-series line is this string: one `M`, then an `L` per point,
-    // each coordinate re-rounded (`Number(n.toFixed(2))`, so trailing zeros
-    // collapse: `20.5`, not `20.50`).
+    // One `M`, then an `L` per point; coordinates re-rounded to 2dp.
     expect(
       linearPath([
         { x: 1.234, y: 5.678 },
@@ -340,8 +314,7 @@ describe('selectTickIndices', () => {
 
   it('returns nothing for an empty axis and never spins on a zero budget', () => {
     expect(selectTickIndices(0, 4)).toEqual([]);
-    // A zero/negative budget coerces to 1 label; the stride loop must still
-    // terminate and include both ends.
+    // Zero/negative budget coerces to 1 label and still terminates.
     expect(selectTickIndices(10, 0)).toEqual([0, 9]);
     expect(selectTickIndices(10, -3)).toEqual([0, 9]);
   });
@@ -354,20 +327,15 @@ describe('arcPath', () => {
   const INNER = 60;
 
   it('draws a full ring as two half-turn arcs per radius, not one degenerate arc', () => {
-    // A single arc with coincident endpoints is omitted entirely by SVG
-    // semantics — the flag alone gave false confidence in a path that drew
-    // nothing. The full turn must arrive as multiple arc commands whose
-    // midpoint endpoint is distinct from the seam endpoints.
+    // A full turn must arrive as multiple arcs with a distinct midpoint.
     const full = arcPath(CX, CY, OUTER, INNER, 0, Math.PI * 2);
     expect(full.startsWith('M ')).toBe(true);
     expect(full.endsWith('Z')).toBe(true);
     expect(full.match(/A /g)).toHaveLength(4);
     const outer = outerArcEndpoints(full, OUTER);
     expect(outer).toHaveLength(3);
-    // Start and end meet at the seam (12 o'clock)…
-    expect(outer[0]).toEqual(outer[2]);
-    // …but the half-turn midpoint is a genuinely different point.
-    expect(outer[1]).not.toEqual(outer[0]);
+    expect(outer[0]).toEqual(outer[2]); // seam meets
+    expect(outer[1]).not.toEqual(outer[0]); // midpoint distinct
     const [midX, midY] = outer[1] ?? [0, 0];
     expect(midX).toBeCloseTo(CX, 0);
     expect(midY).toBeCloseTo(CY + OUTER, 0);
@@ -396,9 +364,7 @@ describe('arcPath', () => {
   it('clamps a huge inset to a quarter of the sweep instead of inverting the arc', () => {
     const plain = arcPath(CX, CY, OUTER, INNER, 0, 1);
     const clamped = arcPath(CX, CY, OUTER, INNER, 0, 1, 10_000);
-    // The start point moved inward (not past the end point), and stops at
-    // the quarter-sweep angle (0.25 rad) — not the midpoint: at least half
-    // of any slice's sweep always draws.
+    // Stops at the quarter-sweep angle: at least half the sweep always draws.
     expect(startPoint(clamped)).not.toBe(startPoint(plain));
     const outer = outerArcEndpoints(clamped, OUTER);
     const angles = outer.map(angleOf);
@@ -412,15 +378,12 @@ describe('arcPath', () => {
   });
 
   it('keeps a tiny slice visible: at least half its sweep draws under the inset', () => {
-    // A 0.02 rad slice (~0.32% of the ring — under the old ~0.45% swallow
-    // threshold) with the donut's 1pt inset: the inset angle (1/71 ≈
-    // 0.0141 rad per side) exceeds half the sweep, so the old half-sweep
-    // clamp collapsed it to a hair and the slice vanished behind the track.
+    // 0.02 rad slice with a 1pt inset (inset angle exceeds half the sweep).
     const sweep = 0.02;
     const path = arcPath(CX, CY, OUTER, INNER, 0, sweep, 1);
     const outer = outerArcEndpoints(path, OUTER);
     expect(outer).toHaveLength(2);
-    // Distinct outer endpoints spanning at least half the slice's sweep.
+    // Distinct endpoints spanning at least half the sweep.
     expect(outer[0]).not.toEqual(outer[1]);
     const start = angleOf(outer[0] ?? [0, 0]);
     const end = angleOf(outer[1] ?? [0, 0]);

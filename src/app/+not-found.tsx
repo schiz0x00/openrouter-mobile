@@ -1,12 +1,7 @@
 /**
- * 404.
- *
- * Expo Router routes an unmatched path here — a path matching no route,
- * whatever credential is stored. (A deleted model/key/request still matches
- * its dynamic route and is handled there, so this copy must not blame key
- * visibility.) The only action is back to Overview, because a dead end on a
- * phone is a dead end. The EmptyState title is this screen's one heading;
- * the root layout suppresses the stack title for this route to match.
+ * 404 for a path matching no route. The only action is back to Overview.
+ * The EmptyState title is this screen's one heading; the root layout
+ * suppresses the stack title for this route to match.
  */
 
 import { useIsFocused, useRouter } from 'expo-router';
@@ -23,14 +18,10 @@ export default function NotFoundScreen() {
   const firedRef = useRef(false);
   const firedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Mirror the models open-lock: the latch guards the fast double-tap, but
-  // it must not outlive a navigation that never landed. Clear it when this
-  // screen regains focus, and failsafe on a timer in case the dispatched
-  // action was interrupted (a cancelled predictive-back pop, a `dismissTo`
-  // with no '/' in a warm-foreign stack) — the timeout is the operative
-  // part here, since this screen never loses focus while it stays up.
-  // Without a re-arm the sole recovery CTA would render enabled-looking
-  // while every tap silently returned.
+  // The latch guards a fast double-tap, but must re-arm if the navigation
+  // never lands — on regained focus, and after 1.5s in case the dispatched
+  // action was interrupted. Without it the sole recovery CTA looks enabled
+  // while every tap silently returns.
   const isFocused = useIsFocused();
   useEffect(() => {
     if (!isFocused) return;
@@ -69,17 +60,10 @@ export default function NotFoundScreen() {
           title="That screen does not exist"
           body="The link may be broken, or the page may have moved. Go back to Overview to keep browsing."
         />
-        {/* Imperative router, not `<Link asChild>`: on web `Link` hands the
-            press to its child as `onClick`, which `Button` cannot forward, so
-            this action did nothing in the web build. See the note on the
-            Overview screen's connect prompt.
-            `dismissTo`/`replace`, never `push`: pushing '/' stacked Overview
-            on top of this screen, so hardware Back from Overview popped
-            straight back to the 404 — a two-screen loop on the recovery path.
-            Warm (this screen sits above real history): `dismissTo` pops to
-            the existing Overview route instead of duplicating it. Cold
-            start on a broken deep link, where no '/' exists below:
-            `replace` swaps this screen for Overview, so Back exits. */}
+        {/* Imperative router, not `<Link asChild>`: on web `Link` passes the
+            press as `onClick`, which `Button` cannot forward. `dismissTo` /
+            `replace`, never `push` — pushing '/' stacked Overview over this
+            screen, so Back popped straight back to the 404. */}
         <Button label="Back to Overview" block onPress={goToOverview} />
         <Text variant="micro" tone="tertiary" center style={{ marginTop: theme.spacing.lg }}>
           If you followed a link from elsewhere, it may have expired — Overview is the way back.

@@ -1,17 +1,9 @@
 /**
- * The credential-write revocation counter.
- *
- * A *separate* monotonic generation from the credential supersession token
- * (`lib/storage/credentialSupersession.ts`): every ordinary `verify()` probe
- * claims supersession, so keying write-abort on it would cancel legitimate
- * in-flight writes on each foreground probe. This counter is claimed only
- * when the credential itself is being revoked — at `disconnect()` entry and
- * on `verify()`'s auth-failure path, immediately before the stored secret is
- * cleared. The claim is synchronous, before any await, so a retried write
- * replaying its pinned secret (see `credentialWriteGuard` in `queries.ts`)
- * aborts on its next backoff tick instead of landing after the user tapped
- * Disconnect. Subscribers are notified synchronously on claim and on settle,
- * mirroring the wipe-generation contract in `lib/storage/clearAll.ts`.
+ * Credential-write revocation counter, separate from credential supersession:
+ * ordinary `verify()` probes claim supersession, so keying write-abort on it
+ * would cancel legitimate in-flight writes. Claimed only at `disconnect()`
+ * entry and on `verify()` auth failure, synchronously before any await, so a
+ * retried write aborts on its next tick instead of landing after Disconnect.
  */
 let revocationGeneration = 0;
 let revocationActive = false;
@@ -31,12 +23,7 @@ function notifyRevocationChanged(generation: number): void {
   }
 }
 
-/**
- * Claims a revocation synchronously. Call at `disconnect()` entry (before
- * the `loadCredential()` capture await) and in `verify()` immediately before
- * `clearCredential()` on auth failure only. Returns the claimed generation
- * for `settleCredentialWriteRevocation`.
- */
+/** Claims a revocation synchronously. Returns the claimed generation. */
 export function claimCredentialWriteRevocation(): number {
   revocationGeneration += 1;
   revocationActive = true;
@@ -44,13 +31,7 @@ export function claimCredentialWriteRevocation(): number {
   return revocationGeneration;
 }
 
-/**
- * Settles a claimed revocation: lifts the active flag once the revoking
- * operation has finished (successfully or not). Writes captured *before* the
- * claim keep their older generation and stay aborted; clearing only lets
- * writes started after the claim proceed once the store again describes a
- * connected credential. A settle for a superseded generation is a no-op.
- */
+/** Lifts the active flag after the revoking operation finishes. No-op for a superseded generation. */
 export function settleCredentialWriteRevocation(generation: number): void {
   if (!revocationActive || generation !== revocationGeneration) return;
   revocationActive = false;
@@ -67,11 +48,7 @@ export function isCredentialWriteRevocationCurrent(generation: number): boolean 
   return generation === revocationGeneration && !revocationActive;
 }
 
-/**
- * Subscribes to revocation claims and settles. Returns an idempotent
- * unsubscribe. The listener is not called with the current generation on
- * subscribe — capture `currentCredentialWriteRevocation()` for that.
- */
+/** Subscribes to claims/settles; listener is not called on subscribe. Returns an idempotent unsubscribe. */
 export function subscribeCredentialWriteRevocation(
   listener: CredentialWriteRevocationListener
 ): () => void {

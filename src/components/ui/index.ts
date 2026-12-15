@@ -40,6 +40,7 @@ export {
   NO_KEY_HEADLINES,
   Disclosure,
   announce,
+  CredentialSettleAnnouncer,
   clearAnnounceRegion,
   isOfflinePending,
   useScaledLineHeight,

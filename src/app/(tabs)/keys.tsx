@@ -1,33 +1,12 @@
 /**
- * API keys.
+ * API keys, behind `keys.manage`: GET /keys is account-admin, so a regular
+ * inference key gets `ManagementGate` instead of a request that would 403.
  *
- * The whole tab is behind `keys.manage`, because `GET /api/v1/keys` is the
- * account-admin surface: a regular inference key cannot reach it at all. We
- * render `ManagementGate` rather than firing a request and letting it 403, because
- * "you need a different key" is a property of the credential the user chose,
- * not a failure they caused.
- *
- * Two things this screen is unusually careful about:
- *
- *   1. **The reveal-once secret.** `POST /api/v1/keys` returns the raw key
- *      exactly once, on any OpenRouter surface, forever. It is never written to
- *      the vault, to AsyncStorage, to a query cache, or to a log. It exists in
- *      exactly two places while the create sheet is open — this component's
- *      state, and the create mutation's `data` — and both are dropped the
- *      moment the sheet closes, so the only way out is the clipboard or the
- *      trash. Hardware back while the secret is on screen never discards it:
- *      only an explicit dismissal (the "I've saved it" button, the X, the
- *      scrim) drops the string.
- *   2. **Uncapped keys.** `limit: null` is not "we don't know the limit" — it is
- *      "this key can spend the whole balance". The risk is stated once, in a
- *      single compact line under the summary (amber lives only there); each
- *      uncapped row carries one quiet `Uncapped` chip and no meter, instead of
- *      restating the warning three ways above an empty track.
- *
- * The reset-period choices, the display name and the cap caption are shared
- * with the key detail screen via `components/keys/keyForm`, so the two
- * screens cannot drift into different words — or different numbers — for the
- * same key.
+ * The created key is returned once and never persisted: it lives only in
+ * sheet state (and the mutation cache, reset on close). Closing mid-POST or
+ * via hardware back on the reveal must not drop it sight-unseen.
+ * Uncapped keys (`limit: null`) carry one `Uncapped` chip and no meter.
+ * Form copy is shared with the key detail screen via `components/keys/keyForm`.
  */
 
 import { openExternalOrSay } from '../../lib/external';
@@ -112,7 +91,11 @@ import {
   useCreateApiKey,
 } from '../../hooks/queries';
 import { acquireScreenCaptureProtection, hasCaptureProtectionGap } from '../../lib/screenCapture';
-import { clearCopiedSecretNow, rememberCopiedSecret } from '../../lib/storage/clipboardSecret';
+import {
+  CLIPBOARD_AUTOCLEAR_CLAIM,
+  clearCopiedSecretNow,
+  rememberCopiedSecret,
+} from '../../lib/storage/clipboardSecret';
 import { onCredentialClearedExternally } from '../../lib/storage/vault';
 import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
 import { sumKeyUsage, summarizeKeyHeadroom, summarizeKeyUsage } from '../../lib/analytics/summary';
@@ -133,20 +116,14 @@ import {
 import { haptics, useTheme } from '../../theme/ThemeProvider';
 import { Spacing } from '../../theme/tokens';
 
-// Re-exported for existing importers (the key detail screen and the tests
-// import the submit cap and its bound from this module); the one
-// definition lives in `components/keys/keyForm`, beside the rest of the
-// shared key-form logic.
+// Re-exported for the key detail screen and tests; defined in keyForm.
 export { capKeyNameForSubmit, KEY_NAME_MAX_LENGTH };
 
 /* --------------------------------------------------------------- helpers -- */
 
 /**
- * §7.2: "`GET /keys` is offset-only — there is no `limit` param and no
- * documented page size. Treat the page size as 100 and say it is unverified."
- *
- * So this is an assumption, not a fact: at or above this many rows the screen
- * stops claiming to be showing all of them, and says the count may be short.
+ * `GET /keys` is offset-only with no documented page size; assume 100 and,
+ * at/above it, mark counts as lower bounds rather than account totals.
  */
 const ASSUMED_KEYS_PAGE_SIZE = 100;
 
@@ -157,9 +134,7 @@ const ASSUMED_KEYS_PAGE_SIZE = 100;
  */
 function sortBySpend(keys: ApiKey[]): ApiKey[] {
   return [...keys].sort((a, b) => {
-    // Unreported usage sorts last rather than first: `null` is unavailable,
-    // not "spent the least", and ranking it as zero puts the keys we know
-    // nothing about at the top of a spend-sorted list.
+    // Unreported usage (null) sorts last, not as zero spend.
     const au = a.usage ?? Number.NEGATIVE_INFINITY;
     const bu = b.usage ?? Number.NEGATIVE_INFINITY;
     if (bu !== au) return bu - au;
@@ -173,14 +148,9 @@ function sortBySpend(keys: ApiKey[]): ApiKey[] {
 }
 
 /**
- * Display-only line breaks for the revealed key. A ~73-char key in one
- * unbroken string does not reliably wrap at 360dp on native text layout, so
- * the reveal chunks it at 24 mono chars per line — short enough to fit a
- * 320dp sheet beside the show/hide button. The breaks are presentation only:
- * the Copy button always writes the raw `created.key`, never this string,
- * and the revealed text is non-selectable, so no pasted copy can ever carry
- * the separators (manual select-and-copy would bypass the clipboard
- * auto-clear registry; the button is the only clipboard exit).
+ * Display-only chunking of the revealed key (long unbroken strings wrap
+ * unreliably). Copy always writes the raw key, and the text is
+ * non-selectable so no manual copy can bypass clipboard auto-clear.
  */
 export function chunkKeyForDisplay(key: string, chunkSize = 24): string {
   const chunks: string[] = [];
@@ -189,16 +159,9 @@ export function chunkKeyForDisplay(key: string, chunkSize = 24): string {
 }
 
 /**
- * Chars per revealed line for the actual window/font scale, clamped [8, 24].
- * The old fixed 24 wrapped mid-chunk at fontScale >= ~1.3 (24 mono chars at
- * 13pt ≈ 0.6em each exceed the ~236dp a 360dp sheet leaves), corrupting the
- * hand-copy grouping exactly when copy failed. Available width subtracts the
- * real layout tokens from the sheet's capped width: sheet padding
- * (`SHEET_PANEL_PADDING_X` x2 — imported from `ui/Sheet.tsx` itself, so a
- * panel-padding change there cannot silently corrupt this arithmetic by
- * drifting from a duplicated `spacing.lg`), outer Surface padding (md x2),
- * inner field padding (md x2), the 36dp eye button and the field gap (sm).
- * `0.6 * fontSize` is the mono advance the 24-char rule was sized from.
+ * Chars per revealed line for this window/font scale, clamped [8, 24].
+ * Available width subtracts the real sheet/field chrome (imported
+ * `SHEET_PANEL_PADDING_X`, so padding changes cannot drift from this math).
  */
 export function revealedChunkSize(
   windowWidth: number,
@@ -217,32 +180,13 @@ export function revealedChunkSize(
   return Math.min(24, Math.max(8, fits));
 }
 
-/*
- * Key rows stack their chip UNDER the spend value in `ListRow`'s shared
- * trailing-value column (see `KeyRow`'s `trailingBelow`), so the money
- * column's right edge is the card edge on every row — aligned without a
- * fixed trailing slot, and inside the shared 45% cap that keeps the
- * title's majority at 2.0x.
- */
+// Key rows stack their chip under the spend value in ListRow's trailing column.
 
 /**
- * The one conditional disclosure for a copied key, spoken and shown alike —
- * a screen-reader user must never hear a stronger promise than a sighted
- * user reads. The auto-clear is compare-then-clear while the app runs: it
- * does not fire after the process dies, and on web the 60s timer has no
- * user activation, so web promises nothing and says to clear manually.
- * iOS syncs via Universal Clipboard; Android 12+ may flash a system
- * clipboard preview of the key (the pinned clipboard library cannot set
- * the sensitive flag that suppresses it — disclosed, not implied away).
- *
- * The auto-clear clause is the one shared claim `MoneyDisplay` uses in
- * `components/ui/Display` ("the clipboard clears automatically in about a
- * minute") — built once here and reused by both platform sentences below,
- * so the promise cannot drift into a divergent wording per platform. Only
- * the platform-specific extras are appended after it.
+ * Spoken and shown copy disclosure: never promise more than auto-clear can
+ * deliver (no clear after process death; web promises nothing). Platform
+ * extras are appended to the shared auto-clear claim.
  */
-const CLIPBOARD_AUTOCLEAR_CLAIM = 'the clipboard clears automatically in about a minute';
-
 function copiedKeyDisclosure(): string {
   if (Platform.OS === 'web') {
     return 'Key copied. The clipboard may not clear automatically on web — clear it manually after pasting; keyboard history may retain a copy.';
@@ -256,14 +200,9 @@ function copiedKeyDisclosure(): string {
 type KeyFilter = 'all' | 'uncapped' | 'disabled';
 
 /**
- * Announcements ride `announce()` alone (see the `say` callbacks below): its
- * web singleton live region speaks on web — with clear+alternating-suffix
- * repeat handling — and `AccessibilityInfo` speaks on native. A screen-local
- * live region here would double-speak every message on web (both regions
- * receive it in the same turn) and waste a root re-render on native for a
- * node that renders null; identical repeats would also go silent, since a
- * local region has no clear+re-set. One mechanism per platform is the
- * singleton's job, not each screen's.
+ * Announcements ride `announce()` alone: a screen-local live region would
+ * double-speak on web and swallow identical repeats on native.
+ */
 
 /* ------------------------------------------------------------- key row -- */
 
@@ -277,10 +216,9 @@ interface KeyRowProps {
   meterCaption?: string;
   capped: boolean;
   disabledKey: boolean;
-  /** Expired keys carry an `Expired` chip under the value, and keys
-   *  expiring soon carry a warning `Expiring soon` chip (precedence
-   *  disabled > expired > expiring-soon > uncapped) — the same visual
-   *  facts the detail screen chips, never spoken-only here. */
+  /**
+   * Status chip precedence: disabled > expired > expiring-soon > uncapped.
+   */
   expired: boolean;
   expiringSoon: boolean;
   manageable: boolean;
@@ -290,17 +228,9 @@ interface KeyRowProps {
 }
 
 /**
- * A key row. `ListRow` carries the identity and the spend; a capped key's meter
- * sits directly under the subtitle at full card width, because a 44pt-wide
- * meter cannot express "25% of a $50 cap" and a spend cap is the whole reason
- * this screen exists.
- *
- * An uncapped key renders no meter row at all: its old empty track cost a
- * quarter of the viewport while conveying nothing, and collided visually with
- * a capped key at 0%. The single `Uncapped` chip is the whole statement.
- *
- * Memoised on primitive props with a stable `onPress(hash)`, so a sheet
- * opening or a refetch landing cannot re-render every row on the list.
+ * A key row: capped keys get a full-width meter under the subtitle;
+ * uncapped keys render no meter (an empty track reads as 0%). Memoised on
+ * primitive props so sheet/refetch renders don't re-render every row.
  */
 const KeyRow = memo(function KeyRow({
   title,
@@ -325,19 +255,8 @@ const KeyRow = memo(function KeyRow({
         title={title}
         titleTone={disabledKey ? 'secondary' : 'primary'}
         subtitle={subtitle}
-        // The spend value, its optional detail and its status chip all
-        // ride `ListRow`'s own trailing-value column (`value`/`detail`/
-        // `trailingBelow`), so the column keeps the shared 45% cap that
-        // guarantees the title its majority at 2.0x — the hand-built
-        // caller `trailing` stack bypassed that cap and, because
-        // `ListRow` centers its children, let the value's vertical
-        // position zigzag with the trailing height row to row.
-        // `alignItems: 'flex-start'` (merged last by `ListRow`) pins the
-        // value to the title top on every row instead. The row's spoken
-        // label is supplied whole by the caller (see the wrappers
-        // below), which `trailingBelow`'s contract requires for chip
-        // facts assistive tech must hear. `valueTone` carries the
-        // disabled-key de-emphasis the hand-built column used to ink.
+        // Spend, detail and chip ride ListRow's trailing-value column
+        // (shared 45% cap); alignItems pins the value to the title top.
         value={value}
         valueTone={disabledKey ? 'secondary' : 'primary'}
         detail={detail}
@@ -364,9 +283,7 @@ const KeyRow = memo(function KeyRow({
             { paddingHorizontal: theme.spacing.lg, paddingBottom: theme.spacing.md },
           ]}
         >
-          {/* Hidden from AT: the row's own label already states spend, percent
-              and cap, so the meter's progressbar stop inside the row button
-              would only repeat it. Matches the `Display` caption pattern. */}
+          {/* AT-hidden: the row label already states spend, percent and cap. */}
           <ProgressMeter
             value={meterValue}
             tone={consumptionTone(meterValue)}
@@ -378,16 +295,10 @@ const KeyRow = memo(function KeyRow({
     </>
   );
 
-  // Without a hash there is no detail screen to open, so the row must not
-  // present itself as one. A `Pressable` whose handler returns immediately is
-  // a dead control: it looks live, it takes the tap, and nothing happens.
-  // No card opacity for disabled keys either way: the chip and the disabled
-  // value tone carry the state, and fading the whole card multiplied every
-  // text colour toward the ground, under contrast minimums.
+  // No hash (or not manageable) means no detail screen: render plain, not
+  // as a dead tappable card, and don't fade disabled rows (contrast).
   if (!manageable || !hash) {
-    // No card chrome: a bordered, shadowed card identical to the tappable
-    // twin invites a tap that does nothing. `plain` (no fill, border or
-    // elevation) is visibly not a button; the subtitle carries the job.
+    // Plain surface: visibly not a button.
     return (
       <Surface level="plain" bordered={false} radius={0}>
         <View accessible accessibilityLabel={accessibilityLabel}>
@@ -428,12 +339,8 @@ const FilterPills = memo(function FilterPills({
   truncated?: boolean;
 }) {
   const theme = useTheme();
-  // Segmented's web radio pattern, ported (not imported: the pill track
-  // design and dynamic count labels differ): one roving tab stop (the
-  // selected pill), aria-checked, Arrow/Home/End/Space selection with focus
-  // following, and a hover fill. Without this every pill was a tab stop,
-  // Space scrolled the page, and RNW dropped `accessibilityState.selected`
-  // so screen readers announced radios with no checked state.
+  // Web radios need one roving tab stop, aria-checked and arrow-key
+  // selection (Segmented pattern, ported for the pill design/counts).
   const pillRefs = useRef<({ focus?: () => void } | null)[]>([]);
   const selectedIndex = FILTER_OPTIONS.findIndex((option) => option.value === value);
   const tabStopIndex = selectedIndex >= 0 ? selectedIndex : 0;
@@ -497,10 +404,7 @@ const FilterPills = memo(function FilterPills({
                   },
                 } as Record<string, unknown>)
               : null)}
-            // `checked` mirrors `selected` (the shared Segmented
-            // precedent): TalkBack reads a radio's checked state from
-            // `accessibilityState.checked`, and `selected` alone maps
-            // only to the tab trait — every pill announced "not checked".
+            // TalkBack reads radios from accessibilityState.checked.
             accessibilityState={{ selected, checked: selected }}
             accessibilityLabel={`${option.label}, ${counts[option.value]}${truncated ? '+' : ''} ${
               // "1+ key" is self-contradictory: a truncated count is a
@@ -520,16 +424,13 @@ const FilterPills = memo(function FilterPills({
               {
                 borderRadius: theme.radius.pill,
                 borderWidth: theme.hairline,
-                // Unselected pills rest on borderStrong: plain `border` over
-                // surfaceSunken was ~1.17-1.24:1, invisible in sunlight.
+                // Plain border on surfaceSunken is near-invisible; use borderStrong.
                 borderColor: selected ? theme.colors.accent : theme.colors.borderStrong,
                 backgroundColor: selected ? theme.colors.accentSubtle : theme.colors.surfaceSunken,
               },
-              pressed
+              pressed || (hovered && !selected)
                 ? { backgroundColor: theme.colors.surfacePressed }
-                : hovered && !selected
-                  ? { backgroundColor: theme.colors.surfacePressed }
-                  : null,
+                : null,
               focused
                 ? {
                     outlineColor: theme.colors.accent,
@@ -559,20 +460,8 @@ const FilterPills = memo(function FilterPills({
 /* --------------------------------------------------------- create sheet -- */
 
 /**
- * How long a copied key is allowed to sit in the system clipboard.
- *
- * The clipboard is a global, other apps read it, and on iOS it syncs through
- * Universal Clipboard to the user's other devices. A live account credential
- * that stays there indefinitely is a credential the app has effectively handed
- * to every app on the device. The window is long enough to paste into a
- * password manager and short enough to be a mitigation.
- */
-
-/**
- * The create form's safe defaults. `capped` at $25 monthly is the app's own
- * advice, preselected so a user who only names the key can never mint an
- * unlimited credential by accident: an uncapped default must be impossible,
- * and the keys test pins both the mode and the amount.
+ * Safe create defaults: capped $25 monthly, preselected so naming a key
+ * can never mint an unlimited credential by accident.
  */
 const DEFAULT_CAP_TEXT = '25';
 
@@ -585,10 +474,8 @@ const EXPIRY_OPTIONS = [
 ] as const;
 
 /**
- * The `expires_at` value for a preset: ISO-8601 UTC with mandatory seconds
- * (`YYYY-MM-DDTHH:MM:SSZ`). Minute precision and Unix-seconds are rejected by
- * the route with a 400, and `toISOString()`'s milliseconds would be a third
- * format to be wrong with, so they are stripped. `No expiry` sends `null`.
+ * Preset -> ISO-8601 UTC with seconds (`...SSZ`); minute precision and
+ * milliseconds are 400s. `none` sends null.
  */
 function expiresAtForPreset(preset: ExpiryPreset, now: Date = new Date()): string | null {
   if (preset === 'none') return null;
@@ -599,23 +486,9 @@ function expiresAtForPreset(preset: ExpiryPreset, now: Date = new Date()): strin
 }
 
 /**
- * The revealed-key field — its own component so the window-dimension
- * subscription that sizes the display chunks is mounted ONLY while a
- * created key is on screen. The sheet (and the tab root) previously read
- * `useWindowDimensions` for their whole lifetime, so every Android
- * keyboard resize / split-screen drag re-rendered the hidden form (and,
- * via the root, the whole list) even though only the reveal consumes the
- * width. Mounted solely in the reveal branch, a resize re-renders just
- * this small subtree; rotation while revealed still re-chunks because
- * this child subscribes itself.
- *
- * The key text's block reserves the revealed height in BOTH states
- * (`ceil(key.length / chunkSize)` mono lines): masked is one line of
- * bullets, revealed is four-plus, and without the reserve Show/Hide
- * jumped the meta line, Copy and "I've saved it" ~54dp (far more at
- * large Dynamic Type) mid-task on the most sensitive screen in the app.
- * The caption sits below the reserved block, so the swap now exchanges
- * glyphs in place.
+ * Own component so the window-dimension subscription exists only while a
+ * created key is on screen. The key block reserves its revealed height in
+ * both states, so Show/Hide swaps glyphs in place without layout jump.
  */
 function CreatedKeyReveal({
   createdKey,
@@ -634,11 +507,8 @@ function CreatedKeyReveal({
     theme.spacing,
     theme.type.mono.fontSize
   );
-  // RN scales a Text's line box by fontScale but never a dp style value, so
-  // the reserve must multiply by the same sanitised scale `revealedChunkSize`
-  // reads — a raw `mono.lineHeight` reserve matched the revealed text only
-  // at 1x and Show/Hide jumped the actions by the unscaled remainder at
-  // large Dynamic Type (the `useScaledLineHeight` house rule, States.tsx).
+  // RN scales Text line boxes by fontScale but not dp styles: scale the
+  // reserve by the same sanitised scale revealedChunkSize uses.
   const fontScaleSanitised = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
   const reservedKeyHeight =
     Math.ceil(createdKey.length / chunkSize) * theme.type.mono.lineHeight * fontScaleSanitised;
@@ -647,9 +517,7 @@ function CreatedKeyReveal({
       style={[
         styles.revealedKeyField,
         {
-          // One tonal step against the sunken outer Surface, at house
-          // hairline weight but borderStrong so the edge survives
-          // the thinner stroke (plain `border` on `surface` folds).
+          // borderStrong so the hairline edge survives on surface.
           borderWidth: theme.hairline,
           borderColor: theme.colors.borderStrong,
           borderRadius: theme.radius.sm,
@@ -702,14 +570,9 @@ function CreatedKeyReveal({
 }
 
 /**
- * The create flow, in two steps that must not be collapsed into one.
- *
- * Step 1 warns that the key is shown once, *before* the request is made — after
- * the fact the warning is a formality, because the user already holds the only
- * copy. Step 2 shows the secret with a copy action, a mask toggle, and a single
- * explicit dismissal; dismissing drops the string from component state *and*
- * resets the create mutation, because the response body — the only other place
- * the string exists — is cached there until the mutation is reset.
+ * Two-step create: warn before the POST, then reveal with copy + explicit
+ * dismissal. Dismissing drops the secret from state and resets the
+ * mutation (its cached response is the only other copy).
  */
 function CreateKeySheetInner({
   visible,
@@ -724,14 +587,6 @@ function CreateKeySheetInner({
 }) {
   const theme = useTheme();
   const captionHeight = useScaledLineHeight(theme.type.caption.lineHeight);
-  // `announce()` alone: its singleton live region speaks on web (RNW's
-  // announceForAccessibility is an empty stub) with clear+alternating-suffix
-  // repeat handling, and AccessibilityInfo speaks on native. A local region
-  // would double-speak on web, waste a root render per settled event on
-  // native, and swallow identical repeats — see the note above KeyFilter.
-  const say = useCallback((msg: string) => {
-    announce(msg);
-  }, []);
   const tier = useCredentialTier();
   const createKey = useCreateApiKey(tier);
 
@@ -741,32 +596,16 @@ function CreateKeySheetInner({
   const [reset, setReset] = useState<ResetChoice>('monthly');
   const [expiry, setExpiry] = useState<ExpiryPreset>('none');
   const [created, setCreated] = useState<CreatedApiKey | null>(null);
-  // Set synchronously in onSuccess before the screen-capture await, so the
-  // sheet cannot be dismissed (stranding the reveal + capture block on a
-  // hidden sheet) between mutation settle and reveal.
+  // Set synchronously in onSuccess so the sheet can't be dismissed mid-reveal.
   const [revealPending, setRevealPending] = useState(false);
-  // The reveal swaps in for the form in place, unmounting the Create button
-  // the user just pressed. Land focus on the reveal's warning (iOS
-  // accessibility focus, web DOM focus) so a screen-reader user starts
-  // at the warning and swipes on to the field and Copy; Android was
-  // already announced in onSuccess, and focusing there is a stub that
-  // would double-speak if paired with another announcement.
+  // The reveal replaces the pressed Create button: land focus on its
+  // warning heading so screen-reader users start there.
   const revealRef = useRef<any>(null);
-  // Pending-focus latch for the callback ref below: `created` flips in the
-  // same commit `Sheet` goes `secure`, and the secure gate renders no
-  // children until its async engage lands in a later commit — so an effect
-  // keyed on `created` alone runs while the reveal Text is unmounted and
-  // the focus move is a no-op. The effect arms the latch; the callback ref
-  // fires the move when the Text actually mounts.
+  // Latch: `created` flips before the secure gate mounts the reveal, so
+  // the callback ref fires the focus move when the heading actually mounts.
   const pendingRevealFocusRef = useRef(false);
-  // Deliver the latched reveal-focus move to a mounted heading node:
-  // iOS moves VoiceOver accessibility focus; web DOM-focuses the heading
-  // (it carries `tabIndex={-1}` there — see its render) because the
-  // focused Create button unmounts in the form→reveal swap and an
-  // unmanaged <body> landing leaves the next Tab to the focus trap's
-  // first descendant, the sheet's Close (the discard-the-secret
-  // control). Android keeps the `say()` announcement only
-  // (`setAccessibilityFocus` is an iOS-only stub there).
+  // iOS: VoiceOver focus. Web: DOM-focus the heading (tabIndex -1) so focus
+  // isn't stranded on <body>. Android: announcement only (focus is a stub).
   const deliverRevealFocus = useCallback((node: any) => {
     if (Platform.OS === 'ios') {
       const target = findNodeHandle(node) ?? node;
@@ -808,31 +647,19 @@ function CreateKeySheetInner({
   const [copied, setCopied] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Clipboard continuations are generation-guarded (resetForm/close bumps
-  // it): a slow write resolving after "I've saved it" must still register
-  // the secret for clearing, but must not announce or resurrect copied
-  // state on the hidden sheet.
+  // Generation-guards clipboard continuations after reset/close.
   const copyGenerationRef = useRef(0);
-  // The cap field, focused by the Name field's Next key (see its
-  // `onSubmitEditing` below) — `returnKeyType="next"` must actually move.
+  // Cap field ref for the Name field's Next key.
   const capInputRef = useRef<TextInput>(null);
-  // Set by the external-clear subscription below when a sibling tab wipes
-  // local data: the revealed secret must die with the wipe, and a create
-  // landing after it must not resurrect the reveal (see the gate in
-  // `handleCreate`'s continuation). Cleared when a new create starts.
+  // Set on sibling-tab wipe: the reveal must die with the wipe and a late
+  // create landing must not resurrect it. Cleared on new create.
   const externallyClearedRef = useRef(false);
-  // Synchronous single-flight latch for the create POST: `canSubmit` is
-  // render-derived state, and on a slow device a second activation can
-  // land before the disabled/loading commit — both presses would pass
-  // `canSubmit` and mint two live keys, orphaning the first secret.
-  // Set synchronously before `mutate()`, cleared on settle (error, the
-  // reveal landing, `resetForm`, unmount); the disabled/loading render
-  // stays as the visual layer only.
+  // Synchronous single-flight latch: render-derived disabled state can lag
+  // a second tap past `canSubmit`, which would mint two live keys.
   const createInFlightRef = useRef(false);
 
-  // `resetForm` clears the timer on the normal dismissal path, but this sheet
-  // is mounted for the lifetime of the tab, so leaving the tab with the timer
-  // still armed would fire it at a component that is going away.
+  // Clear the copied-feedback timer on unmount; the clipboard auto-clear
+  // timer deliberately survives (it touches no React state).
   useEffect(
     () => () => {
       if (copyTimer.current) clearTimeout(copyTimer.current);
@@ -843,25 +670,15 @@ function CreateKeySheetInner({
     []
   );
 
-  // §7.2: screen capture is blocked on the one surface that shows the raw key
-  // — screenshots, screen recordings and the iOS app switcher's snapshot. The
-  // block is engaged in `handleCreate`'s onSuccess *before* the plaintext is
-  // put on screen (an after-paint effect would leave the first frames
-  // capturable), and released the moment the key leaves the screen. The
-  // caption claims the block only when it actually engaged: web has no such
-  // API, and a platform that cannot block capture must not also break key
-  // creation — it just must not claim otherwise.
+  /**
+   * Screen capture is blocked before the plaintext lands (engaged in
+   * onSuccess, released when the key leaves). The caption claims the block
+   * only when it actually engaged; web has no such API.
+   */
   const [captureBlocked, setCaptureBlocked] = useState(false);
-  // Held through the shared ref-counted guard (`lib/screenCapture`), never
-  // direct prevent/allow: the platform flag is device-wide, so a direct
-  // `allowScreenCaptureAsync` here would clear `FLAG_SECURE` under any
-  // stacked holder (the root money-route hold, the secure Sheet's own
-  // engage). The connect.tsx toggleReveal pattern: `captureRequestedRef`
-  // is set synchronously in `onSuccess` *before* the acquire await and the
-  // release fn lives in `captureReleaseRef`, so an unmount landing inside
-  // that await releases the moment the hold resolves instead of stranding
-  // the block — or setting state on a gone sheet. `mountedRef` is the
-  // synchronous half of the same guard.
+  // Ref-counted guard only (never direct prevent/allow, which would clear
+  // FLAG_SECURE under stacked holders). Requested-flag set synchronously
+  // before the acquire await; unmount inside it releases on resolve.
   const mountedRef = useRef(true);
   const captureRequestedRef = useRef(false);
   const captureReleaseRef = useRef<(() => void) | null>(null);
@@ -871,10 +688,7 @@ function CreateKeySheetInner({
     captureReleaseRef.current = null;
     release?.();
   }, []);
-  // Unmount cleanup: registered from first mount, so it exists even while
-  // `acquireScreenCaptureProtection()` is still in flight — it clears the
-  // requested flag synchronously, and the await's continuation then
-  // releases instead of storing.
+  // Registered from first mount so an unmount mid-acquire still releases.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -896,11 +710,8 @@ function CreateKeySheetInner({
         : null
       : null;
 
-  // Every form control is disabled while the POST (or the screen-capture
-  // engage that precedes the reveal) is in flight: an edit landing then
-  // would be silently discarded by the reveal, which restates only the
-  // minted key — so a mid-flight cap/kind change could differ from the key
-  // actually created while the form appeared to accept it.
+  // Controls disabled while pending: a mid-flight edit would be silently
+  // discarded by the reveal, restating only the minted key.
   const formDisabled = createKey.isPending || revealPending;
   const canSubmit = name.trim().length > 0 && capError === null && !formDisabled;
 
@@ -925,14 +736,9 @@ function CreateKeySheetInner({
     }
   }, [releaseScreenCapture]);
 
-  // A sibling tab's disconnect / "delete all" broadcasts a credential
-  // clear; this tab's store settles disconnected and the clipboard
-  // registry resets, but the sheet's own `created` state has no such
-  // subscription — without this, the wiped tab could still display (and
-  // copy, re-registering auto-clear) the revealed key after the other tab
-  // was told local data was deleted. Keyed on the external-clear EVENT,
-  // not on credential status/epoch: a same-tab verdict flip mid-reveal
-  // must NOT reset the sheet (the landed secret stays shown by design).
+  // Sibling-tab wipe: kill the revealed secret with the wipe. Keyed on the
+  // external-clear event, not credential status — a same-tab verdict flip
+  // mid-reveal must not reset the sheet.
   const resetMutationRef = useRef(createKey.reset);
   useEffect(() => {
     resetMutationRef.current = createKey.reset;
@@ -949,48 +755,31 @@ function CreateKeySheetInner({
   );
 
   const handleClose = useCallback(() => {
-    // A `POST /keys` in flight is the only unrepeatable operation in the app:
-    // the raw key comes back exactly once. Closing now would drop that response
-    // on the floor with the server-side key already created, leaving a live
-    // credential nobody has ever seen. Every dismissal path — scrim, X, the
-    // Cancel button, the Android back button — funnels through here, so one
-    // guard covers all of them. `isPending` flips false on success or error, and
-    // at that point the sheet is showing the key or the error, and closing is
-    // safe again.
+    // Mid-POST close would drop the once-only secret while the server key
+    // already exists. All dismissal paths funnel here, so one guard covers
+    // scrim, X, Cancel and Android back.
     if (createKey.isPending || revealPending) return;
     // The secret dies with the sheet. It was never written anywhere else.
     resetForm();
-    // …except in the mutation cache. `POST /keys` returns the only copy of the
-    // secret in the response, and TanStack Query holds that response in
-    // `mutation.data` for the life of the component. Dropping component state
-    // alone therefore left the raw key sitting in a long-lived object that
-    // outlives the sheet, and nothing on screen said so. `reset()` returns the
-    // mutation to its idle state and the string with it.
+    // Also reset the mutation: its cached response holds the only other
+    // copy of the secret and would outlive the sheet.
     createKey.reset();
     onClose();
   }, [createKey, onClose, resetForm, revealPending]);
 
-  // Hardware/predictive back is not an explicit dismissal of the reveal: a
-  // reflexive back press on the one screen showing an unrepeatable secret
-  // must leave the secret on screen. The "I've saved it" button (and the X /
-  // scrim, which route through `onRequestClose`) remain the explicit ways out.
+  // Hardware back on the reveal is not a dismissal: announce and stay.
+  // Explicit dismissal routes through handleClose.
   const handleBackRequest = useCallback(() => {
     if (created) {
-      say('This key is shown once. Use “I have saved it” to close.');
+      announce('This key is shown once. Use “I have saved it” to close.');
       return;
     }
-    // The pending branch that lived here was dead code: while `dismissible`
-    // is false the Sheet routes back to `onBlockedBack`, never here. That
-    // prop (below) now carries the wait announcement; this handler only
-    // serves the dismissible states.
     handleClose();
-  }, [created, handleClose, say]);
+  }, [created, handleClose]);
 
   const handleCreate = useCallback(() => {
     if (!canSubmit) return;
-    // Synchronous single-flight latch (see the ref's note): checked and
-    // set here, before any render can commit the disabled state a
-    // second activation would otherwise slip past.
+    // Single-flight latch: checked/set synchronously before mutate().
     if (createInFlightRef.current) return;
     createInFlightRef.current = true;
     externallyClearedRef.current = false;
@@ -1005,26 +794,19 @@ function CreateKeySheetInner({
         onError: (err) => {
           createInFlightRef.current = false;
           if (isAmbiguousCreateFailure(err as ApiError)) {
-            say(
+            announce(
               'This key may already have been created. Close this sheet and check the key list before creating another.'
             );
           }
         },
         onSuccess: (result) => {
           setRevealPending(true);
-          // No announcement yet: the screen-capture engage below is
-          // async, and a sibling-tab wipe (or unmount) landing during it
-          // suppresses the reveal entirely — announcing "shown once"
-          // here would tell a screen-reader user a reveal happened
-          // that never does. The announcement moves into the gated
-          // continuation, immediately before the reveal lands.
+          // No announcement yet: the async capture engage (or a wipe/unmount
+          // during it) may suppress the reveal; announce only once it lands.
           void (async () => {
             let blocked = false;
-            // Synchronous, before the await (connect's toggleReveal refs):
-            // if this sheet unmounts while the engage is in flight, the
-            // unmount cleanup clears the flag and the continuation below
-            // releases the hold instead of storing it — no stranded
-            // `FLAG_SECURE`, no state on a gone sheet.
+            // Set before the await: an unmount mid-engage clears the flag and
+            // the continuation releases instead of storing the hold.
             captureRequestedRef.current = true;
             try {
               const release = await acquireScreenCaptureProtection();
@@ -1038,13 +820,9 @@ function CreateKeySheetInner({
                 return;
               }
               captureReleaseRef.current = release;
-              // A resolved acquire is not proof of full protection: web
-              // resolves a noop (no native flag exists there) and a failed
-              // iOS app-switcher engage — swallowed inside the guard —
-              // leaves the recents thumbnail capturable. Reconcile against
-              // the guard's gap report before claiming "blocked" (the
-              // connect screen's precedent); the caption below then takes
-              // its honest could-not-be-blocked branch for either gap.
+              // A resolved acquire isn't proof of full protection (web noop,
+              // failed iOS engage): reconcile with the gap report before
+              // claiming "blocked"; the caption takes its honest branch.
               blocked = Platform.OS !== 'web' && !hasCaptureProtectionGap();
             } catch {
               blocked = false;
@@ -1054,10 +832,8 @@ function CreateKeySheetInner({
               createInFlightRef.current = false;
               return;
             }
-            // Gates passed: the reveal is actually landing now, so the
-            // "shown once" announcement is honest — and the single-flight
-            // latch can clear (the form is replaced by the reveal).
-            say('Key created. It is shown once — it cannot be retrieved again.');
+            // Reveal is landing: announce now, clear the latch.
+            announce('Key created. It is shown once — it cannot be retrieved again.');
             createInFlightRef.current = false;
             setCaptureBlocked(blocked);
             setCreated(result);
@@ -1069,45 +845,31 @@ function CreateKeySheetInner({
         },
       }
     );
-  }, [canSubmit, capMode, createKey, expiry, name, parsedCap, reset, say]);
+  }, [canSubmit, capMode, createKey, expiry, name, parsedCap, reset]);
 
   const handleCopy = useCallback(() => {
     if (!created) return;
-    // The only sanctioned exit for the secret. The clipboard is the user's
-    // own paste target — never a log, never storage we control.
-    //
-    // §7.2 also asks for `{ android: { isSensitive: true } }` here. The pinned
-    // `expo-clipboard` (~57.0.2) has no such option — not in
-    // `SetStringOptions`, and not in the Android module, which builds the clip
-    // from `inputFormat` alone — so passing it would be a key the platform
-    // silently ignores while the app implied a protection it does not have.
-    // The auto-clear below is the mitigation this dependency *can* deliver,
-    // and the caption/announcement disclose that IME clipboard history may
-    // still retain the key until a sensitive-flag native patch ships.
+    // Only sanctioned exit for the secret (clipboard is the user's paste
+    // target, never a log/storage we control). Pinned expo-clipboard has
+    // no Android sensitive flag, so auto-clear is the mitigation and the
+    // disclosure says IME history may retain the key.
     const generation = ++copyGenerationRef.current;
     const keyAtCopy = created.key;
     void Clipboard.setStringAsync(keyAtCopy)
       .then((written) => {
         if (written === false) throw new Error('the clipboard refused the write');
-        // The registry is the sole owner of the compare-then-clear timer
-        // (survives this sheet closing, sweeps on foreground, wiped on
-        // disconnect) — no component-local duplicate. Registration runs
-        // unguarded: the secret really is on the clipboard even if the
-        // sheet closed while the write was in flight.
+        // Registry owns the compare-then-clear timer (survives sheet close).
+        // Registration is unguarded: the secret is on the clipboard even if
+        // the sheet closed mid-write.
         rememberCopiedSecret(keyAtCopy);
-        // A sibling-tab wipe landed while the write was in flight: it
-        // already reset the registry and reported local data deleted,
-        // so this late registration must not resurrect coverage (a
-        // fresh 60s timer + a re-persisted web comparator) over the
-        // just-wiped session's clipboard. Register-then-clear-now:
-        // the compare-then-clear blanks the clipboard only if it still
-        // holds this secret, and deletes the just-persisted comparator.
+        // Wipe landed mid-write: register-then-clear-now so the late
+        // registration doesn't resurrect coverage over the wiped session.
         if (externallyClearedRef.current) {
           void clearCopiedSecretNow();
           return;
         }
         if (generation !== copyGenerationRef.current || !mountedRef.current) return;
-        say(copiedKeyDisclosure());
+        announce(copiedKeyDisclosure());
         setCopied(true);
         setCopyFailed(false);
         void haptics.light();
@@ -1116,15 +878,14 @@ function CreateKeySheetInner({
       })
       .catch(() => {
         if (generation !== copyGenerationRef.current || !mountedRef.current) return;
-        // The copy is the only exit for a key that is about to be shown for the
-        // last time, so a swallowed failure is the worst possible outcome.
-        say(
+        // Copy is the only exit for a once-only key: failure must be loud.
+        announce(
           'Copy failed. Reveal the key with the Show the key button, then read it above and copy it by hand before closing — it will not be shown again.'
         );
         setCopied(false);
         setCopyFailed(true);
       });
-  }, [created, say]);
+  }, [created]);
 
   const createError = createKey.error ? (createKey.error as ApiError) : null;
 
@@ -1133,7 +894,7 @@ function CreateKeySheetInner({
       <Sheet
         visible={visible}
         onRequestClose={handleClose}
-        onBlockedBack={() => say('Please wait while your key is being created.')}
+        onBlockedBack={() => announce('Please wait while your key is being created.')}
         onBackRequest={handleBackRequest}
         dismissible={!createKey.isPending && !revealPending}
         returnFocus={{ ref: invokerRef, label: 'Create key' }}
@@ -1161,23 +922,15 @@ function CreateKeySheetInner({
                 tone="tertiary"
                 accessibilityRole="header"
                 accessibilityLabel="New key. Shown once — it cannot be retrieved again."
-                // Web: programmatically focusable so the latched reveal
-                // focus move (`deliverRevealFocus`) can DOM-focus this
-                // heading instead of stranding focus on <body> (whose
-                // next Tab lands on the sheet's Close). Native ignores it.
+                // Web: focusable so the latched reveal-focus move can DOM-focus it.
                 {...(Platform.OS === 'web' ? ({ tabIndex: -1 } as Record<string, unknown>) : null)}
               >
                 New key
               </Text>
               {/*
-              The revealed key is a non-selectable, display-chunked Text —
-              never a TextInput. A single-line field clipped most of a
-              ~73-char key off-screen (no manual-copy fallback), and a
-              selectable/editable field would let long-press Copy bypass
-              `handleCopy` and its clipboard auto-clear registry entirely.
-              Chunked lines make the whole key readable/transcribable by
-              hand; the Copy button (raw key) is the only clipboard exit.
-            */}
+                Non-selectable chunked Text, never a TextInput: manual copy must not
+                bypass handleCopy's auto-clear registry.
+              */}
               <CreatedKeyReveal
                 createdKey={created.key}
                 revealed={revealed}
@@ -1190,9 +943,7 @@ function CreateKeySheetInner({
                   formatTimestamp(created.created_at) === '—'
                     ? null
                     : formatTimestamp(created.created_at),
-                  // The minted cap/reset restated from the server record:
-                  // the form is disabled while the POST is in flight, so it
-                  // cannot disagree, and the reveal confirms what was made.
+                  // Minted cap/reset restated from the server record.
                   created.limit === null || created.limit === undefined
                     ? 'No spend cap'
                     : `${formatMoney(created.limit)} cap`,
@@ -1220,13 +971,9 @@ function CreateKeySheetInner({
                 />
               </View>
 
-              {/* Copy feedback and the capture warning stack independently: the
-                screenshot caveat must stay up while the plaintext is up, not
-                vanish behind the (2.2s or indefinite) copy result. */}
+              {/* Copy feedback and capture warning stack independently. */}
               {copyFailed ? (
-                // The copy is the only exit this screen offers, so a failure is
-                // not a quiet inconvenience — the user has to be told now, while
-                // the key is still readable.
+                // Failure must be loud while the key is still readable.
                 <Text variant="caption" tone="danger">
                   The clipboard refused the copy. Reveal the key with Show the key, then read it
                   above and copy it by hand before dismissing this screen — it will not be shown
@@ -1252,11 +999,8 @@ function CreateKeySheetInner({
               tone="warning"
               title="You will only see this key once"
               body={
-                // "In memory only" is the native truth. On web the copy
-                // registration persists a one-way SHA-256 comparator of the
-                // key in this tab's session storage (so a reload can still
-                // clear the clipboard) — say that here, read BEFORE the
-                // user copies the mint-once secret, not only in Settings.
+                // Web persists a one-way hash comparator (session storage) so a
+                // reload can still clear the clipboard: say so before copying.
                 Platform.OS === 'web'
                   ? 'OpenRouter returns the raw key exactly once, when it is created. This app shows it only here — it is not saved to this device, keychain, disk or log. If you copy it, the app keeps a one-way hash of it in this tab’s session storage until the copied key is cleared or this tab session ends, solely so a reload can still clear the clipboard. If you lose it, delete the key and create another.'
                   : 'OpenRouter returns the raw key exactly once, when it is created. This app shows it only here — it is not saved to this device, keychain, disk or log. If you copy it, the app holds it in memory for up to about a minute to clear the clipboard, then discards it. If you lose it, delete the key and create another.'
@@ -1272,10 +1016,7 @@ function CreateKeySheetInner({
               onChangeText={setName}
               placeholder={NAME_PLACEHOLDER}
               returnKeyType="next"
-              // The labelled Next key must actually advance: focus the cap
-              // field when it is mounted (capped mode); in uncapped mode
-              // there is no cap field, so dismiss the keyboard instead of
-              // stranding the labelled key as a no-op.
+              // Next must move: focus cap when mounted, else dismiss keyboard.
               onSubmitEditing={() => {
                 if (capMode === 'capped') capInputRef.current?.focus();
                 else Keyboard.dismiss();
@@ -1294,7 +1035,8 @@ function CreateKeySheetInner({
                 value={capMode}
                 onChange={(next) => {
                   setCapMode(next);
-                  if (next === 'uncapped') say('Warning: This key can spend the entire balance');
+                  if (next === 'uncapped')
+                    announce('Warning: This key can spend the entire balance');
                 }}
                 accessibilityLabel="Spend cap"
               />
@@ -1319,9 +1061,7 @@ function CreateKeySheetInner({
                 disabled={formDisabled}
                 hint="How much of your credits this key can spend. Choose No limit only if something else will stop it before it can spend your entire balance."
                 error={capError}
-                // 32 sits above any legitimate entry (`parseAmountInput`
-                // rejects the rest); the slice covers platforms that
-                // ignore `maxLength`.
+                // Slice covers platforms ignoring maxLength.
                 maxLength={32}
                 value={capText}
                 onChangeText={(text) => setCapText(text.slice(0, 32))}
@@ -1339,9 +1079,7 @@ function CreateKeySheetInner({
                 }
                 testID="create-key-cap"
                 footer={
-                  // Always-mounted slot at caption height (PreviousWindowNote
-                  // precedent): the exact-figure echo appears/disappears with
-                  // parse validity without shifting Reset/Save mid-typing.
+                  // Always mounted at caption height so parse validity doesn't shift layout.
                   <Text variant="caption" tone="tertiary" style={{ minHeight: captionHeight }}>
                     {parsedCap !== null ? '= ' + formatMoney(parsedCap, { compact: false }) : ''}
                   </Text>
@@ -1391,9 +1129,8 @@ function CreateKeySheetInner({
                 body="The request failed ambiguously, so a live key with this name may already exist even though its secret was never shown. Close this sheet and check the key list (and openrouter.ai/settings/keys) for a new key with this name before creating another — a landed-but-unseen key is live and its secret can never be shown again."
               />
             ) : null}
-            {/* No generic ErrorState under the ambiguous-create Notice: its
-              "try again" remedy would directly contradict the check-the-list
-              instruction above and risk a duplicate live key. */}
+            {/* No generic ErrorState here: its retry remedy would contradict
+              the check-the-list instruction and risk a duplicate key. */}
             {createError && !isAmbiguousCreateFailure(createError) ? (
               <ErrorState error={createError} compact announceOnMount />
             ) : null}
@@ -1436,11 +1173,8 @@ function CreateKeySheetInner({
 }
 
 /**
- * Memoised: the sheet is mounted for the tab's lifetime (outside every
- * `Screen` branch) with only `visible` / stable `onClose` / stable ref
- * props, so a root re-render per search keystroke or fetch-status flip
- * must not re-run this ~50-element form while the sheet is closed and
- * the RN `Modal` discards the output anyway.
+ * Memoised: mounted for the tab's lifetime with stable props, so root
+ * re-renders must not re-run the hidden form.
  */
 const CreateKeySheet = memo(CreateKeySheetInner);
 
@@ -1448,9 +1182,7 @@ const CreateKeySheet = memo(CreateKeySheetInner);
 
 function KeysCardSkeleton() {
   const theme = useTheme();
-  // Line-box heights scale with fontScale (RN scales Text line boxes,
-  // never dp style values): a raw token height reserves the 1x box and
-  // every row below shifts when real text lands at large Dynamic Type.
+  // Line-box heights scale with fontScale.
   const bodyHeight = useScaledLineHeight(theme.type.body.lineHeight);
   const captionHeight = useScaledLineHeight(theme.type.caption.lineHeight);
   const calloutHeight = useScaledLineHeight(theme.type.callout.lineHeight);
@@ -1458,9 +1190,7 @@ function KeysCardSkeleton() {
     <SkeletonPulse style={{ gap: theme.spacing.md }}>
       {[0, 1, 2].map((i) => (
         <Surface key={i} level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.sm }}>
-          {/* Title/subtitle column beside the right-aligned spend value,
-              mirroring the real row's geometry so the meter track below
-              lands at its real offset when data arrives. */}
+          {/* Mirrors the real row's geometry so the meter lands in place. */}
           <View style={{ flexDirection: 'row', gap: theme.spacing.md }}>
             <View style={{ flex: 1, minWidth: 0, gap: theme.spacing.sm }}>
               <Skeleton width="55%" height={bodyHeight} />
@@ -1478,22 +1208,10 @@ function KeysCardSkeleton() {
 }
 
 /**
- * The credential-pending skeleton: the real pinned block (title +
- * caption, block Create, search, filter pills — ~230dp) reserved at its
- * real heights/gaps above the card skeletons, so cards do not teleport
- * down a full block when the credential resolves and the loaded branch
- * mounts the pinned controls. Heights are fontScale-scaled line boxes
- * with the real controls' minimums (44dp button / 48dp field), and the
- * container mirrors `styles.pinnedCreate` including its hairline edge.
+ * Search+filter bars and the pinned block reserved at real heights while
+ * pending, so cards don't teleport when the credential/data lands.
  */
-/**
- * The search field + filter pills reserved at their real heights while the
- * first read is pending. Shared by the credential-pending skeleton and the
- * loaded branch's pending state (which mounts the pinned title/Create but
- * not the search row — it keys off `keys.length > 0`): reserving the same
- * bars in both keeps the card top stationary across credential-pending →
- * loaded-pending → loaded instead of trading one teleport for two.
- */
+
 function KeysSearchSkeleton() {
   const theme = useTheme();
   const bodyHeight = useScaledLineHeight(theme.type.bodyStrong.lineHeight);
@@ -1550,14 +1268,8 @@ function KeysPendingSkeleton() {
 }
 
 /**
- * The checking+error branch, owning the volatile credential subscriptions
- * (`error` object identity and `isRevalidating` flip on every foreground
- * probe). The screen root reads only the boolean form (`error !== null`),
- * so a settled screen renders zero times per probe; when the gate fires,
- * only this child re-renders. The probe-retry latch lives here with the
- * branch it serves (Overview/Usage precedent): the store's isRevalidating
- * covers probes against a connected credential, so a retry from
- * checking+error needs its own busy state for up to its full probe.
+ * Checking+error branch; owns the volatile credential subscriptions and the
+ * probe-retry latch so the screen root reads only the boolean error form.
  */
 function CheckingErrorScreen({ createSheet }: { createSheet: React.ReactNode }) {
   const credentialError = useCredentialError();
@@ -1567,11 +1279,7 @@ function CheckingErrorScreen({ createSheet }: { createSheet: React.ReactNode }) 
   const [retrying, setRetrying] = useState(false);
   const retryCredential = useCallback(async () => {
     if (retryInFlightRef.current) return;
-    // The checking gate's pull-to-refresh lands here too, so the
-    // Retry-After gate must live in the handler, not only in the
-    // ErrorState button (which the pull bypasses entirely): every pull
-    // inside the named window would otherwise re-fire `GET /key` and earn
-    // a fresh full deadline. Mirrors Overview/Usage.
+    // Retry-After gate lives in the handler: pulls bypass the button's gate.
     if (credentialError && retryAfterRemainingMs(credentialError) > 0) return;
     retryInFlightRef.current = true;
     setRetrying(true);
@@ -1584,9 +1292,7 @@ function CheckingErrorScreen({ createSheet }: { createSheet: React.ReactNode }) 
   }, [verifyCredential, credentialError]);
   const busy = retrying || credentialVerifying;
 
-  // The parent gate read the boolean form; if the error cleared between
-  // that render and this one, fall back to the pending skeleton rather
-  // than an errorless ErrorState.
+  // Error cleared since the parent render: pending skeleton, not errorless ErrorState.
   if (!credentialError) {
     return (
       <>
@@ -1638,11 +1344,8 @@ interface KeysListEmptyProps {
 }
 
 /**
- * The list's empty component, owning the `useIsOnline` subscription: online
- * flips re-render only this branch, never the settled screen root. Online
- * is consulted here (and only here) because every consumer is presentational
- * branch selection — the paused-offline first load and the retained-empty
- * softening below.
+ * List empty component; owns `useIsOnline` so online flips re-render only
+ * this branch, never the screen root.
  */
 const KeysListEmpty = memo(function KeysListEmpty({
   isPending,
@@ -1695,16 +1398,12 @@ const KeysListEmpty = memo(function KeysListEmpty({
       />
     );
   }
-  // Retained-empty after a failed refresh: the last successful read said
-  // "no keys", but that read is stale or failed — say so instead of
-  // confirming emptiness the server last saw. The Create CTA stays.
+  // Retained empty after a failed/offline refresh: say it may be stale.
   if (retainedEmpty && (isError || !online)) {
     return (
       <EmptyState
         title="No keys in the last read"
-        // One copy per trigger: offline-only never attempted a refresh, so
-        // claiming it "failed" (and instructing a pull that cannot succeed
-        // offline) would be false. The error trigger keeps that wording.
+        // Offline never attempted a refresh, so it mustn't claim failure.
         body={
           isError
             ? 'The last successful read found no keys, but refreshing failed — this list may be out of date. Pull to refresh, or create a key if you need one now.'
@@ -1724,12 +1423,8 @@ const KeysListEmpty = memo(function KeysListEmpty({
 });
 
 /**
- * The list header/footer as memoised children (not inline literals):
- * `FlatList` reconciles `ListHeaderComponent`/`ListFooterComponent` on
- * every root render, and the inline elements rebuilt the FreshnessNote
- * (two date formats + its own tick), the warning Pressable and the
- * footer Button per render — per search keystroke included. With
- * primitive/stable props the memo bails and the subtrees reconcile once.
+ * Memoised header/footer: inline FlatList elements rebuilt these subtrees
+ * on every root render (per search keystroke included).
  */
 const KeysListHeader = memo(function KeysListHeader({
   dataUpdatedAt,
@@ -1749,12 +1444,7 @@ const KeysListHeader = memo(function KeysListHeader({
   const theme = useTheme();
   return (
     <View style={styles.header}>
-      {/* Rendered whenever a read has landed, fresh or stale: the note
-        owns its own 30s tick and focus snap, so its age escalates
-        while this tab sits open with no screen-level clock. (The
-        old gate re-stamped a screen clock on every read beside
-        `dataUpdatedAt`, so the age branch could essentially never
-        become true and the note was dead code while fresh.) */}
+      {/* Rendered whenever a read landed; the note owns its own tick. */}
       {dataUpdatedAt > 0 ? (
         <FreshnessNote timestamp={dataUpdatedAt} suffix="" error={error} />
       ) : null}
@@ -1776,20 +1466,13 @@ const KeysListHeader = memo(function KeysListHeader({
             focused?: boolean;
           }) => [
             styles.warningRow,
-            // Header instance only (the shared warningRow stays flush
-            // in the create sheet): inset to the card text column
-            // (gutter + lg) so the icon lines up with card titles,
-            // beside the bordered Notice below it.
+            // Header only: inset to the card text column.
             {
               minHeight: 44,
               borderRadius: theme.radius.sm,
               paddingHorizontal: theme.spacing.lg,
             },
-            pressed
-              ? { backgroundColor: theme.colors.surfacePressed }
-              : hovered
-                ? { backgroundColor: theme.colors.surfacePressed }
-                : null,
+            pressed || hovered ? { backgroundColor: theme.colors.surfacePressed } : null,
             focused
               ? {
                   outlineColor: theme.colors.accent,
@@ -1832,7 +1515,7 @@ const KeysListFooter = memo(function KeysListFooter({
 }: {
   hasVisible: boolean;
   /** Any loaded key's spend unreported: those keys sort last (never as
-   *  $0), so the sort claim must say so instead of reading absolute. */
+   *  $0), so the sort claim must announce so instead of reading absolute. */
   spendUnreported: boolean;
   onOpenSettings: () => void;
 }) {
@@ -1856,43 +1539,10 @@ const KeysListFooter = memo(function KeysListFooter({
   );
 });
 
-/**
- * The keys list's pull-to-refresh control, as a descendant of `Screen`.
- *
- * The screen component that returns `<Screen>` sits *outside* the
- * `ScreenRefreshDisabledContext` provider `Screen` renders, so the
- * deadline-retired disabled state is only readable inside the tree. The
- * shared `ScreenRefreshControl` is that reader: it gates the native
- * control with the same value the web pill uses and names the wait in the
- * pull title while held, and forwards `children` untouched — on Android
- * RN's `ScrollView` clones the refresh element with the `NativeScrollView`
- * as its child, so dropping `children` would drop the list itself.
- */
-function KeysRefreshControl({
-  refreshing,
-  onRefresh,
-  title,
-  children,
-}: {
-  refreshing: boolean;
-  onRefresh: () => void;
-  title?: string;
-  children?: React.ReactNode;
-}) {
-  return (
-    <ScreenRefreshControl refreshing={refreshing} onRefresh={onRefresh} title={title}>
-      {children}
-    </ScreenRefreshControl>
-  );
-}
-
 export default function KeysScreen() {
   const theme = useTheme();
-  // As on Models: the pinned title/create block is a non-scroll sibling, so
-  // under iOS native tabs it — not the list below it — must spend the part
-  // of the top inset the column did not already pad (`edgeTop - top`, 0
-  // wherever `Screen` already clears the bar). The list's
-  // `contentInsetAdjustmentBehavior="never"` prevents a second UIKit pad.
+  // Pinned block (non-scroll sibling) spends the leftover top inset;
+  // the list's contentInsetAdjustmentBehavior="never" prevents double-pad.
   const screenInsets = useScreenInsets();
   const pinnedTopPadding = Math.max(0, screenInsets.edgeTop - screenInsets.top);
   const tier = useCredentialTier();
@@ -1900,18 +1550,9 @@ export default function KeysScreen() {
   const credentialPending = useCredentialPending();
   const credentialStatus = useCredentialStore((s) => s.status);
   const credentialHasProfile = useCredentialStore((s) => s.profile !== null);
-  // Boolean form only: the error *object* is minted fresh per failed probe
-  // and `isRevalidating` flips per foreground verify — subscribing either at
-  // this root re-rendered the settled screen twice per foreground. The
-  // checking+error branch (`CheckingErrorScreen`) owns those subscriptions.
+  // Boolean form only: subscribing the error object / isRevalidating at the
+  // root re-rendered the settled screen per foreground probe.
   const credentialHasError = useCredentialStore((s) => s.error !== null);
-  // `announce()` alone (singleton web region + native AccessibilityInfo);
-  // no local live-region state — see the note above KeyFilter. Writing
-  // local state here re-rendered this ~690-line root for an invisible node
-  // on every settled search/filter announcement.
-  const say = useCallback((msg: string) => {
-    announce(msg);
-  }, []);
   const epoch = useCredentialEpoch();
   const warm = useTabWarm(7_000);
   const query = useApiKeys(tier, canManage && warm);
@@ -1935,26 +1576,16 @@ export default function KeysScreen() {
       setManualRefreshing(false);
     }
   }, [queryClient, query, canManage, warm]);
-  // No root `useIsOnline`: online is only consulted by the list-empty
-  // branches, which own the subscription (`KeysListEmpty`). No root
-  // `useWindowDimensions` either: key rows stack their chip under the
-  // spend value (no fixed slot to scale), so nothing at the root reads
-  // fontScale — every keyboard resize used to re-render the whole list
-  // over 100 rows for a number nothing consumed.
+  // No root useIsOnline/useWindowDimensions: nothing at the root consumes
+  // them, and both re-rendered the whole list for nothing.
   const [creating, setCreating] = useState(false);
-  // The Create invoker, held for the create Sheet's return-focus on
-  // dismiss (both invokers share it — the header button and the
-  // loaded-empty CTA are never mounted together: the header is
-  // suppressed exactly when the empty state carries the sole CTA).
+  // Create invoker for the Sheet's return-focus (both invokers share it;
+  // header and empty-state CTA are never mounted together).
   const createInvokerRef = useRef<View>(null);
-  // Stable sheet callbacks: `CreateKeySheet` is memoised on these props, so
-  // a fresh `onClose` per root render would defeat it (and the hidden
-  // sheet would re-run its form per search keystroke / fetch flip).
+  // Stable sheet callbacks so the memoised sheet doesn't re-run per render.
   const handleCloseCreate = useCallback(() => setCreating(false), []);
   const openCreate = useCallback(() => setCreating(true), []);
-  // Ref-backed stable retry for the memoised empty branch: `handleRefresh`
-  // itself changes identity with the query object, so the empty branch's
-  // `onRetry` goes through this latch instead of a fresh arrow per render.
+  // Ref-backed stable retry: handleRefresh identity changes with the query.
   const refreshRef = useRef(handleRefresh);
   useEffect(() => {
     refreshRef.current = handleRefresh;
@@ -1962,8 +1593,7 @@ export default function KeysScreen() {
   const stableRetry = useCallback(() => {
     void refreshRef.current();
   }, []);
-  // Memoised empty-state Create CTA: a fresh element per render defeated
-  // the memoised `KeysListEmpty` subtree reconciliation.
+  // Memoised empty-state Create CTA for the memoised empty branch.
   const createAction = useMemo(
     () => (
       <Button
@@ -1980,10 +1610,8 @@ export default function KeysScreen() {
   const deferredSearch = useDeferredValue(search);
   const needle = deferredSearch.trim().toLowerCase();
 
-  // The search and filter pills are pinned above the list (like Models), so
-  // refiltering from mid-scroll must also return the list to its top —
-  // otherwise the reader is stranded deep in a refiltered list whose first
-  // rows they never saw.
+  // Search/filter are pinned above the list: refiltering from mid-scroll
+  // must return to the top so first rows aren't stranded unseen.
   const listRef = useRef<FlatList<ApiKey>>(null);
   const scrollToTop = useCallback(() => {
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
@@ -1997,58 +1625,45 @@ export default function KeysScreen() {
     [scrollToTop]
   );
 
-  // Clearing search unmounts the focused clear IconButton (it only exists
-  // while the query is non-empty), so focus must land back on the input —
-  // Models precedent, both clears below.
+  // Clearing search unmounts the focused clear button: refocus the input.
   const searchInputRef = useRef<TextInput>(null);
+  const focusSearchForScreenReader = useCallback(() => {
+    if (Platform.OS !== 'ios') return;
+    const node = searchInputRef.current ? findNodeHandle(searchInputRef.current) : null;
+    const target = node ?? searchInputRef.current;
+    if (target != null) AccessibilityInfo.setAccessibilityFocus(target as never);
+  }, []);
   const focusSearchInput = useCallback(() => {
     searchInputRef.current?.focus();
-    if (Platform.OS === 'ios') {
-      const node = searchInputRef.current ? findNodeHandle(searchInputRef.current) : null;
-      if ((node ?? searchInputRef.current) != null)
-        AccessibilityInfo.setAccessibilityFocus((node ?? searchInputRef.current) as never);
-    }
-  }, []);
+    focusSearchForScreenReader();
+  }, [focusSearchForScreenReader]);
   const clearSearch = useCallback(() => {
     setSearch('');
     scrollToTop();
     focusSearchInput();
   }, [scrollToTop, focusSearchInput]);
-  // Button-driven clears (the filtered-empty state's "Clear search and
-  // filters") must land focus on the search input WITHOUT raising the
-  // keyboard over the freshly restored list the user tapped to see:
-  // accessibility-focus only (iOS VoiceOver move; on Android an
-  // announcement, since there is no equivalent silent focus move). The
-  // in-field clear above keeps the full `.focus()` — the keyboard is
-  // already up there and dropping it would strand the typist.
+  // Button-driven clears: accessibility-focus only, without raising the
+  // keyboard over the restored list (in-field clear keeps full focus()).
   const focusSearchInputForScreenReader = useCallback(() => {
     if (Platform.OS === 'ios') {
-      const node = searchInputRef.current ? findNodeHandle(searchInputRef.current) : null;
-      if ((node ?? searchInputRef.current) != null)
-        AccessibilityInfo.setAccessibilityFocus((node ?? searchInputRef.current) as never);
+      focusSearchForScreenReader();
     } else if (Platform.OS === 'web') {
-      // The pressed Clear button unmounts in the same commit, so an
-      // announcement-only branch strands keyboard focus on <body> and
-      // the next Tab restarts at the top. DOM-focus the (always
-      // mounted here) search input instead — `preventScroll` matches
-      // the in-field-clear precedent of landing without a jump; the
-      // input's own label carries the landing. No `say()` on web: the
-      // focus speech replaces it.
+      // Pressed button unmounts in this commit: DOM-focus the search input
+      // (preventScroll) instead of stranding focus on <body>.
       try {
-        // RN's ref type declares a no-arg native `focus`; on web the
-        // underlying DOM input accepts `FocusOptions`, hence the cast.
+        // Web DOM input accepts FocusOptions; RN's ref type doesn't declare it.
         (
           searchInputRef.current as unknown as {
             focus: (options?: { preventScroll?: boolean }) => void;
           } | null
         )?.focus({ preventScroll: true });
       } catch {
-        say('Search and filters cleared.');
+        announce('Search and filters cleared.');
       }
     } else {
-      say('Search and filters cleared.');
+      announce('Search and filters cleared.');
     }
-  }, [say]);
+  }, [focusSearchForScreenReader]);
   const clearFilters = useCallback(() => {
     setSearch('');
     setFilter('all');
@@ -2060,8 +1675,8 @@ export default function KeysScreen() {
     handleFilterChange('uncapped');
   }, [handleFilterChange]);
   const openKeySettings = useCallback(() => {
-    void openExternalOrSay(KEYS_URL, say, 'openrouter.ai/settings/keys');
-  }, [say]);
+    void openExternalOrSay(KEYS_URL, announce, 'openrouter.ai/settings/keys');
+  }, []);
 
   // Settled (deferred) search changes also land at the top; mount does not.
   const previousNeedleRef = useRef(needle);
@@ -2080,8 +1695,6 @@ export default function KeysScreen() {
   }, [epoch]);
 
   const keys = useMemo(() => (query.data ? sortBySpend(query.data) : []), [query.data]);
-  // At the assumed page size, "N keys" would be a count of a page presented as
-  // a count of an account. See `ASSUMED_KEYS_PAGE_SIZE`.
   const possiblyTruncated = keys.length >= ASSUMED_KEYS_PAGE_SIZE;
 
   const uncappedCount = useMemo(() => keys.filter((key) => !isKeyCapped(key)).length, [keys]);
@@ -2091,25 +1704,17 @@ export default function KeysScreen() {
     [keys.length, uncappedCount, disabledCount]
   );
 
-  // Spend figures are server-reported sums over purposes the server already
-  // computed; a key with unreported usage contributes nothing to a *sum*,
-  // and the header says nothing at all rather than calling that sum zero.
+  // Server-reported sums only: unreported usage contributes nothing to a
+  // sum, and the header omits the total rather than calling it zero.
   const spendUnreported = useMemo(
     () => keys.some((key) => key.usage === null || key.usage === undefined),
     [keys]
   );
-  // Saturated sum (lib/analytics `sumKeyUsage`): the header's
-  // Number.isFinite guard below still omits the figure when the total is
-  // non-finite (e.g. a NaN usage saturation preserves).
   const totalSpend = useMemo(() => sumKeyUsage(keys), [keys]);
   const genuineZeroSpend = keys.length > 0 && keys.every((key) => key.usage === 0);
 
-  // Aggregate headroom across capped keys (`summarizeKeyHeadroom` in
-  // lib/analytics): summed from the server's own `limit_remaining` figures
-  // only, and only when *every* eligible capped key reported one — a partial
-  // sum would understate the headroom while looking exact. "Expired" is
-  // judged as of the data's own timestamp, not a render-time clock read:
-  // the figure describes the page as fetched.
+  // Headroom only when every eligible capped key reported remaining
+  // (partial sums understate); "expired" judged as of the fetch time.
   const headroom = useMemo(
     () => summarizeKeyHeadroom(keys, query.dataUpdatedAt),
     [keys, query.dataUpdatedAt]
@@ -2122,26 +1727,19 @@ export default function KeysScreen() {
       return true;
     });
     if (!needle) return filtered;
-    // Raw name + sanitised label only — never `displayName`, whose
-    // "Unnamed key" fallback would match a nameless/labelless key for a
-    // search the filtered-empty copy says matches name and redacted
-    // label. The label goes through the same `sanitiseLabelFallback`
-    // the displayed title uses, so search matches what is shown (the
-    // raw label's control characters are stripped at the schema
-    // boundary, but the capped form only exists here).
+    // Raw name + sanitised label only (never displayName's fallback, which
+    // would match searches inconsistently with the empty-state copy).
     return filtered.filter((key) =>
       `${key.name ?? ''} ${sanitiseLabelFallback(key.label) ?? ''}`.toLowerCase().includes(needle)
     );
   }, [keys, filter, needle]);
 
-  // Announce the settled result count, debounced and only for an applied
-  // filter/search — the unfiltered list is the screen's resting state, not
-  // an event worth speaking on every refetch.
+  // Debounced settled-count announcement, applied filters/search only.
   useEffect(() => {
     if (query.isPending || query.isError) return;
     if (filter === 'all' && needle.length === 0) return;
     const id = setTimeout(() => {
-      say(
+      announce(
         `${visible.length} of ${keys.length}${possiblyTruncated ? '+' : ''} ${keys.length === 1 ? 'key' : 'keys'} shown`
       );
     }, 350);
@@ -2154,16 +1752,10 @@ export default function KeysScreen() {
     query.isPending,
     query.isError,
     possiblyTruncated,
-    say,
   ]);
 
-  // Double-tap guards (Models precedent): on a slow device the first tap's
-  // transition can lag well past 600ms, so a timestamp window either lets
-  // the duplicate stack anyway or blocks a deliberate re-tap after coming
-  // back. Each lock is set synchronously before its push, cleared when
-  // this tab regains focus (the user has returned, so a new tap is
-  // deliberate), and failsafes on a 1500ms timeout in case the push never
-  // navigates. Timers are cleared on unmount so none outlives the screen.
+  // Double-tap locks: set synchronously before push, cleared on refocus,
+  // 1500ms failsafe, timers cleared on unmount.
   const isFocused = useIsFocused();
   const openKeyLockRef = useRef(false);
   const openKeyLockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -2225,17 +1817,10 @@ export default function KeysScreen() {
 
       const createdLabel = formatTimestamp(item.created_at);
       const spendValue = formatMoney(item.usage);
-      // Capped with neither `limit_remaining` nor `usage` reported: the
-      // percent is `null`, and `formatPercent(null)` would paint a bare
-      // `— of cap` / `— of a $50 cap`. The honest statement is that the
-      // spend itself is unreported (carried once, by the cap segment).
+      // Capped but unreported: percent is null; say so instead of "— of cap".
       const capSpendUnreported = capped && summary.limitUsed === null;
-      // List-surface expiry: `expires_at` rides every list record (the
-      // detail screen already derives its chips from it), but the row
-      // never read it — an expired key was indistinguishable from a live
-      // one sighted AND spoken. Spoken always (both facts, nothing lost);
-      // visual chip precedence is disabled > expired > expiring-soon >
-      // uncapped in KeyRow, matching the detail screen's chips.
+      // Expiry chips spoken always; visual precedence in KeyRow matches
+      // the detail screen.
       const expiry = expiryState(item.expires_at);
       const accessibilityLabel = [
         title,
@@ -2250,9 +1835,7 @@ export default function KeysScreen() {
             ? `${capPercent} of a ${formatMoney(item.limit)} cap`
             : 'no spend cap',
         createdLabel === '—' ? null : `created ${createdLabel}`,
-        // The row's visible subtitle IS the destination for hash-less
-        // keys; the accessible wrap overrides child text, so the spoken
-        // label must carry where "not manageable here" can be managed.
+        // Hash-less rows: spoken label must carry the manage-at URL.
         manageable
           ? null
           : 'not manageable in this app — manage this key at openrouter.ai/settings/keys',
@@ -2260,10 +1843,7 @@ export default function KeysScreen() {
         .filter(Boolean)
         .join(', ');
 
-      // Unnamed keys fall back to the redacted label as their title
-      // (`displayName`), so prefixing the subtitle with the same label
-      // repeats it verbatim — lead with the date instead. Both-absent
-      // ("Unnamed key" title, no label) keeps the "No label" segment.
+      // Unnamed keys use the label as title; don't repeat it as subtitle.
       const nameBlank = !(item.name && item.name.trim().length > 0);
       const repeatsTitleAsLabel = nameBlank && !!(item.label && item.label.trim().length > 0);
 
@@ -2280,10 +1860,8 @@ export default function KeysScreen() {
               : 'Manage this key at openrouter.ai/settings/keys'
           }
           value={spendValue}
-          // No percent detail on capped rows: the meter caption directly
-          // below already states the same figure ("$10.00 of $50.00 · 20%")
-          // — printing it twice within ~30dp on the most-repeated element
-          // on screen. The spoken label above still carries the percent.
+          // No percent detail here: meter caption below states it (spoken
+          // label above still carries it).
           detail={capSpendUnreported ? 'spend unreported' : undefined}
           meterValue={summary.limitUsed}
           meterCaption={capped ? capMeterCaption(summary) : undefined}
@@ -2301,22 +1879,14 @@ export default function KeysScreen() {
     [openKey]
   );
 
-  // THE create sheet is mounted once, as a sibling outside every Screen
-  // branch below (same fragment position in each return), so a credential
-  // verdict flipping mid-create/mid-reveal — a foreground verify finding the
-  // key revoked — swaps the screen behind it without unmounting the sheet:
-  // the in-flight POST still delivers its secret, the reveal stays on
-  // screen, and the capture block stays owned by a live component.
+  // Create sheet mounted once outside every Screen branch, so a credential
+  // flip mid-create swaps the screen behind it without unmounting the sheet.
   const createSheet = (
     <CreateKeySheet visible={creating} onClose={handleCloseCreate} invokerRef={createInvokerRef} />
   );
 
-  // Probe failed with nothing persisted. The pending selector includes
-  // the settled checking+error shape (checking with no profile), so this
-  // branch is checked BEFORE the pending skeleton branch below — that
-  // ordering is what renders the ErrorState instead of a skeleton forever.
-  // The root reads only the boolean error form; the branch component owns
-  // the error/isRevalidating subscriptions and the retry latch.
+  // Checking+error must precede the pending skeleton (pending includes
+  // this shape); the branch owns error/isRevalidating subscriptions.
   if (credentialStatus === 'checking' && !credentialHasProfile && credentialHasError) {
     return <CheckingErrorScreen createSheet={createSheet} />;
   }
@@ -2325,13 +1895,8 @@ export default function KeysScreen() {
       <>
         <Screen
           testID="keys-screen"
-          // Pull-to-refresh parity with the data branch below: the gesture
-          // and the web pill acknowledge instead of going dead against a
-          // hung-but-online probe. `handleRefresh` is latch/Retry-After
-          // guarded and no-ops until the tier resolves (`!canManage || !warm`),
-          // so flip `manualRefreshing` here first to engage the spinner
-          // while pending, and clear it when the guarded call settles —
-          // when it proceeds, its own finally has already cleared it.
+          // Pull parity with the data branch: engage the spinner here;
+          // handleRefresh no-ops until the tier resolves.
           onRefresh={() => {
             setManualRefreshing(true);
             void handleRefresh().finally(() => setManualRefreshing(false));
@@ -2388,12 +1953,7 @@ export default function KeysScreen() {
       `${keys.length}${possiblyTruncated ? '+' : ''} ${keys.length === 1 ? 'key' : 'keys'}`
     );
     const plus = possiblyTruncated ? '+' : '';
-    // A total at the saturation ceiling (two huge reported usages
-    // overflowing the sum, clamped by `sumKeyUsage` to ±MAX_VALUE) would
-    // format as exponential garbage — and the raw overflow formatted as
-    // a bare dash, "—+ spent", reading as unreported where a value very
-    // much was. Omit the segment in both shapes; the Number.isFinite
-    // half still catches a NaN usage saturation preserves.
+    // Omit a saturated/non-finite total rather than formatting garbage.
     if (
       keys.length > 0 &&
       !spendUnreported &&
@@ -2415,25 +1975,19 @@ export default function KeysScreen() {
   const headerSummary = headerSummaryParts.join(' · ');
 
   const filtering = filter !== 'all' || needle.length > 0;
-  // A first load blocked before any data: errored, or still pending because
-  // the fetch is paused (offline). The paused shape never reaches `isError`,
-  // so it needs its own check everywhere the error shape is suppressed —
-  // otherwise the pinned Create and the "Loading keys…" caption outrank the
-  // offline error recovery below them.
+  // Blocked first load (errored or paused-offline): must outrank the
+  // pinned Create and loading caption.
   const firstLoadBlocked =
     query.data === undefined &&
     (query.isError || (query.isPending && query.fetchStatus === 'paused'));
-  // Loaded-empty: the EmptyState below carries the sole primary CTA. A
-  // first-load failure likewise suppresses it: the pinned full-width Create
-  // would outrank the ErrorState's retry, the only action that fixes the
-  // state. Retained-data refetch errors keep Create (keys exist).
+  // Loaded-empty carries the sole CTA; first-load failure suppresses the
+  // header Create so it can't outrank ErrorState retry.
   const showHeaderCreate = !(
     (!query.isPending && !(query.isError && !query.data) && !filtering && keys.length === 0) ||
     (query.isError && !query.data) ||
     firstLoadBlocked
   );
-  // Filtered-empty copy, qualified to the loaded page when the account may
-  // be truncated: "No keys match" must not read as an account-wide claim.
+  // Qualify filtered-empty copy when the page may be truncated.
   const loadedQualifier = possiblyTruncated ? ' in the loaded keys' : '';
   const filteredTitle =
     needle.length > 0 && filter !== 'all'
@@ -2452,15 +2006,8 @@ export default function KeysScreen() {
         ? 'Every loaded key is accounted for under this filter.'
         : 'Every key is accounted for under this filter.';
 
-  // One refresh pair for both pull surfaces: the Screen props reach only
-  // the web row on this `scroll={false}` screen, while native pulls land
-  // on the FlatList's own control below. That control's Retry-After gate
-  // now comes from Screen's deadline-retired hook, read by the
-  // `KeysRefreshControl` descendant inside `Screen` (this component sits
-  // outside its provider and cannot read it; a parent-computed boolean
-  // would stay disabled past the deadline until an unrelated re-render).
-  // The same last-updated title still rides on both surfaces (or iOS
-  // pulls here never show "Updated … ago").
+  // One refresh pair for both pull surfaces; the list control reads
+  // Screen's deadline-retired state via ScreenRefreshControl inside Screen.
   const refreshTitle = query.dataUpdatedAt > 0 ? formatLastUpdated(query.dataUpdatedAt) : undefined;
 
   return (
@@ -2484,10 +2031,8 @@ export default function KeysScreen() {
           style={[
             styles.pinnedCreate,
             {
-              // Hairline bottom edge (Models precedent): this ~230dp pinned
-              // block is taller than Models', and without an edge the list
-              // crops against an invisible boundary — cards vanish against
-              // the pills with only flow spacing marking the line.
+              // Hairline edge: without it the tall pinned block crops
+              // invisibly against the list.
               borderBottomWidth: theme.hairline,
               borderBottomColor: theme.colors.border,
               paddingTop: pinnedTopPadding + theme.spacing.sm,
@@ -2517,14 +2062,8 @@ export default function KeysScreen() {
               testID="create-key-button"
             />
           ) : null}
-          {/* Search and filters are pinned with the title/Create block, as on
-            Models: inside the list header they scroll away over dozens of
-            rows and can only be reached by scrolling all the way back.
-            While the first read is pending there are no keys yet, so the
-            real controls cannot mount — reserve their exact bars instead
-            (see `KeysSearchSkeleton`), or the cards jump down a search row
-            when the data lands. A blocked first load shows the error in
-            place of the controls, so it reserves nothing. */}
+          {/* Search/filters pinned with title/Create. While pending, reserve
+            their bars (KeysSearchSkeleton); a blocked load reserves nothing. */}
           {keys.length === 0 && query.isPending && !firstLoadBlocked ? (
             <SkeletonPulse accessibilityLabel={null}>
               <KeysSearchSkeleton />
@@ -2535,12 +2074,8 @@ export default function KeysScreen() {
                 variant="search"
                 inputRef={searchInputRef}
                 accessibilityLabel="Search keys by name or label"
-                // 512 is lossless: names/labels are schema-capped at 256
-                // code points, so a longer needle can never match a real
-                // field. The slice is belt-and-braces for platforms that
-                // ignore `maxLength` — an unbounded wrong-field paste
-                // must never land in controlled state to be lower-cased
-                // against every row per keystroke.
+                // 512 lossless (schema caps fields at 256 code points); slice
+                // covers platforms ignoring maxLength.
                 maxLength={512}
                 value={search}
                 onChangeText={(text) => setSearch(text.slice(0, 512))}
@@ -2565,22 +2100,16 @@ export default function KeysScreen() {
           ref={listRef}
           testID="keys-list"
           style={styles.flex}
-          // As on Models: the pinned block above the list (not this scroll
-          // view's content) is what clears the iOS top inset under
-          // `Screen`'s chrome contract, so UIKit must not pad this list
-          // again and leave a dead band under the pinned title/create row.
+          // Pinned block clears the inset; UIKit must not pad again.
           contentInsetAdjustmentBehavior="never"
           data={visible}
-          // Hash-less keys (bulk-provisioned rows the list cannot open) can
-          // share a label and a second-precision `created_at`, so the index is
-          // the duplicate-safe tiebreaker of last resort.
+          // Index is the duplicate-safe tiebreaker for hash-less rows.
           keyExtractor={(item, index) =>
             item.hash ? item.hash : `${item.label ?? ''}|${item.created_at ?? ''}|${index}`
           }
           renderItem={renderItem}
           ItemSeparatorComponent={ItemSeparator}
-          // No `getItemLayout`: capped and uncapped rows are different heights
-          // by design, and a constant would be wrong for one of them.
+          // No getItemLayout: capped/uncapped rows differ in height.
           initialNumToRender={6}
           maxToRenderPerBatch={5}
           windowSize={3}
@@ -2590,7 +2119,7 @@ export default function KeysScreen() {
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.listContent}
           refreshControl={
-            <KeysRefreshControl
+            <ScreenRefreshControl
               refreshing={manualRefreshing || (query.isRefetching && !query.isPending)}
               onRefresh={() => void handleRefresh()}
               title={refreshTitle}
@@ -2613,10 +2142,7 @@ export default function KeysScreen() {
               pausedFetch={query.fetchStatus === 'paused'}
               isError={query.isError}
               error={(query.error as ApiError | null) ?? null}
-              // Paused is NOT busy: `KeysListEmpty` passes it as the
-              // ErrorState `paused` prop (disabled, no perpetual
-              // spinner); folding it into busy here left the offline
-              // retry spinning and busy-announced forever.
+              // Paused is not busy (`paused` prop on ErrorState).
               retryBusy={query.isFetching || manualRefreshing}
               filtering={filtering}
               filteredTitle={filteredTitle}
@@ -2648,13 +2174,8 @@ function ItemSeparator() {
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   meterRow: { marginTop: -4 },
-  // `flexWrap` plus an explicit basis (rather than `flex: 1`, whose basis is
-  // 0% and therefore never wraps) so a long label gets a full-width button on
-  // a 320pt phone instead of an ellipsised one.
-  // `stretch`, not `center`: Button's wrapper carries this row's layout
-  // and its Pressable stretches to fill it, so a partner whose label
-  // wraps to two lines at large Dynamic Type grows its sibling to the
-  // same height instead of leaving it floating centre-aligned.
+  // flexBasis (not flex:1) so long labels wrap full-width; stretch so a
+  // wrapped partner grows its sibling to the same height.
   sheetActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'stretch', gap: 12 },
   revealedKeyField: {
     flexDirection: 'row',
@@ -2666,14 +2187,8 @@ const styles = StyleSheet.create({
   sheetButtonWide: { flexBasis: 168 },
   warningRow: { flexDirection: 'row', alignItems: 'center', gap: Spacing.sm },
   warningText: { flexShrink: 1 },
-  // Three equal flex thirds share the row instead of shrink-wrapping and
-  // orphaning the last pill onto a ragged second line (growing the pinned
-  // header ~52dp) at 360dp with 100+ counts. The pill LABEL wraps to two
-  // lines (see `numberOfLines={2}`) rather than ellipsising the count at
-  // large type: "Uncapped · 12" needs ~105dp at 1.3x against an ~88dp
-  // third at 360dp, so truncation hit exactly the low-vision users the
-  // larger type serves — and the visible label stopped matching the
-  // spoken one.
+  // Equal thirds; pill label wraps to two lines instead of ellipsising
+  // the count at large type.
   filterRow: { flexDirection: 'row', gap: Spacing.sm },
   filterPill: {
     flex: 1,
@@ -2685,11 +2200,7 @@ const styles = StyleSheet.create({
   },
   filterPillText: { textAlign: 'center' },
   filterPillSelected: { fontWeight: '700' },
-  pressedPill: {},
-  // The 640 cap mirrors `Screen`'s scroll-content cap (and the workspaces
-  // list): pixel-identical at phone widths, centred and readable on
-  // tablet/web, where `scroll={false}` would otherwise stretch the pinned
-  // create row and the list edge to edge.
+  // 640 cap mirrors Screen's content cap (centred on tablet/web).
   pinnedCreate: {
     maxWidth: 640,
     width: '100%',
@@ -2709,7 +2220,6 @@ const styles = StyleSheet.create({
   header: { paddingTop: Spacing.sm, paddingBottom: Spacing.md, gap: Spacing.md },
   separator: { height: Spacing.sm },
   footer: { paddingTop: Spacing.lg, gap: Spacing.sm, paddingBottom: Spacing.sm },
-  // Header warning row only: grow the caption so the trailing chevron sits
-  // at the row's end edge, marking the caption as a tappable row at rest.
+  // Grow caption so the trailing chevron sits at the row's end edge.
   headerWarningText: { flexGrow: 1 },
 });

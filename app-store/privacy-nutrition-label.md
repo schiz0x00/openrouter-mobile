@@ -147,7 +147,7 @@ The credential profile is the row that makes the "Identifiers → User ID" answe
 honest one: `creator_user_id` comes back on `GET /api/v1/key` and is written to
 `or.credentialProfile.v1`, where it stays — it is never sent anywhere. What is sent
 on every authenticated request is the API key itself (`Authorization: Bearer …`,
-via `attempt()` in `src/lib/api/client.ts` line 647, and via the connect/verify
+via `attempt()` in `src/lib/api/client.ts` line 426, and via the connect/verify
 `probeKey` fetch in `src/state/credential.ts` for that one pre-vault check), from
 which OpenRouter derives the account server-side.
 
@@ -169,7 +169,7 @@ image cache.
 
 Two fixed attribution headers, none of which contains information about the user, plus
 the user's own API key on authenticated account requests. `ATTRIBUTION_HEADERS` in
-`src/lib/api/client.ts` lines 63-66:
+`src/lib/api/client.ts` lines 33-36:
 
 ```
 HTTP-Referer:       https://openrouter.ai/settings/keys
@@ -180,7 +180,7 @@ These are OpenRouter's public app-ranking attribution fields. They are set to co
 build time; there is no per-user value, and they are not read from device state. One
 further header is conditional, not constant: `X-OpenRouter-App-Visibility: hidden` is
 sent only when the user turns on the marketplace-visibility toggle in Settings
-(`appHiddenFromMarketplace` in `attempt()` in `src/lib/api/client.ts` line 540). Sent on every
+(`appHiddenFromMarketplace` in `attempt()` in `src/lib/api/client.ts` line 371). Sent on every
 client API request — account, public catalog, provider lists and the connect check.
 Logo image loads themselves send neither header.
 

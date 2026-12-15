@@ -1,24 +1,10 @@
 /**
- * TextField contracts (W1-5):
- *   - Focus switches the border to accent; an error switches it to danger
- *     (error wins over focus); a flagged warning switches it to warning
- *     (beats focus, loses to error). Placeholder, selection and cursor are
- *     themed. `inputFontSize` overrides the token size when a caller needs
- *     the web-build focus-zoom guard (16 on credential fields).
- *   - minHeight 48 floor, never a fixed height — multiline grows the field.
- *   - Hint+error are composed onto the real input's accessibilityHint, over
- *     the visible label as its accessibilityLabel.
- *   - The error announces on string transition only (ref compare), never
- *     per keystroke while the same error stands.
- *   - The hint/error slot reserves the hint's rendered height as its
- *     minHeight floor — line count × caption lineHeight × fontScale,
- *     derived per render, with an error-supplied field pre-seeded at one
- *     scaled line — so an error swapping in cannot jump the content
- *     below at any Dynamic Type size; the row is a sunken surface
- *     context, so its eye/clear buttons press to the sunken fill.
- *   - Search variant rests with a visible hairline like the other variants
- *     (focus only recolours it to accent), with a clear button gated on
- *     value && onClear; the secure toggle calls onSecureToggle.
+ * TextField contracts: focus/error/warning border priority; themed
+ * placeholder/selection/cursor (+ `inputFontSize` override); minHeight 48
+ * floor; hint/error composed onto the input's accessibilityHint; error
+ * announces on transition only; hint-height slot reserve (scaled,
+ * pre-seeded when `error` is supplied); search clear + secure toggles;
+ * web aria semantics and inert (non-editable) behaviour.
  */
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
@@ -47,10 +33,8 @@ function flatten(node: { props: { style?: unknown } }): Record<string, unknown> 
 
 /**
  * Flatten the composite `Pressable`'s style callback for `host` at a given
- * press state (the `Button.test.tsx` pattern): RNTL's tree is host-only and
- * the host's style arrives pre-resolved at idle, so walk the fiber chain to
- * the nearest `Pressable` fiber carrying the function style and invoke it
- * directly.
+ * press state: walk the fiber chain to the nearest `Pressable` fiber
+ * carrying the function style and invoke it directly.
  */
 function flatPressableStyle(
   host: unknown,
@@ -116,14 +100,44 @@ function field(error?: string | null) {
   );
 }
 
+function slotOf(node: { parent?: unknown }): Record<string, unknown> {
+  return flatten(node.parent as never);
+}
+
+function collectMinHeights(root: unknown): (number | undefined)[] {
+  const found: (number | undefined)[] = [];
+  const walk = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return;
+    const current = node as { props?: { style?: unknown }; children?: unknown };
+    found.push(flatten(current as never).minHeight as number | undefined);
+    const children = current.children;
+    if (Array.isArray(children)) children.forEach(walk);
+    else if (children && typeof children === 'object') walk(children);
+  };
+  walk(root);
+  return found;
+}
+
+function withWebOS<T>(run: () => Promise<T>): Promise<T> {
+  const platform = Platform as unknown as { OS: string };
+  const original = platform.OS;
+  platform.OS = 'web';
+  return run().finally(() => {
+    platform.OS = original;
+  });
+}
+
+function mockAnnounce() {
+  return jest.spyOn(AccessibilityInfo, 'announceForAccessibility').mockImplementation(() => {});
+}
+
 describe('TextField focus and error chrome', () => {
   it('switches the border to accent on focus and back on blur', async () => {
     await renderInTheme(field());
     const input = screen.getByTestId('field');
     const row = () => flatten(input.parent as never);
 
-    // Resting (non-search) border is borderStrong, matching the search
-    // variant's rest state — never the paler `border` token.
+    // Resting border is borderStrong for every variant.
     expect(eitherBorderStrong).toContain(row().borderColor);
     expect(row().minHeight).toBe(themes.light.spacing.huge);
     expect(row().height).toBeUndefined();
@@ -238,32 +252,23 @@ describe('TextField focus and error chrome', () => {
 
 describe('TextField hint/error slot reserve and sunken row', () => {
   it('reserves the hint height as the slot floor so an error swap cannot jump it', async () => {
-    // The error swap below is a genuine announcement transition; absorb it
-    // here so its call cannot leak into the announcement suite's spy.
-    const announce = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    // Absorb the swap announcement so it cannot leak into other spies.
+    const announce = mockAnnounce();
     try {
       const { rerender } = await renderInTheme(field());
       const hint = screen.getByText('Paste the key', { includeHiddenElements: true });
-      const slotOf = (node: { parent?: unknown }) => flatten(node.parent as never);
 
       const scale = windowFontScale();
       const eitherTwoLines = eitherScaledCaption(2, scale);
 
-      // `field()` hands the slot an `error` prop (null while valid), so
-      // before the first layout the reserve is the pre-seeded one scaled
-      // line, not a shrink-wrap.
+      // `field()` supplies `error` (null), so the reserve pre-seeds one line.
       expect(eitherScaledCaption(1, scale)).toContain(slotOf(hint).minHeight);
 
-      // The hint wraps to two lines: the slot floor becomes 2 × caption
-      // lineHeight × fontScale (the jest window's scale is 2, so the
-      // unscaled product would read half the real two-line hint).
+      // Two-line hint: floor is 2 × caption lineHeight × fontScale.
       await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}, {}] } });
       await waitFor(() => expect(eitherTwoLines).toContain(slotOf(hint).minHeight));
 
-      // The captured count is a floor: a later one-line rewrap must not
-      // shrink the slot under a standing/future error.
+      // The floor only rises: a one-line rewrap must not shrink it.
       await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}] } });
       expect(eitherTwoLines).toContain(slotOf(hint).minHeight);
 
@@ -275,27 +280,20 @@ describe('TextField hint/error slot reserve and sunken row', () => {
       expect(eitherTwoLines).toContain(slotOf(errorText).minHeight);
     } finally {
       announce.mockRestore();
-      announce.mockClear();
     }
   });
 
   it('scales the reserve by fontScale, so the slot holds at 2x across a hint-to-error swap', async () => {
-    const announce = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
-    // Installed before mount: the shared scale store re-syncs from
-    // `Dimensions.get` when its first subscriber mounts (the States /
-    // Controls fontScale pattern), so the first commit already reads 2x.
+    const announce = mockAnnounce();
+    // Installed before mount so the first commit already reads 2x.
     const dimensionsSpy = jest
       .spyOn(Dimensions, 'get')
       .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 2 }) as never);
     try {
       const { rerender } = await renderInTheme(field());
       const hint = screen.getByText('Paste the key', { includeHiddenElements: true });
-      const slotOf = (node: { parent?: unknown }) => flatten(node.parent as never);
       await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}, {}] } });
-      // Two real caption lines at 2x are 2 × 18 × 2 = 72dp; the old
-      // unscaled capture reserved 36dp — half its own hint.
+      // Two caption lines at 2x, scaled.
       const expected = eitherScaledCaption(2, 2);
       await waitFor(() => expect(expected).toContain(slotOf(hint).minHeight));
       const reserved = slotOf(hint).minHeight;
@@ -306,16 +304,12 @@ describe('TextField hint/error slot reserve and sunken row', () => {
     } finally {
       dimensionsSpy.mockRestore();
       announce.mockRestore();
-      announce.mockClear();
     }
   });
 
   it('re-derives the reserve when the font scale moves mid-session, instead of freezing a dp height', async () => {
-    // The single shared Dimensions subscription is refcounted, so a mock
-    // installed before mount captures it; each change event carries a
-    // full window frame, exactly as RN delivers them (the Display
-    // MoneyDisplay pattern). The captured dp product froze at first
-    // layout; the count-derived reserve must follow the scale.
+    // Mock installed before mount captures the shared subscription; the
+    // reserve must follow mid-session scale changes.
     const changeHandlers: ((event: {
       window: { width: number; height: number; scale: number; fontScale: number };
       screen: { width: number; height: number; scale: number; fontScale: number };
@@ -330,7 +324,6 @@ describe('TextField hint/error slot reserve and sunken row', () => {
     try {
       await renderInTheme(field());
       const hint = screen.getByText('Paste the key', { includeHiddenElements: true });
-      const slotOf = (node: { parent?: unknown }) => flatten(node.parent as never);
       await fireEvent(hint as never, 'onTextLayout', { nativeEvent: { lines: [{}, {}] } });
       // Seeded from the environment's window fontScale (2 in jest).
       await waitFor(() =>
@@ -354,22 +347,7 @@ describe('TextField hint/error slot reserve and sunken row', () => {
   });
 
   it('pre-seeds one scaled line for an error-only field, so its first error cannot jump the sheet', async () => {
-    const announce = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
-    const minHeightsOf = (root: unknown): (number | undefined)[] => {
-      const found: (number | undefined)[] = [];
-      const walk = (node: unknown): void => {
-        if (!node || typeof node !== 'object') return;
-        const current = node as { props?: { style?: unknown }; children?: unknown };
-        found.push(flatten(current as never).minHeight as number | undefined);
-        const children = current.children;
-        if (Array.isArray(children)) children.forEach(walk);
-        else if (children && typeof children === 'object') walk(children);
-      };
-      walk(root);
-      return found;
-    };
+    const announce = mockAnnounce();
     const errorOnly = (error: string | null) => (
       <TextField
         label="Guardrail name"
@@ -383,11 +361,11 @@ describe('TextField hint/error slot reserve and sunken row', () => {
     try {
       const { rerender } = await renderInTheme(errorOnly(null));
       const seeded = eitherScaledCaption(1, windowFontScale());
-      // No hint exists to capture from and no error stands yet, but the
-      // `error` prop is supplied (null), so the empty slot already
-      // reserves its one scaled line.
+      // `error` supplied (null) pre-seeds one scaled line with no hint/error.
       expect(screen.queryByText('A guardrail needs a name.')).toBeNull();
-      expect(minHeightsOf(screen.toJSON()).some((h) => seeded.includes(h as number))).toBe(true);
+      expect(collectMinHeights(screen.toJSON()).some((h) => seeded.includes(h as number))).toBe(
+        true
+      );
 
       await rerender(<ThemeProvider>{errorOnly('A guardrail needs a name.')}</ThemeProvider>);
       const errorText = screen.getByText('A guardrail needs a name.', {
@@ -396,7 +374,6 @@ describe('TextField hint/error slot reserve and sunken row', () => {
       expect(seeded).toContain(flatten(errorText.parent as never).minHeight);
     } finally {
       announce.mockRestore();
-      announce.mockClear();
     }
   });
 
@@ -411,16 +388,7 @@ describe('TextField hint/error slot reserve and sunken row', () => {
         testID="search-field"
       />
     );
-    const minHeights: (number | undefined)[] = [];
-    const walk = (node: unknown): void => {
-      if (!node || typeof node !== 'object') return;
-      const current = node as { props?: { style?: unknown }; children?: unknown };
-      minHeights.push(flatten(current as never).minHeight as number | undefined);
-      const children = current.children;
-      if (Array.isArray(children)) children.forEach(walk);
-      else if (children && typeof children === 'object') walk(children);
-    };
-    walk(screen.toJSON());
+    const minHeights = collectMinHeights(screen.toJSON());
     // No caption reserve anywhere: the field pre-seed is keyed on the
     // `error` prop being supplied, which a search field never does.
     for (const seeded of eitherScaledCaption(1, windowFontScale())) {
@@ -445,9 +413,7 @@ describe('TextField hint/error slot reserve and sunken row', () => {
     const toggle = screen.getByLabelText('Show text');
     const pressed = flatPressableStyle(toggle, { pressed: true }).backgroundColor;
     const hovered = flatPressableStyle(toggle, { pressed: false, hovered: true }).backgroundColor;
-    // Inside the sunken field row the press/hover wash steps one token past
-    // `surfacePressed` (invisible on `surfaceSunken`) to
-    // `surfacePressedSunken` — either theme, never `surfacePressed`.
+    // Sunken rows press to `surfacePressedSunken`, never `surfacePressed`.
     expect(eitherSurfacePressedSunken).toContain(pressed);
     expect(eitherPressed).not.toContain(pressed);
     expect(hovered).toBe(pressed);
@@ -457,12 +423,9 @@ describe('TextField hint/error slot reserve and sunken row', () => {
 
 describe('TextField error announcement', () => {
   it('never announces an error that is already present at mount', async () => {
-    const announce = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announce = mockAnnounce();
     try {
-      // Server-derived error on first paint (e.g. an unnamed key's Name
-      // field): present at mount, so not a transition — silent.
+      // Error present at mount is not a transition: silent.
       const { rerender } = await renderInTheme(field('A key needs a name.'));
       expect(announce).not.toHaveBeenCalled();
 
@@ -501,9 +464,7 @@ describe('TextField error announcement', () => {
   });
 
   it('announces on transition only — re-renders with the same error stay silent', async () => {
-    const announce = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announce = mockAnnounce();
     try {
       const { rerender } = await renderInTheme(field());
       const withError = (value: string, error: string) => (
@@ -577,7 +538,7 @@ describe('TextField variants', () => {
     expect(onClear).toHaveBeenCalledTimes(1);
   });
 
-  it('refocuses the input after clear, because the clear button unmounts (#24)', async () => {
+  it('refocuses the input after clear, because the clear button unmounts', async () => {
     const onClear = jest.fn();
     const setFocusSpy = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
@@ -596,9 +557,7 @@ describe('TextField variants', () => {
           testID="search"
         />
       );
-      // The caller ref still lands on the host instance (it attaches
-      // directly when given), and its `focus` can be observed for the
-      // refocus call.
+      // The caller ref lands on the host instance; observe its `focus`.
       expect(inputRef.current).not.toBeNull();
       const focusSpy = jest.fn();
       (inputRef.current as unknown as { focus: () => void }).focus = focusSpy;
@@ -632,10 +591,7 @@ describe('TextField variants', () => {
         testID="search"
       />
     );
-    // The callback received the mounted instance (forwarded, not swallowed
-    // by the internal handle) — the shape the chosen-not-merged ref got
-    // wrong: the internal handle stayed null, so Clear fired `onClear` and
-    // the refocus silently no-opped.
+    // The callback received the mounted instance (merged, not swallowed).
     const mounted = callbackRef.mock.calls.map((call) => call[0]).filter(Boolean);
     expect(mounted.length).toBeGreaterThan(0);
     const focusSpy = jest.fn();
@@ -670,10 +626,7 @@ describe('TextField variants', () => {
       </ThemeProvider>
     );
     const { rerender } = await renderInTheme(search({ editable: false }));
-    // Pending-mutation callers pass `editable={!pending}`: the field is
-    // inert, so a live Clear (firing `onClear`, then refocusing a
-    // non-editable input and popping the keyboard) must not render beside
-    // it — mirroring the secure toggle's `editable !== false` gate.
+    // Inert fields must not offer a live Clear beside them.
     expect(screen.queryByLabelText('Clear text')).toBeNull();
     expect(onClear).not.toHaveBeenCalled();
     // `hasTrailingButton` derives from `showClear`, so with no button the
@@ -700,14 +653,12 @@ describe('TextField variants', () => {
     );
     const input = screen.getByTestId('search');
     const row = () => flatten(input.parent as never);
-    // Resting: a visible borderStrong hairline, exactly like the field
-    // variant — the field never reads as a borderless guess.
+    // Resting: borderStrong hairline, like the field variant.
     expect(row().borderWidth).toBe(themes.light.hairline);
     expect(eitherBorderStrong).toContain(row().borderColor);
 
     await fireEvent(input, 'focus');
-    // Focused: the same hairline recolours to the accent — keyboard focus
-    // on the primary web search control is visible in the colour change.
+    // Focused: the same hairline recolours to accent.
     expect(row().borderWidth).toBe(themes.light.hairline);
     expect(eitherAccent).toContain(row().borderColor);
 
@@ -779,10 +730,7 @@ describe('TextField variants', () => {
         testID="secret"
       />
     );
-    // A disabled credential field (pending verify/create, locked form) must
-    // not offer a live reveal that flips the parent's secure state and
-    // repaints the secret — and must not announce an enabled button beside
-    // a disabled input.
+    // No live reveal beside a disabled input.
     expect(screen.queryByLabelText('Show text')).toBeNull();
     expect(screen.queryByLabelText('Hide text')).toBeNull();
     expect(onSecureToggle).not.toHaveBeenCalled();
@@ -836,12 +784,12 @@ describe('TextField variants', () => {
     expect(screen.getByTestId('gen').props.accessibilityLabel).toBe('Generation ID');
   });
 
-  it('defaults autoCapitalize to none — pasted keys and ids are never re-cased (item 58)', async () => {
+  it('defaults autoCapitalize to none — pasted keys and ids are never re-cased', async () => {
     await renderInTheme(field());
     expect(screen.getByTestId('field').props.autoCapitalize).toBe('none');
   });
 
-  it('forwards an explicit autoCapitalize for free-text name fields (item 58)', async () => {
+  it('forwards an explicit autoCapitalize for free-text name fields', async () => {
     await renderInTheme(
       <TextField
         label="Name"
@@ -881,9 +829,7 @@ describe('TextField trailing-button height', () => {
     expect(screen.queryByLabelText('Clear text')).toBeNull();
 
     await rerender(search('a'));
-    // Clear button (36 native / 44 web) mounted: padding drops to xxs so
-    // content + padding no longer exceeds the 48 floor — the pinned
-    // controls below the search field do not jump on the first keystroke.
+    // Clear mounted: padding drops to xxs so the row stays at the floor.
     expect(screen.getByLabelText('Clear text')).toBeTruthy();
     expect(rowOf('search').minHeight).toBe(themes.light.spacing.huge);
     expect(rowOf('search').paddingVertical).toBe(themes.light.spacing.xxs);
@@ -938,15 +884,6 @@ describe('TextField trailing-button height', () => {
 });
 
 describe('TextField web semantics', () => {
-  function withWebOS<T>(run: () => Promise<T>): Promise<T> {
-    const platform = Platform as unknown as { OS: string };
-    const original = platform.OS;
-    platform.OS = 'web';
-    return run().finally(() => {
-      platform.OS = original;
-    });
-  }
-
   it('associates the rendered error text via aria-invalid + aria-describedby on web', async () => {
     await withWebOS(async () => {
       await renderInTheme(field('Invalid key'));
@@ -989,8 +926,7 @@ describe('TextField web semantics', () => {
       const input = screen.getByTestId('field');
       expect(input.props['aria-disabled']).toBe(true);
       expect(input.props.tabIndex).toBe(-1);
-      // editable={false} is kept (native parity); web gets the state too,
-      // instead of a focusable read-only edit box.
+      // Native parity: editable stays false alongside the web state.
       expect(input.props.editable).toBe(false);
       expect(input.props['aria-describedby']).toBeUndefined();
     });
@@ -1016,20 +952,8 @@ describe('TextField inert (editable) semantics + native duplicate stops', () => 
     importantForAccessibility: 'no-hide-descendants',
   };
 
-  function withWebOS<T>(run: () => Promise<T>): Promise<T> {
-    const platform = Platform as unknown as { OS: string };
-    const original = platform.OS;
-    platform.OS = 'web';
-    return run().finally(() => {
-      platform.OS = original;
-    });
-  }
-
   it('announces editable={false} as disabled natively and dims the ink (the pending-mutation path)', async () => {
-    // Every pending-mutation caller (guardrails, connect, BYOK) passes
-    // `editable={!pending}` and never `disabled`; keying the announced
-    // state on `disabled` alone read as a live edit box while typing was
-    // already rejected — invisible in every modality.
+    // `editable={false}` alone (the pending path) must announce disabled.
     await renderInTheme(
       <TextField
         label="API key"
@@ -1114,7 +1038,7 @@ describe('TextField inert (editable) semantics + native duplicate stops', () => 
   });
 });
 
-describe('web error live region (item 36)', () => {
+describe('web error live region', () => {
   it('mounts empty from first render and updates in place on error transition', async () => {
     const platform = Platform as unknown as { OS: string };
     const original = platform.OS;

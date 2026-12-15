@@ -1,15 +1,9 @@
 /**
  * Vault mutation ordering and read races.
  *
- * The vault is where the one secret lives, and every one of its bugs is silent:
- * a save that lands after a sign-out leaves a live key in the Keychain that the
- * app will happily reconnect at the next launch; a read that publishes a value
- * it read *before* a wipe undoes a delete the user was told had succeeded.
- *
- * None of that is visible to the screens, because the screens read the mirror
- * and the store, not the Keychain. So these tests drive the vault's own
- * accessors against a controllable store double — the only way to hold a write
- * or a read in flight while a later mutation lands.
+ * Driven against a controllable store double — the only way to hold a write
+ * or a read in flight while a later mutation lands (screens only see the
+ * mirror, so ordering bugs here are silent).
  */
 
 import { keyInfoSchema } from '../../api/schemas';
@@ -39,6 +33,12 @@ function defer<T>(): Deferred<T> {
 /** Lets every already-scheduled microtask and timer callback run. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+/** Parsed stored profile ({} when absent). */
+type StoredProfile = { label?: string; userId?: string; verifiedAt?: number };
+function storedProfile(storage: AsyncStorageDouble): StoredProfile {
+  return JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}') as StoredProfile;
+}
+
 type VaultModule = typeof import('../vault');
 
 interface SecureStoreDouble {
@@ -55,14 +55,7 @@ interface AsyncStorageDouble {
   removeItem: jest.Mock;
 }
 
-/**
- * A private instance of the vault (and of its stubbed stores) per test.
- *
- * The module keeps real state — the mirror, the generation counter, the
- * mutation queue — and a shared instance would let one test's still-queued
- * write run inside the next one. The maps are cleared as well, so this holds
- * whether or not Jest hands back a fresh mock module.
- */
+/** Fresh vault instance per test (module state would otherwise leak between tests). */
 function freshVault(platformOS?: 'ios' | 'android' | 'web'): {
   vault: VaultModule;
   secure: SecureStoreDouble;
@@ -209,7 +202,7 @@ describe('mutations apply in request order', () => {
 describe('a wipe that reported success cannot be undone by a read in flight', () => {
   it('does not republish a secret the keychain read outlives', async () => {
     const { vault, secure } = freshVault();
-    // The launch state: a credential is on the device, the mirror is empty.
+    // Credential on device, mirror empty (launch state).
     secure.__store.set(SECRET_STORAGE_KEY, KEY_A);
 
     const read = defer<string | null>();
@@ -218,9 +211,7 @@ describe('a wipe that reported success cannot be undone by a read in flight', ()
     const loading = vault.loadCredential();
     await vault.clearCredential();
 
-    // The read hands back the value it had already seen. Publishing it here is
-    // exactly the bug: the wipe said success, and the app keeps authenticating
-    // with the deleted key for the rest of the session.
+    // Publishing this stale value would undo the wipe.
     read.resolve(KEY_A);
 
     expect(await loading).toBeNull();
@@ -254,9 +245,7 @@ describe('a wipe that reported success cannot be undone by a read in flight', ()
     await vault.saveCredential(KEY_B, PROFILE_B);
     read.resolve(KEY_A);
 
-    // The read saw A, but by the time it could act on it the vault held B. A
-    // request built from this answer must be built on the current credential,
-    // not on the one the read happened to observe.
+    // The read saw A, but the vault now holds B — answer with B.
     expect(await loading).toBe(KEY_B);
     expect(await vault.loadCredential()).toBe(KEY_B);
   });
@@ -513,7 +502,7 @@ describe('stored profile validation', () => {
 
     const persisted = freshVault();
     await persisted.vault.persistProfile({ ...PROFILE_A, userId: ' ⁠x ' });
-    expect(JSON.parse(persisted.storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').userId).toBe('x');
+    expect(storedProfile(persisted.storage).userId).toBe('x');
   });
 
   it('caps the stored label at 256 code points', async () => {
@@ -531,17 +520,13 @@ describe('stored profile validation', () => {
     const { vault, storage } = freshVault();
     await vault.persistProfile({ ...PROFILE_A, label: '  ab\u202Ecd  ' });
 
-    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe('abcd');
+    expect(storedProfile(storage).label).toBe('abcd');
     expect(await vault.loadProfile()).toMatchObject({ label: 'abcd' });
   });
 
   it('masks a legacy raw-hash label on load, so the optimistic install never renders it', async () => {
-    // A pre-fix build persisted the server's raw key hash as the label. The
-    // connect/verify-time masking cannot reach it: `hydrate()` installs the
-    // stored profile as connected before any probe, and offline that raw
-    // 64-hex sat in the a11y tree indefinitely. The read boundary masks it
-    // run-only (no secret needed), in every disguise `maskApiKeyLabel`
-    // catches, and re-persists the masked form so the scrub reaches disk.
+    // Legacy profiles carry the raw hash as label; the read boundary masks
+    // it (no secret needed) and re-persists the masked form.
     const rawHash = '0123456789abcdef'.repeat(4); // 64 hex chars, ends `cdef`
     for (const legacyLabel of [
       rawHash,
@@ -558,23 +543,15 @@ describe('stored profile validation', () => {
 
       const profile = await vault.loadProfile();
       // The mask suffix keeps the run's own casing (upper-case hash \u2192 CDEF).
-      expect(profile?.label).toBe(
+      const expected =
         legacyLabel === rawHash.toUpperCase()
           ? 'Key \u2022\u2022\u2022\u2022CDEF'
-          : 'Key \u2022\u2022\u2022\u2022cdef'
-      );
+          : 'Key \u2022\u2022\u2022\u2022cdef';
+      expect(profile?.label).toBe(expected);
       expect(profile?.label).not.toContain(rawHash);
-      // The scrub is queued behind the read through `persistProfile`, so it
-      // lands a tick later \u2014 after which only the masked form is at rest.
+      // The scrub lands a tick later via the queued `persistProfile`.
       await settle();
-      const rested = JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}') as {
-        label?: string;
-      };
-      expect(rested.label).toBe(
-        legacyLabel === rawHash.toUpperCase()
-          ? 'Key \u2022\u2022\u2022\u2022CDEF'
-          : 'Key \u2022\u2022\u2022\u2022cdef'
-      );
+      expect(storedProfile(storage).label).toBe(expected);
     }
   });
 
@@ -583,9 +560,7 @@ describe('stored profile validation', () => {
     const rawHash = '0123456789abcdef'.repeat(4);
     await vault.persistProfile({ ...PROFILE_A, label: rawHash });
 
-    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe(
-      'Key \u2022\u2022\u2022\u2022cdef'
-    );
+    expect(storedProfile(storage).label).toBe('Key \u2022\u2022\u2022\u2022cdef');
     expect(await vault.loadProfile()).toMatchObject({ label: 'Key \u2022\u2022\u2022\u2022cdef' });
   });
 
@@ -680,9 +655,7 @@ describe('stored profile validation', () => {
     const { vault, storage } = freshVault();
     await vault.saveCredential(KEY_A, { ...PROFILE_A, verifiedAt: Date.now() + 3_600_000 });
     expect(await vault.loadProfile()).toMatchObject({ verifiedAt: undefined });
-    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}')).not.toHaveProperty(
-      'verifiedAt'
-    );
+    expect(storedProfile(storage)).not.toHaveProperty('verifiedAt');
 
     await vault.persistProfile({ ...PROFILE_A, verifiedAt: -1 });
     expect(await vault.loadProfile()).toMatchObject({ verifiedAt: undefined });
@@ -726,9 +699,7 @@ describe('post-wipe storage-write suppression', () => {
 
     // No queued write resurrects the profile key after a wipe sweep...
     expect(storage.setItem).toHaveBeenCalledTimes(writesAfterSave);
-    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe(
-      PROFILE_A.label
-    );
+    expect(storedProfile(storage).label).toBe(PROFILE_A.label);
     // ...but the in-memory mirror still serves this session.
     expect(await vault.loadProfile()).toMatchObject({ label: 'renamed-after-wipe' });
   });
@@ -745,14 +716,10 @@ describe('post-wipe storage-write suppression', () => {
     await vault.saveCredential(KEY_A, PROFILE_A);
 
     expect(storage.__store.has(PROFILE_STORAGE_KEY)).toBe(true);
-    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe(
-      PROFILE_A.label
-    );
+    expect(storedProfile(storage).label).toBe(PROFILE_A.label);
     // Later writes are no longer gated either.
     await vault.persistProfile({ ...PROFILE_A, label: 'after-reconnect' });
-    expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').label).toBe(
-      'after-reconnect'
-    );
+    expect(storedProfile(storage).label).toBe('after-reconnect');
   });
 
   it('a save superseded by a clear during its keychain write does not clear suppression', async () => {
@@ -798,17 +765,7 @@ describe('credential supersession primitives re-exported from the vault', () => 
   });
 });
 
-/**
- * The web build has no secure store, and that has to be true in the environment
- * the HTML is rendered in as well as in the browser.
- *
- * Static rendering runs this module in Node, where there is no `document`. The
- * predicate used to be a DOM check, so it answered "not web" while rendering
- * the web build: the served settings page claimed the key lived in the platform
- * keychain, the browser said memory-only, and that disagreement made React
- * discard the whole server-rendered tree on hydration. The platform is the
- * fact; a DOM is evidence of a browser, not of which platform this is.
- */
+/** Web has no secure store — true under static rendering (Node) too, not just in a browser. */
 describe('the web build holds the credential in memory only', () => {
   it('has a secure store off web', () => {
     const { vault } = freshVault();
@@ -1213,7 +1170,7 @@ describe('a mutation queued behind a wedged native op is bounded for its caller'
       jest.useRealTimers();
       write.resolve();
       for (let i = 0; i < 5; i++) await settle();
-      expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').userId).toBe('user-b');
+      expect(storedProfile(storage).userId).toBe('user-b');
     } finally {
       jest.useRealTimers();
     }
@@ -1283,7 +1240,7 @@ describe('profile writes are inside the queue ordering, not outside it', () => {
       removal.resolve();
       await saving;
       expect(secure.__store.get(SECRET_STORAGE_KEY)).toBe(KEY_B);
-      expect(JSON.parse(storage.__store.get(PROFILE_STORAGE_KEY) ?? '{}').userId).toBe('user-b');
+      expect(storedProfile(storage).userId).toBe('user-b');
     } finally {
       jest.useRealTimers();
     }

@@ -1,14 +1,7 @@
 /**
- * `ThemeGate` holds a blurred tab on its last theme and lets it catch up on
- * focus. These pin the three behaviours the tab layout depends on: a blurred
- * subtree does not re-render on a theme change, a focused one does, and a
- * blurred one renders the new theme (and new children) the moment it is
- * focused — with nothing unmounted in between.
- *
- * The last two tests pin the storage seam the `beforeEach` below relies on:
- * resetting must make the next mount re-read AsyncStorage (so a test can
- * seed a stored preference and observe hydration), and that fresh read must
- * re-settle the cache so later mounts behave as production mounts do.
+ * ThemeGate holds a blurred tab on its last theme and catches up on
+ * focus. Also pins the test seam: reset makes the next mount re-read
+ * AsyncStorage, and only the first mount after a reset does.
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -29,15 +22,9 @@ import {
   useThemePreference,
 } from '../ThemeProvider';
 
-// The post-wipe write suppression is process-lifetime and irreversible, so
-// this suite cannot flip the real flag without poisoning every later test
-// in the file: the gating test drives a mock behind a mutable flag instead
-// (the `States.test.tsx` pattern), reset in `beforeEach` below.
+// Mutable-flag mock of write suppression (real flag is irreversible):
+// clear fires the flush-on-lift callbacks, as the reconnect lift does.
 let mockWritesSuppressed = false;
-// The flush-on-lift registry behind the same mutable flag: the provider
-// registers its pending-preference replay here, and the mock's clear
-// fires it exactly as the real module's `clearAppStorageWritesSuppressed`
-// (the vault's reconnect lift) does.
 const mockRestoreCallbacks = new Set<() => void>();
 jest.mock('../../lib/storage/storageWriteSuppression', () => ({
   isAppStorageWriteSuppressed: () => mockWritesSuppressed,
@@ -76,8 +63,7 @@ function deferred<T>() {
 const counts = { renders: 0, mounts: 0 };
 
 function Probe({ label }: { label: string }) {
-  // Counted from an effect with no dependency list — one run per commit —
-  // rather than in the render body, which the hooks lint forbids mutating from.
+  // Counted from an effect (one run per commit); lint forbids mutating in render.
   React.useEffect(() => {
     counts.renders += 1;
   });
@@ -172,15 +158,10 @@ async function mount(initiallyFocused: boolean) {
 
 beforeEach(async () => {
   mockWritesSuppressed = false;
-  // Drop any restore registration a prior mount left behind: the reset
-  // below also clears the provider's pending preference, so a stale
-  // callback firing later in this test could only flush into a store
-  // this test did not set up.
+  // Drop stale restore registrations, reset cache + storage so a prior
+  // test's press can't become this test's seeded preference.
   mockRestoreCallbacks.clear();
   resetStoredThemePreferenceForTests();
-  // The seam clears the module cache; clearing storage too keeps a prior
-  // test's `setPreference` press from becoming this test's seeded preference
-  // now that the first mount after a reset genuinely re-reads storage.
   await AsyncStorage.clear();
   counts.renders = 0;
   counts.mounts = 0;
@@ -220,9 +201,7 @@ test('a blurred subtree catches up in place when focused', async () => {
 });
 
 test('the test seam makes the next mount re-read the stored preference', async () => {
-  // Settle the import-time read first, as a real second mount in a suite
-  // would encounter it: the seam, not the import read, must be what makes
-  // this mount look at storage again.
+  // Settle the import-time read first so the seam drives this re-read.
   await themePreferenceReady;
   resetStoredThemePreferenceForTests();
   await AsyncStorage.clear();
@@ -250,9 +229,7 @@ test('only the first mount after a reset re-reads storage', async () => {
   await waitFor(() => expect(first.getByTestId('preference').props.children).toBe('dark'));
   await first.unmount();
 
-  // Storage changes underneath with no further reset — the shape of a value
-  // a prior test's press left behind. Production mounts after the first use
-  // the settled cache, so this must not leak into the next mount.
+  // Storage changes underneath with no reset: second mount must use cache.
   await AsyncStorage.setItem('or.theme.v1', 'light');
   storageMock.getItem.mockClear();
 
@@ -262,17 +239,15 @@ test('only the first mount after a reset re-reads storage', async () => {
     </ThemeProvider>
   );
   await waitFor(() => expect(second.getByTestId('preference').props.children).toBe('dark'));
-  // Give any stray read its chance to land, then pin the cache behaviour.
+  // Give any stray read its chance to land.
   await act(async () => {});
   expect(second.getByTestId('preference').props.children).toBe('dark');
   expect(storageMock.getItem).not.toHaveBeenCalledWith('or.theme.v1');
 });
 
 test("theme writes are serialised: a slow setItem cannot land after a later reset to 'system'", async () => {
-  // The Delete-all shape: an accepted theme write is still in flight when
-  // its reset follows. Unserialised, the reset's removeItem lands first and
-  // the slow setItem resurrects or.theme.v1 after the wipe reported the
-  // theme reset. The chain must hold the removeItem behind the setItem.
+  // A slow setItem must not land after the reset's removeItem resurrects
+  // or.theme.v1: the chain holds removeItem behind the in-flight write.
   const originalSetItem = storageMock.setItem.getMockImplementation();
   const originalRemoveItem = storageMock.removeItem.getMockImplementation();
   const setGate = deferred<void>();
@@ -299,7 +274,7 @@ test("theme writes are serialised: a slow setItem cannot land after a later rese
     // The reset is queued behind the in-flight write, not issued past it.
     expect(storageMock.removeItem).not.toHaveBeenCalled();
 
-    // Adversarial resolution order: the old write lands first…
+    // Old write lands first…
     setGate.resolve();
     await act(async () => {});
     expect(storageStore.get('or.theme.v1')).toBe('dark');
@@ -316,12 +291,9 @@ test("theme writes are serialised: a slow setItem cannot land after a later rese
 });
 
 test('post-wipe suppression skips theme persistence but not the in-memory choice', async () => {
-  // Defect #3: without the guard, a theme write in flight at wipe start can
-  // land after the sweep's `multiRemove` and resurrect `or.theme.v1`. While
-  // suppressed, only the AsyncStorage calls are skipped — the memory
-  // updates (`setPreferenceState`/`storedPreference`) run unconditionally,
-  // and that post-wipe no-op is harmless: the wipe's caller already reset
-  // memory, and a relaunch reads defaults.
+  // While suppressed, AsyncStorage calls are skipped but the in-memory
+  // choice still applies (a write in flight at wipe must not resurrect
+  // or.theme.v1 after the sweep).
   const { press, text } = await mount(true);
   storageMock.setItem.mockClear();
   storageMock.removeItem.mockClear();
@@ -342,11 +314,8 @@ test('post-wipe suppression skips theme persistence but not the in-memory choice
 });
 
 test('a choice made while suppressed is flushed when suppression lifts (the reconnect)', async () => {
-  // Flush-on-lift: the suppressed write above is skipped, not dropped —
-  // the choice is recorded pending, and the reconnect lift (the vault's
-  // `clearAppStorageWritesSuppressed`, mocked here) replays it through
-  // the same write path, so a theme chosen between wipe and reconnect
-  // does not revert at the next relaunch.
+  // Suppressed choices are recorded pending and replayed on lift, so a
+  // theme chosen between wipe and reconnect survives relaunch.
   const { press, text } = await mount(true);
   storageMock.setItem.mockClear();
   storageMock.removeItem.mockClear();
@@ -363,8 +332,7 @@ test('a choice made while suppressed is flushed when suppression lifts (the reco
     await waitFor(() => expect(storageStore.get('or.theme.v1')).toBe('dark'));
     expect(text()).toBe('a:dark');
 
-    // The `system` replay is the removeItem twin — and the pending slot
-    // is empty after a landed flush, so a second lift writes nothing.
+    // system replay is the removeItem twin; a second lift writes nothing.
     mockWritesSuppressed = true;
     await press('system');
     await act(async () => {});
@@ -387,11 +355,8 @@ test('a choice made while suppressed is flushed when suppression lifts (the reco
 });
 
 test('a failed theme write is recorded as persistFailed until a write succeeds', async () => {
-  // The write failure used to be swallowed in the setPreference catch, so
-  // Settings claimed the choice was remembered when it never reached
-  // storage. The failure is now recorded on the hook's third return value;
-  // the in-memory choice still applies, and the next successful write
-  // clears the flag.
+  // Failures surface on the hook's third return; memory still applies and
+  // the next successful write clears the flag.
   const originalSetItem = storageMock.setItem.getMockImplementation();
   let failWrites = true;
   storageMock.setItem.mockImplementation(async (key: string, value: string) => {
@@ -423,14 +388,8 @@ test('a failed theme write is recorded as persistFailed until a write succeeds',
 });
 
 test('a suppressed theme write is reported, recorded pending, and flushed when writes are restored', async () => {
-  // The suppression skip used to return silently, so Settings kept
-  // claiming the choice was remembered. It now records the choice as
-  // pending and raises `persistFailed` (Settings' warning caption and
-  // announce cover it, including after the lift), and the provider's
-  // flush-on-lift registration replays the pending choice through the
-  // normal write chain when a reconnect restores writes — clearing both
-  // the flag and the pending record — instead of the choice silently
-  // reverting at the next relaunch.
+  // Suppression records pending + raises persistFailed; lift replays
+  // through the write chain and clears both.
   const r = await render(
     <ThemeProvider>
       <PersistFailedProbe />
@@ -459,14 +418,9 @@ test('a suppressed theme write is reported, recorded pending, and flushed when w
 });
 
 test('a wedged theme write bounds persistFailed at 5s but holds the write chain until it lands', async () => {
-  // The vault split (`preferences.ts` pattern): the 5s deadline races the
-  // native write only for caller-facing `persistFailed` reporting — the
-  // chain tail waits on the raw op itself, so a slow-but-landing write
-  // cannot be overtaken by the queued toggle behind it (that overtake is
-  // how a pre-wipe `setItem` resurrected the key after the reset
-  // `removeItem`). The wedged write therefore reports failure at 5s AND
-  // holds the queued toggle until released; on landing it clears its own
-  // pending record, then the queued write runs.
+  // 5s deadline races only persistFailed reporting; the write chain
+  // waits on the raw op, so a queued toggle can't overtake a landing
+  // write (which would resurrect the key after a reset).
   const originalSetItem = storageMock.setItem.getMockImplementation();
   let wedged = true;
   let releaseWedged: () => void = () => undefined;
@@ -509,17 +463,13 @@ test('a wedged theme write bounds persistFailed at 5s but holds the write chain 
         await jest.advanceTimersByTimeAsync(5_000);
       });
       await act(async () => {});
-      // At the deadline the timeout reported the failure (flag + pending
-      // record), but the chain is still held by the raw op: the queued
-      // toggle has not been issued and nothing has landed.
+      // Deadline reported failure, but the chain is still held.
       expect(r.getByTestId('persist-failed').props.children).toBe('true');
       expect(pendingThemePreference).toBe('dark');
       expect(storageMock.setItem).not.toHaveBeenCalledWith('or.theme.v1', 'light');
       expect(storageStore.has('or.theme.v1')).toBe(false);
 
-      // Releasing the wedged write lets it land ('dark'); the catch's
-      // post-race check clears its pending record/flag, the chain tail
-      // unblocks, and the queued 'light' write then runs and lands.
+      // Releasing lets 'dark' land, clears pending, then 'light' runs.
       await act(async () => {
         releaseWedged();
       });
@@ -539,10 +489,8 @@ test('a wedged theme write bounds persistFailed at 5s but holds the write chain 
 });
 
 test('a preference read landing after an explicit choice does not clobber it', async () => {
-  // The boot deadline releases the children (fallback `system`) while the
-  // read is still hung; the user then chooses dark. When the stale read
-  // finally answers 'light' it must neither move the live theme nor fold
-  // itself into the module cache a later mount seeds from.
+  // Stale read answering after an explicit choice must neither move the
+  // live theme nor seed the module cache a later mount reads.
   const originalGetItem = storageMock.getItem.getMockImplementation() as
     ((k: string) => Promise<string | null>) | undefined;
   let resolveRead: (value: string | null) => void = () => undefined;
@@ -569,8 +517,7 @@ test('a preference read landing after an explicit choice does not clobber it', a
     expect(text()).toBe('a:dark');
     expect(storageStore.get('or.theme.v1')).toBe('dark');
 
-    // The cache side: a fresh mount seeds from the explicit choice, not the
-    // stale read's answer.
+    // Fresh mount seeds from the explicit choice, not the stale read.
     await rendered.unmount();
     const second = await render(
       <ThemeProvider>
@@ -586,9 +533,7 @@ test('a preference read landing after an explicit choice does not clobber it', a
 });
 
 test('ThemeGate holds reduce-motion while blurred and catches up on focus', async () => {
-  // The theme gate's twin: `liveReduceMotion` must be held behind the same
-  // blurred/focused split, or a blurred tab's animations flip mid-session
-  // while its theme correctly stays put.
+  // liveReduceMotion held behind the same blurred/focused split.
   const originalAddEventListener = AccessibilityInfo.addEventListener;
   const handlers: ((enabled: boolean) => void)[] = [];
   jest.spyOn(AccessibilityInfo, 'addEventListener').mockImplementation(((
@@ -604,8 +549,7 @@ test('ThemeGate holds reduce-motion while blurred and catches up on focus', asyn
         <ReduceMotionHarness initiallyFocused={false} />
       </ThemeProvider>
     );
-    // Let the provider's async reduce-motion read settle before capturing
-    // the value the gate should hold.
+    // Let the async reduce-motion read settle before capturing the held value.
     for (let i = 0; i < 3; i++) await act(async () => {});
     const held = String(r.getByTestId('reduce-motion').props.children);
     expect(handlers.length).toBeGreaterThan(0);
@@ -623,16 +567,13 @@ test('ThemeGate holds reduce-motion while blurred and catches up on focus', asyn
     );
     expect(counts.mounts).toBe(1);
   } finally {
-    // Assignment restore, not mockRestore — see the Display suite's note on
-    // spies over the preset's own jest mocks.
+    // Assignment restore, not mockRestore (preset-mock spy caveat).
     AccessibilityInfo.addEventListener = originalAddEventListener;
   }
 });
 
 test('an OS colour-scheme change flips the theme under the system preference', async () => {
-  // The subscription `useSystemColorScheme` mounts: without the change
-  // listener firing, an OS switch under preference='system' was invisible.
-  // An explicit preference, by contrast, must pin over the OS.
+  // OS switch under 'system' flips the theme; explicit preference pins.
   const originalGetColorScheme = Appearance.getColorScheme;
   const originalAddChangeListener = Appearance.addChangeListener;
   let scheme: 'light' | 'dark' = 'light';
@@ -687,12 +628,8 @@ test('an OS colour-scheme change flips the theme under the system preference', a
 });
 
 test('a hung storage read releases children at the boot deadline, and the mount issues no second read', async () => {
-  // The bounded-boot contract: the root layout races the preference read
-  // against BOOT_DEADLINE_MS, but it renders *into* this provider — if the
-  // provider's own gate had no deadline of its own, a never-settling getItem
-  // left children nulled (and the splash pinned) forever. The mount must
-  // also consume the import/reset read rather than issuing a second
-  // concurrent getItem for the same key.
+  // A never-settling read must release children at BOOT_DEADLINE_MS, and
+  // the mount must consume the armed read, not issue a second one.
   const originalGetItem = storageMock.getItem.getMockImplementation() as
     ((k: string) => Promise<string | null>) | undefined;
   storageMock.getItem.mockImplementation(() => new Promise<string | null>(() => {}));
@@ -706,9 +643,7 @@ test('a hung storage read releases children at the boot deadline, and the mount 
       </ThemeProvider>
     );
 
-    // Still gated on the hung read — and exactly one read serves the mount
-    // (the reset-armed promise the effect consumes), not a second concurrent
-    // getItem for the same key.
+    // Still gated, served by exactly one read.
     expect(r.queryByTestId('preference')).toBeNull();
     expect(storageMock.getItem).toHaveBeenCalledTimes(1);
     expect(storageMock.getItem).toHaveBeenCalledWith('or.theme.v1');

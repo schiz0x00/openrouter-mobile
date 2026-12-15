@@ -1,32 +1,10 @@
 /**
- * `app-store/privacy-policy.md` §4 makes two storage claims that are easy
- * to lose in a tidy-up and false without their qualifiers:
- *
- *   - the web paragraph's one credential-derived exception: a one-way
- *     SHA-256 hash of a copied key (never the key itself) in
- *     `sessionStorage`, kept solely so the clipboard copy can be cleared
- *     after a reload past its 60-second deadline, and deleted when the
- *     copy is cleared or all local data is deleted
- *     (`src/lib/storage/clipboardSecret.ts` really persists that comparator
- *     with a 60_000ms deadline);
- *   - the §4 table row for the redacted label/type/account-id profile,
- *     whose unqualified `AsyncStorage` claim is native-only: the web vault
- *     refuses to write the profile (`writeProfileToStorage` returns early
- *     on web) and holds it in memory for the browsing session, while theme
- *     and marketplace-visibility preferences really are stored on web;
- *   - the §4 catalog row (and the §6 stays-behind clause), whose
- *     on-disk/instant-next-launch claim is native-only for the same reason:
- *     `queryCache.ts` persists nothing on web (`documentDirectory` is
- *     `null` there), so the web build holds the public catalog and
- *     provider logos in memory for the browsing session only, matching
- *     `lib/legal.ts`'s ephemeral summary.
- *
- * These pins keep the hosted policy in step with `lib/legal.ts`'s
- * `DATA_SUMMARY` (whose header requires the two to agree) and with the code
- * that makes each claim true. This test runs in Jest's Node environment —
- * see `privacy-nutrition-label.test.ts` for why `fs`/`__dirname`/`require`
- * are declared locally instead of pulling `@types/node` into the app
- * typecheck.
+ * Pins the hosted privacy policy (`app-store/privacy-policy.md`) to the code
+ * that makes its claims true — notably the web qualifiers: the clipboard
+ * SHA-256 comparator is the one credential-derived web write, and the
+ * profile/catalog persist claims are native-only (web holds them in memory).
+ * Runs in Jest's Node environment; `fs`/`__dirname`/`require` are declared
+ * locally instead of pulling `@types/node` into the app typecheck.
  */
 
 declare const __dirname: string;
@@ -55,7 +33,6 @@ describe('hosted privacy policy — §4 web clipboard-hash disclosure', () => {
     expect(section4).toContain(
       'The hash is deleted when the clipboard copy is cleared and when you delete all local data.'
     );
-    // The memory-only claim it qualifies stays in the same paragraph.
     expect(section4).toContain(
       'holds it in memory for that browsing session only. It does not fall back to `localStorage`'
     );
@@ -78,24 +55,19 @@ describe('hosted privacy policy — §2 store-declaration split', () => {
   it('attributes each data type to the instrument that actually declares it', () => {
     expect(section2Start).toBeGreaterThanOrEqual(0);
     expect(section3Start).toBeGreaterThan(section2Start);
-    // Play Data Safety declares User IDs only (Play has no Credentials category).
     expect(section2).toContain(
       'Google Play Data Safety** declares **one** type: **Personal info → User IDs**'
     );
-    // The Apple App Privacy label declares User ID only.
     expect(section2).toContain(
       "Apple's App Privacy label** (App Store Connect) currently declares **one** type: **Identifiers → User ID**"
     );
-    // Only the shipped PrivacyInfo.xcprivacy declares two types.
     expect(section2).toContain(
       'Only the shipped Apple privacy manifest** (`PrivacyInfo.xcprivacy` in the binary) declares **two** types: **Credentials** (the API key itself) and **Identifiers → User ID**'
     );
-    // The pending label/manifest election is recorded, not smoothed over.
     expect(section2).toContain(
       'the pending election — declare Credentials in the label as well, or narrow the manifest to User ID only, at the next App Store Connect filing — is documented in `privacy-nutrition-label.md`'
     );
-    // The old sentence misattributed the two-type declaration to both the
-    // store listing and the manifest; it must not come back.
+    // The old sentence misattributed the two-type declaration to both.
     expect(section2).not.toContain("the app's store listing and its Apple privacy");
   });
 });
@@ -109,17 +81,13 @@ describe('hosted privacy policy — §4 profile row web qualification', () => {
 
   it('matches the vault refusing to write the profile on web', () => {
     const vault = read('../lib/storage/vault.ts');
-    // The profile write is `persistProfile` (plus `saveCredential`'s direct
-    // slot write): both delegate to `profileWriteUnderlying`, which yields
-    // no op on web, so neither write ever lands there. `persistProfile`
-    // awaits the op only when one exists (`if (underlying)`).
+    // Both profile writes delegate to `profileWriteUnderlying`, which
+    // yields no op on web, so the writes never land there.
     const persistStart = vault.indexOf('export function persistProfile');
     expect(persistStart).toBeGreaterThanOrEqual(0);
     const persistBody = vault.slice(persistStart, vault.indexOf('\n}\n', persistStart));
     expect(persistBody).toContain('profileWriteUnderlying(clean)');
     expect(persistBody).toContain('if (underlying)');
-    // The web refusal itself lives in the underlying-op helper the writes
-    // delegate to: on web it yields no op, so the writes above are no-ops.
     const underlyingStart = vault.indexOf('function profileWriteUnderlying');
     expect(underlyingStart).toBeGreaterThanOrEqual(0);
     const underlyingBody = vault.slice(underlyingStart, vault.indexOf('\n}\n', underlyingStart));
@@ -129,19 +97,12 @@ describe('hosted privacy policy — §4 profile row web qualification', () => {
 
 describe('hosted privacy policy — §4 catalog row web qualification', () => {
   it('qualifies catalog persistence as native-only, web memory-only', () => {
-    // The catalog table row: kept on disk so the next launch is instant —
-    // native only, with the web session-memory carve-out mirroring the
-    // profile row above it.
     expect(section4).toContain(
       'Native builds only: the web build holds the public catalog and provider logos in memory for the browsing session and never persists them to disk.'
     );
-    // The paragraph after the table must carry the same scope, not a bare
-    // "persisted to disk" the web build cannot honour.
     expect(section4).toContain(
       'Only the credential-free public catalog and provider icons above are persisted to disk, and only on native builds: on the web they are held in memory for the browsing session (see below).'
     );
-    // And the web paragraph itself must carve the catalog out alongside
-    // the key/profile/hash, in `lib/legal.ts`'s ephemeral wording.
     expect(section4).toContain(
       'The public model catalog and provider logos are kept in memory only on the web — for the browsing session — and are never persisted to disk.'
     );
@@ -149,11 +110,11 @@ describe('hosted privacy policy — §4 catalog row web qualification', () => {
 
   it('matches queryCache persisting nothing on web', () => {
     const queryCache = read('../lib/storage/queryCache.ts');
-    // `documentDirectory` is null on web, so every bucket URI is null…
+    // `documentDirectory` is null on web, so every bucket URI is null.
     expect(queryCache).toContain(
       '`documentDirectory` is `null` on web, where nothing is persisted'
     );
-    // …and the persister refuses to subscribe at all there.
+    // …and the persister refuses to subscribe there.
     expect(queryCache).toContain("if (!bucketUri('models')) return () => {};");
   });
 
@@ -183,7 +144,6 @@ describe('hosted privacy policy — §3 attribution-header scope', () => {
     expect(section3).toContain(
       'Sent on every client API request — account, public catalog, provider lists and the connect check; logo image loads themselves send neither header.'
     );
-    // The old account-only scope must not come back.
     expect(section3).not.toContain('Alongside the key on account requests');
   });
 });
@@ -191,8 +151,7 @@ describe('hosted privacy policy — §3 attribution-header scope', () => {
 describe('hosted privacy policy — §4 cross-tab coordination keys', () => {
   it('discloses both keys, as non-secret nonce/timestamp markers, in the table and the web paragraph', () => {
     const count = (needle: string): number => section4.split(needle).length - 1;
-    // At least twice each: once in the §4 storage table, once in the
-    // web-storage paragraph that follows it.
+    // At least twice each: once in the §4 table, once in the web paragraph.
     expect(count('`or.credentialCleared.v1`')).toBeGreaterThanOrEqual(2);
     expect(count('`or.credentialWipe.v1`')).toBeGreaterThanOrEqual(2);
     expect(section4).toContain(

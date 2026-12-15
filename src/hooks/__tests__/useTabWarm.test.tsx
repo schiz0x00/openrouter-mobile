@@ -1,22 +1,10 @@
 /**
- * The shared AppState subscription behind `useIsAppActive`, and the
- * AppState teardown inside `useTabWarm`'s delivery.
- *
- * `queries.test.tsx` pins single-consumer semantics (transitions, the
- * unknown-state default, the web arm) against the same mocks used here.
- * What it cannot see — because it renders one hook at a time — is the
- * fan-out: every mounted `SkeletonPulse`, `RefreshLine`, `FreshnessNote`
- * and `ResetCountdown` used to register its own native AppState listener,
- * dozens of JS callbacks for one foreground event, exactly during the
- * verify+refetch burst. The singleton store must register exactly one
- * native listener no matter how many consumers mount, and tear it down
- * only when the last consumer leaves. Likewise a never-focused tab's
- * warm-up subscription must end at delivery, not outlive it for the whole
- * session checking dead flags.
- *
- * The same fan-out pin covers `useTabFocused`: one shared focus/blur pair
- * per navigation for every consumer under it (screen roots, query hooks,
- * `VendorLogo` leaves), instead of a pair per call site.
+ * Fan-out pins the single-consumer suites cannot see: the shared stores
+ * behind `useIsAppActive` / `useTabFocused` must register exactly one native
+ * subscription (AppState, or one focus/blur pair per navigation) however
+ * many consumers mount, torn down only by the last. Also pins `useTabWarm`'s
+ * AppState subscription ending at delivery. Single-consumer semantics live
+ * in `queries.test.tsx`.
  */
 
 import { act, renderHook } from '@testing-library/react-native';
@@ -57,12 +45,8 @@ interface FakeNavigation {
   fire: (event: 'focus' | 'blur') => void;
 }
 
-/**
- * A minimal navigation double: `isFocused` reads a mutable flag (so the
- * store's attach-time re-sync can be driven), `addListener` records every
- * registration with its own remove spy, and `fire` delivers an event to the
- * handlers registered for it.
- */
+/** Minimal navigation double: mutable `isFocused` flag, recorded
+ * registrations with remove spies, and `fire` to deliver an event. */
 function makeFakeNavigation(initialFocused: boolean): FakeNavigation {
   let focused = initialFocused;
   const registrations: FakeNavigationRegistration[] = [];
@@ -126,8 +110,7 @@ describe('useIsAppActive singleton subscription', () => {
     const second = await renderHook(() => useIsAppActive());
     const third = await renderHook(() => useIsAppActive());
 
-    // Three mounted consumers, one native subscription: the fan-out is the
-    // store's listener set, not RN's.
+    // Three consumers, one native subscription.
     expect(listeners).toHaveLength(1);
     expect(first.result.current).toBe(true);
 
@@ -221,11 +204,8 @@ describe('useIsOnline stable subscription', () => {
       const callsAfterMount = subscribeSpy.mock.calls.length;
       expect(callsAfterMount).toBeGreaterThan(0);
 
-      // The whole point of the stable module identities: a re-render must
-      // not tear down and re-add the onlineManager listener. Inline
-      // subscribe/getSnapshot closures changed identity every render, so
-      // every consumer (screen roots, FreshnessNotes, ~18 VendorLogos)
-      // re-subscribed on each poll/focus flip.
+      // Stable module identities: a re-render must not tear down and
+      // re-add the onlineManager listener.
       await act(async () => {
         rerender({});
       });
@@ -275,9 +255,7 @@ describe('useTabWarm delivery teardown', () => {
     });
     expect(result.current).toBe(true);
 
-    // Settled without ever being focused: the subscription must already be
-    // gone — it previously lingered all session because the effect cleanup
-    // only ran on unmount/dep change.
+    // Settled without ever being focused: subscription already gone.
     expect(remove).toHaveBeenCalledTimes(1);
 
     // A late transition reaches nobody, and unmount does not remove twice.
@@ -307,9 +285,7 @@ describe('useTabFocused shared store', () => {
     const second = await renderHook(() => useTabFocused());
     const third = await renderHook(() => useTabFocused());
 
-    // Three consumers, one subscription pair: the fan-out is the store's
-    // listener set, not the navigation's — the per-logo registration the
-    // subscribing `VendorLogo` fallback used to make for every leaf.
+    // Three consumers, one subscription pair.
     expect(navigation.addListener).toHaveBeenCalledTimes(2);
     expect(navigation.registrations.map((r) => r.event)).toEqual(['focus', 'blur']);
     expect(first.result.current).toBe(true);

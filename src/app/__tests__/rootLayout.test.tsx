@@ -1,26 +1,9 @@
 /**
- * Root layout — one visible heading per route (W4-4, org-screens#19).
- *
- * The contract under test is the props `RootLayout` hands the root `Stack`:
- * tab screens keep their in-body `ScreenTitle` (stack header suppressed),
- * secondary stack screens carry the stack title only, and the three routes
- * whose screens render their own in-body heading (`connect` title2, `byok`
- * title1, `+not-found`'s EmptyState title) suppress the stack title text
- * ('') so exactly one heading shows.
- * `members`' fallback here is aligned to the screen's in-file 'Members'.
- *
- * The real navigator host needs a native runtime this suite does not have,
- * so `expo-router`'s `Stack` is mocked as a passthrough capturing its props
- * plus every `Stack.Screen` child's name/options — the same pattern as
- * `(tabs)/__tests__/tabsLayout.test.tsx`, for the same reason.
- *
- * The platform wiring `_layout` installs at module scope — `focusManager`
- * bound to `AppState`, `onlineManager` bound to NetInfo's `isConnected` —
- * is pinned behaviourally below by invoking the captured callbacks. Those
- * two predicates are what make `refetchOnWindowFocus` and offline pausing
- * fire on native at all; with the callbacks swallowed by noop mocks (the
- * previous shape here), inverting either one broke foreground refresh on
- * device while all 849 tests stayed green.
+ * Root layout contract: exactly one visible heading per route (tab screens
+ * keep their in-body title; routes with their own heading suppress the stack
+ * title). `Stack` is mocked as a props-capturing passthrough — the real
+ * navigator needs a native runtime. The module-scope focus/online wiring is
+ * pinned by invoking the captured callbacks.
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -37,16 +20,15 @@ import {
   StyleSheet,
 } from 'react-native';
 
-// `_layout` is imported lazily in `renderRoot`, *after* the AppState spy
-// below is installed: its module scope registers the focusManager wiring
-// (`AppState.addEventListener('change', …)` → `handleFocus(state ===
-// 'active')`) at import time, so a spy installed afterwards would miss the
-// very registration under test and the callback would be unreachable.
+// `_layout` is required lazily in `renderRoot`, after the AppState spy below
+// is installed — its module scope registers the focus wiring at import time.
 import * as screenCaptureGuard from '../../lib/screenCapture';
 import { PERSIST_MAX_DEFERRAL_MS } from '../../lib/storage/queryCache';
 import { useCredentialStore } from '../../state/credential';
 import { BOOT_DEADLINE_MS, resetStoredThemePreferenceForTests } from '../../theme/ThemeProvider';
 import { TypeScale, themes } from '../../theme/tokens';
+
+import { FakeBroadcastChannel } from './crossTabWipeFakes';
 
 interface CapturedRoute {
   name?: string;
@@ -94,8 +76,7 @@ jest.mock('expo-router', () => {
     useRouter: () => ({ push: jest.fn(), back: jest.fn(), replace: jest.fn() }),
     useLocalSearchParams: () => ({}),
     useIsFocused: () => true,
-    // Reads a mutable global so a test can mount the root layout on a
-    // chosen route (the screen-capture protection is pathname-driven).
+    // Mutable global so tests can mount the layout on a chosen route.
     usePathname: () => {
       const store = globalThis as unknown as { __rootLayoutPathname?: string | null };
       return store.__rootLayoutPathname ?? '/';
@@ -106,9 +87,7 @@ jest.mock('expo-router', () => {
 });
 
 // The real provider waits for a native inset measurement that never lands
-// under jest (the screen harness passes `initialMetrics` for the same
-// reason); the root navigator under test reads no insets, so a passthrough
-// with zero insets is faithful for this contract.
+// under jest; the root navigator reads no insets, so zero insets suffice.
 jest.mock('react-native-safe-area-context', () => {
   const ReactMock = require('react') as typeof React;
   const insets = { top: 0, left: 0, right: 0, bottom: 0 };
@@ -153,12 +132,9 @@ function netInfoListeners(): NetInfoListener[] {
 jest.mock('@react-native-community/netinfo', () => ({
   __esModule: true,
   default: {
-    // Capture the callback instead of swallowing it: `_layout` binds
-    // `onlineManager` to it at module scope (`setOnline(state.isConnected
-    // !== false)`), and that predicate is the behaviour under test below.
-    // The returned unsubscribe is deliberately a noop that keeps the
-    // registry — the suite reads the historical registration after the
-    // shared render has been cleaned up between tests.
+    // Captured, not swallowed: `_layout` binds `onlineManager` to this
+    // callback at module scope, and that predicate is under test below. The
+    // noop unsubscribe keeps the historical registration readable.
     addEventListener: jest.fn((callback: NetInfoListener) => {
       const store = globalThis as unknown as { __rootLayoutNetInfoListeners?: NetInfoListener[] };
       store.__rootLayoutNetInfoListeners ??= [];
@@ -181,25 +157,14 @@ interface AppStateRegistration {
   callback: (state: string) => void;
 }
 
-/**
- * Every `AppState.addEventListener` registration, captured rather than
- * swallowed. Two registrations carry behaviour: focusManager's
- * module-scope binding (`handleFocus(state === 'active')`) and
- * `useForegroundVerification`'s mount-time listener (a `verify` on
- * `'active'` only). Inverting either predicate broke foreground refresh
- * on device while every test stayed green — `focusPolling.test.tsx`
- * drives `focusManager` directly and never exercised this wiring.
- */
+/** Every `AppState` registration, captured: focusManager's and the foreground-verify listener. */
 const appStateRegistrations: AppStateRegistration[] = [];
 const appStateSpy = jest.spyOn(AppState, 'addEventListener').mockImplementation(((
   event: string,
   callback: (state: string) => void
 ) => {
   appStateRegistrations.push({ event, callback });
-  // Deliberately does not unregister from the registry above: the suite
-  // renders once in `beforeAll` and the setup's `afterEach` cleanup
-  // unmounts it after the first test, but the captured callbacks (and the
-  // behaviour they pin) remain the ones the wiring registered.
+  // Registry is kept after unmount: later tests read the captured callbacks.
   return { remove: jest.fn() };
 }) as typeof AppState.addEventListener);
 
@@ -213,10 +178,7 @@ async function renderRoot(): Promise<CapturedStack> {
   (globalThis as unknown as { __rootLayoutCapture?: CapturedStack }).__rootLayoutCapture = {
     routes: [],
   };
-  // `require`, not dynamic `import()`: this jest/babel transform has no
-  // dynamic-import support ("invoked without --experimental-vm-modules").
-  // Laziness is what matters — the first require evaluates `_layout`'s
-  // module scope, after the AppState spy above is installed.
+  // Lazily required so `_layout`'s module scope runs after the AppState spy.
   const RootLayout = (require('../_layout') as typeof import('../_layout')).default;
   await render(<RootLayout />);
   await waitFor(() => expect(capture().routes.length).toBeGreaterThan(0));
@@ -229,32 +191,43 @@ function routeOptions(captured: CapturedStack, name: string): Record<string, unk
   return route.options;
 }
 
+/** Count of nodes with this testID, including hidden ones. */
+function testIdCount(testID: string): number {
+  return screen.queryAllByTestId(testID, { includeHiddenElements: true }).length;
+}
+
+/** Drains queued microtask flights (capture engages, deferred resolves). */
+async function flushTicks(count = 10): Promise<void> {
+  await act(async () => {
+    for (let i = 0; i < count; i += 1) await Promise.resolve();
+  });
+}
+
+/** Spies the accessibility announcer; caller restores. */
+function spyOnAnnounce(): jest.SpyInstance {
+  return jest
+    .spyOn(AccessibilityInfo, 'announceForAccessibility')
+    .mockImplementation(async () => true);
+}
+
 describe('root layout heading contract', () => {
-  // One render serves every assertion: the tree under test is the same on
-  // each read, and re-rendering per test would only multiply the boot
-  // deadline timers below.
+  // One render serves every assertion in this describe.
   let captured: CapturedStack;
   let verifySpy: jest.SpyInstance;
 
   beforeAll(async () => {
-    // Spied before the first render so the foreground listener the
-    // navigator registers on mount closes over the spy: invoking the
-    // captured AppState callback with 'active' must reach it.
+    // Spied before first render so the mount-time foreground listener
+    // closes over the spy.
     verifySpy = jest.spyOn(useCredentialStore.getState(), 'verify');
     captured = await renderRoot();
   });
 
   afterAll(() => {
-    // focusManager/onlineManager are process singletons and the wiring
-    // tests below drive them offline/unfocused; restore them so no state
-    // leaks into the next suite sharing this worker.
+    // Process singletons: restore so no state leaks into the next suite.
     onlineManager.setOnline(true);
     focusManager.setFocused(true);
     verifySpy.mockRestore();
     appStateSpy.mockRestore();
-    // No fixed sleep for the boot/restore deadline timers: `_layout` now
-    // clears both on unmount, and the setup's cleanup unmounts this render
-    // after the first test.
   });
 
   it('sets the stack header title from the headline type token', () => {
@@ -293,8 +266,6 @@ describe('root layout heading contract', () => {
 
   it('derives the web document title per route instead of one constant', () => {
     const layout = require('../_layout') as typeof import('../_layout');
-    // Tab labels mirror `_layout.web.tsx`; stack titles mirror the
-    // Stack.Screen titles, with byok/connect naming their in-body headings.
     expect(layout.documentTitleForPathname('/')).toBe('Overview · OpenRouter Mobile');
     expect(layout.documentTitleForPathname('/usage')).toBe('Usage · OpenRouter Mobile');
     expect(layout.documentTitleForPathname('/models')).toBe('Models · OpenRouter Mobile');
@@ -331,26 +302,19 @@ describe('root layout heading contract', () => {
     });
     expect(onlineManager.isOnline()).toBe(true);
 
-    // `null` means "not known yet" and must not hold queries back: the
-    // predicate is `!== false`, not truthiness. Inverting it would pause
-    // every query on an unanswered radio check.
+    // `null` ("not known yet") is online: the predicate is `!== false`.
     await act(async () => {
       listeners.forEach((listener) => listener({ isConnected: null }));
     });
     expect(onlineManager.isOnline()).toBe(true);
 
-    // Captive portal / dead upstream: associated to Wi-Fi (`isConnected`
-    // true) but nothing is reachable (`isInternetReachable` false). The app
-    // must count itself OFFLINE here — queries pause and the offline
-    // explanation can fire instead of first loads skeletoning to the 20s
-    // API deadline against a black-holed radio.
+    // Captive portal: associated but unreachable counts as offline.
     await act(async () => {
       listeners.forEach((listener) => listener({ isConnected: true, isInternetReachable: false }));
     });
     expect(onlineManager.isOnline()).toBe(false);
 
-    // Reachability unknown (`null`) is online, exactly like connectivity:
-    // `!== false` on both signals, never truthiness.
+    // Reachability unknown (`null`) is online, like connectivity.
     await act(async () => {
       listeners.forEach((listener) => listener({ isConnected: true, isInternetReachable: null }));
     });
@@ -382,7 +346,7 @@ describe('root layout heading contract', () => {
   });
 });
 
-describe('query-client retry wiring and background cover (items 44/42)', () => {
+describe('query-client retry wiring and background cover', () => {
   it('wires the shared shouldRetryQuery predicate as the QueryClient default', () => {
     const layout = require('../_layout') as typeof import('../_layout');
     const errors = require('../../lib/api/errors') as typeof import('../../lib/api/errors');
@@ -405,8 +369,7 @@ describe('query-client retry wiring and background cover (items 44/42)', () => {
   });
 
   it('covers the app while backgrounded and uncovers on active', async () => {
-    // The first describe's afterAll restored the AppState spy; reinstall the
-    // capturing implementation so this mount's registrations are reachable.
+    // Reinstall the capturing spy (restored by the first describe's afterAll).
     jest.spyOn(AppState, 'addEventListener').mockImplementation(((
       event: string,
       callback: (state: string) => void
@@ -419,53 +382,32 @@ describe('query-client retry wiring and background cover (items 44/42)', () => {
     await act(async () => {
       fireAppState('background');
     });
-    await waitFor(() =>
-      expect(
-        screen.queryAllByTestId('background-cover', { includeHiddenElements: true }).length
-      ).toBeGreaterThan(0)
-    );
+    await waitFor(() => expect(testIdCount('background-cover')).toBeGreaterThan(0));
     await act(async () => {
       fireAppState('active');
     });
-    await waitFor(() =>
-      expect(
-        screen.queryAllByTestId('background-cover', { includeHiddenElements: true })
-      ).toHaveLength(0)
-    );
+    await waitFor(() => expect(testIdCount('background-cover')).toBe(0));
   });
 
   it('does not cover the first frame when the initial AppState is unknown (null)', async () => {
-    // `null` is a real native state before the first AppState event, and an
-    // app that simply starts active may never fire one — initializing the
-    // cover to `currentState !== 'active'` mounted the opaque cover over
-    // the launch frame with nothing queued to clear it. Unknown counts as
-    // active here, exactly as `useTabWarm`'s snapshot treats it.
+    // Unknown (`null`) counts as active: no event may ever clear a cover
+    // shown over the launch frame.
     const appState = AppState as unknown as { currentState: string | null };
     const originalState = appState.currentState;
     appState.currentState = null;
     try {
       await renderRoot();
-      expect(
-        screen.queryAllByTestId('background-cover', { includeHiddenElements: true })
-      ).toHaveLength(0);
+      expect(testIdCount('background-cover')).toBe(0);
 
       // The cover still engages on a real backgrounding after launch.
       await act(async () => {
         fireAppState('background');
       });
-      await waitFor(() =>
-        expect(
-          screen.queryAllByTestId('background-cover', { includeHiddenElements: true }).length
-        ).toBeGreaterThan(0)
-      );
+      await waitFor(() => expect(testIdCount('background-cover')).toBeGreaterThan(0));
       await act(async () => {
         fireAppState('active');
       });
-      await waitFor(() =>
-        expect(
-          screen.queryAllByTestId('background-cover', { includeHiddenElements: true })
-        ).toHaveLength(0)
-      );
+      await waitFor(() => expect(testIdCount('background-cover')).toBe(0));
     } finally {
       appState.currentState = originalState;
     }
@@ -502,13 +444,8 @@ describe('auth-failure credential probe', () => {
     useCredentialStore.setState({ status: 'connected', epoch, error: null });
   }
 
-  // The trees mounted by the earlier describes in this file are still
-  // subscribed to the store: flipping it to `connected` re-renders them
-  // and their foreground effects re-subscribe, which the jest AppState mock
-  // answers with an immediate 'active' — a legitimate
-  // `verify({source:'foreground'})` sweep that is not the probe under test.
-  // Probe assertions therefore count only `{force:true}` calls, and each
-  // test clears the mock after connecting so those sweeps never leak in.
+  // Earlier mounted trees re-verify on connect (foreground sweep) — count
+  // only `{force:true}` probe calls, and clear after connecting.
   function forceProbeCalls(): unknown[][] {
     return verifySpy.mock.calls.filter(
       (call) => (call[0] as { force?: boolean } | undefined)?.force === true
@@ -527,9 +464,7 @@ describe('auth-failure credential probe', () => {
 
   it('probes after a 401 on the guardrail member-assignments key (epoch not trailing)', async () => {
     connect(7);
-    // `[...guardrailAssignments(tier, id, epoch), 'members']`: the epoch is
-    // second-to-last, so a trailing-element check missed this key entirely
-    // and a revoked credential stayed "connected" behind a dead screen.
+    // Epoch is second-to-last here, not trailing.
     verifySpy.mockClear();
     await failQuery(['guardrails', 'g1', 'assignments', 'management', 7, 'members']);
     expect(forceProbeCalls()).toHaveLength(1);
@@ -538,9 +473,7 @@ describe('auth-failure credential probe', () => {
 
   it('probes for credential-scoped models keys (exact public prefix, not head)', async () => {
     connect(8);
-    // `['models','user',…]` shares the `models` head with the public
-    // catalog but is credential-scoped — the exemption is the exact
-    // public key, never the head.
+    // Shares the `models` head with the public catalog but is credential-scoped.
     verifySpy.mockClear();
     await failQuery(['models', 'user', 'none', 8]);
     expect(forceProbeCalls()).toHaveLength(1);
@@ -607,13 +540,7 @@ describe('auth-failure credential probe', () => {
 describe('web foreground sweep, capture protection and deferred restore', () => {
   it('classifies every route showing account money for native capture protection', () => {
     const layout = require('../_layout') as typeof import('../_layout');
-    // Overview (balance/per-key spend), Usage (per-key spend), Keys (total +
-    // per-key spend), Key detail (usage/limit remaining), Activity (the
-    // 30-day rollup + lookup) and Workspaces (cap amounts): the same figures
-    // protected on one route were capturable on the others while the
-    // predicate was `/` + `/usage` only. Members is protected for the email
-    // roster — third parties' addresses, capturable in recents while every
-    // money figure was blanked.
+    // Every route rendering a money figure or third-party emails (Members).
     expect(layout.isScreenCaptureProtectedPath('/')).toBe(true);
     expect(layout.isScreenCaptureProtectedPath('/usage')).toBe(true);
     expect(layout.isScreenCaptureProtectedPath('/activity')).toBe(true);
@@ -621,19 +548,11 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
     expect(layout.isScreenCaptureProtectedPath('/key/abc123')).toBe(true);
     expect(layout.isScreenCaptureProtectedPath('/members')).toBe(true);
     expect(layout.isScreenCaptureProtectedPath('/workspaces')).toBe(true);
-    // Guardrails renders its dollar caps at rest in the primary tone and
-    // BYOK's list permanently renders each credential's masked snippet —
-    // the same figure/snippet classes protected above, capturable until the
-    // predicate named them.
+    // Dollar caps, masked credential snippets, and per-request cost.
     expect(layout.isScreenCaptureProtectedPath('/guardrails')).toBe(true);
     expect(layout.isScreenCaptureProtectedPath('/byok')).toBe(true);
-    // Generation detail renders a single request's charged cost beside its
-    // generation id and routing identifiers — protected from navigation,
-    // with the stored-content reveal keeping its own gate inside (#29).
     expect(layout.isScreenCaptureProtectedPath('/generation/abc')).toBe(true);
-    // The public catalog stays exempt, as do the reveal-only surfaces (they
-    // hold through the guard themselves), Settings (audited exemption: masked
-    // label + tier + last-verified only, no figure) and near-miss prefixes.
+    // Public catalog, reveal-only surfaces, Settings, near-miss prefixes.
     expect(layout.isScreenCaptureProtectedPath('/settings')).toBe(false);
     expect(layout.isScreenCaptureProtectedPath('/guardrails-export')).toBe(false);
     expect(layout.isScreenCaptureProtectedPath('/models')).toBe(false);
@@ -654,8 +573,7 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
     setRootPathname('/usage');
     await renderRoot();
     expect(prevent).toHaveBeenCalledTimes(1);
-    // iOS recents blur rides the same first hold (jest's platform is ios);
-    // `prevent…` alone would leave the app-switcher thumbnail exposed.
+    // The iOS recents blur rides the same first hold.
     expect(enable).toHaveBeenCalledTimes(1);
 
     prevent.mockClear();
@@ -668,11 +586,8 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
   });
 
   it('starts the catalog restore on mount with no outer InteractionManager deferral', async () => {
-    // The restore layer's own per-bucket deferral is the only deferral: an
-    // outer runAfterInteractions task here stacked a second independent 3s
-    // bound in front of it (the read waited ~3s, the parse could land ~6s).
-    // The restore must therefore be *called* on mount without any captured
-    // interaction task ever firing.
+    // The restore layer's own per-bucket deferral is the only deferral, so
+    // the call must land on mount without any interaction task firing.
     const queryCacheModule =
       require('../../lib/storage/queryCache') as typeof import('../../lib/storage/queryCache');
     const restoreSpy = jest
@@ -746,10 +661,8 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
       expect(verifySpy).not.toHaveBeenCalled();
       fakeDocument.hidden = false;
 
-      // The window-focus arm of the same sweep: a web tab regaining focus
-      // without a visibilitychange (alt-tab back into a visible tab) must
-      // sweep too — retrieving and firing the captured callback is what
-      // pins the registration, which a bare `jest.fn()` window never did.
+      // The window-focus arm: regaining focus without a visibilitychange
+      // (alt-tab) must sweep too.
       const focusCallbacks = windowListeners.get('focus') ?? [];
       expect(focusCallbacks.length).toBeGreaterThan(0);
       verifySpy.mockClear();
@@ -760,17 +673,13 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
     } finally {
       platform.OS = originalOS;
       verifySpy.mockRestore();
-      // The document/window stubs intentionally stay installed: the
-      // setup cleanup unmounts this tree after the test, and the web
-      // effect cleanups reach `document`/`window` at unmount time.
+      // Stubs stay installed: effect cleanups reach them at unmount.
     }
   });
 
   it('announces capture failure in neutral screen wording, never as a balance or figure claim', async () => {
     const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(async () => true);
+    const announceSpy = spyOnAnnounce();
     prevent.mockClear();
     prevent.mockImplementationOnce(async () => {
       throw new Error('capture unavailable');
@@ -783,24 +692,14 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
           'Screen-capture protection is unavailable, so this screen can be captured.'
         )
       );
-      // Sighted half of the same failure: the sentence is also rendered, so
-      // the user looking at the capturable screen actually sees the warning
-      // instead of only a screen-reader announcement existing.
-      await waitFor(() =>
-        expect(
-          screen.queryAllByTestId('capture-protection-unavailable', { includeHiddenElements: true })
-            .length
-        ).toBeGreaterThan(0)
-      );
+      // The sentence is also rendered for sighted users.
+      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBeGreaterThan(0));
       expect(
         screen.getAllByText(
           'Screen-capture protection is unavailable, so this screen can be captured.'
         ).length
       ).toBeGreaterThan(0);
-      // "Balances" misnamed screens/tiers with no balance (per-key spend
-      // captions, no-key prompts, Usage); "figures" misnames Members, whose
-      // roster is email addresses. The protected set now spans both, so the
-      // claim is about the screen itself.
+      // Neither "balances" nor "figures" fits every protected screen.
       expect(announceSpy).not.toHaveBeenCalledWith(
         'Screen-capture protection is unavailable, so balances on this screen can be captured.'
       );
@@ -817,17 +716,13 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
   it('warns when iOS blocks screenshots but the app-switcher thumbnail is uncovered', async () => {
     const enable = ScreenCapture.enableAppSwitcherProtectionAsync as jest.Mock;
     const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(async () => true);
+    const announceSpy = spyOnAnnounce();
     prevent.mockClear();
     enable.mockClear();
     enable.mockImplementationOnce(async () => {
       throw new Error('app-switcher protection unavailable');
     });
-    // Members is the exact exposure: the recents thumbnail is a roster of
-    // third-party email addresses, and the guard resolves with screenshots
-    // blocked while that thumbnail stays uncovered.
+    // Members: the recents thumbnail is a roster of third-party emails.
     setRootPathname('/members');
     try {
       await renderRoot();
@@ -836,14 +731,8 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
           'Screen-capture protection is unavailable, so this screen can be captured.'
         )
       );
-      await waitFor(() =>
-        expect(
-          screen.queryAllByTestId('capture-protection-unavailable', { includeHiddenElements: true })
-            .length
-        ).toBeGreaterThan(0)
-      );
-      // Stack route: the banner sits below the native header (44pt iOS bar
-      // over the zero mocked inset), never over its title/back button.
+      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBeGreaterThan(0));
+      // Stack route: banner below the native header, not over its title.
       const banner = screen.getAllByTestId('capture-protection-unavailable')[0];
       expect(banner?.props.style.top).toBe(44 + themes.light.spacing.sm);
     } finally {
@@ -856,9 +745,7 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
 
   it('retries a failed engage once per protected entry and clears only on success', async () => {
     const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(async () => true);
+    const announceSpy = spyOnAnnounce();
     prevent.mockClear();
     prevent
       .mockImplementationOnce(async () => {
@@ -872,28 +759,16 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
     setRootPathname('/');
     const view = await render(<Harness />);
     try {
-      await waitFor(() =>
-        expect(
-          screen.queryAllByTestId('capture-protection-unavailable', { includeHiddenElements: true })
-            .length
-        ).toBeGreaterThan(0)
-      );
-      // Tab route: no stack header, so the banner sits below the inset
-      // (zero mocked) plus the small gap alone.
+      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBeGreaterThan(0));
+      // Tab route: banner below the inset plus the small gap.
       const banner = screen.getAllByTestId('capture-protection-unavailable')[0];
       expect(banner?.props.style.top).toBe(themes.light.spacing.sm);
       expect(prevent.mock.calls.length).toBe(1);
 
-      // A protected→protected move is a new entry: the failed engage
-      // retries there (the bounded backoff is cancelled by the switch)
-      // instead of stranding the warning for the whole session.
+      // A protected→protected move is a new entry: the engage retries there.
       setRootPathname('/usage');
       await view.rerender(<Harness />);
-      await waitFor(() =>
-        expect(
-          screen.queryAllByTestId('capture-protection-unavailable', { includeHiddenElements: true })
-        ).toHaveLength(0)
-      );
+      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBe(0));
       expect(prevent.mock.calls.length).toBe(2);
     } finally {
       announceSpy.mockRestore();
@@ -904,12 +779,7 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
 
   it('retries a failed engage once after a bounded backoff while still protected', async () => {
     const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
-    // Spied (and restored) like the neighbouring capture tests: roots
-    // accumulate in this suite, and an unspied announcement lands on the
-    // preset mock's shared history, leaking into the next spy's counts.
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(async () => true);
+    const announceSpy = spyOnAnnounce();
     prevent.mockClear();
     prevent
       .mockImplementationOnce(async () => {
@@ -919,23 +789,11 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
     setRootPathname('/usage');
     try {
       await renderRoot();
-      await waitFor(() =>
-        expect(
-          screen.queryAllByTestId('capture-protection-unavailable', { includeHiddenElements: true })
-            .length
-        ).toBeGreaterThan(0)
-      );
-      // No navigation: the one 1500ms backoff retry lands the engage and
-      // clears the warning on success.
-      await waitFor(
-        () =>
-          expect(
-            screen.queryAllByTestId('capture-protection-unavailable', {
-              includeHiddenElements: true,
-            })
-          ).toHaveLength(0),
-        { timeout: 4000 }
-      );
+      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBeGreaterThan(0));
+      // No navigation: the backoff retry clears the warning on success.
+      await waitFor(() => expect(testIdCount('capture-protection-unavailable')).toBe(0), {
+        timeout: 4000,
+      });
       expect(prevent.mock.calls.length).toBeGreaterThanOrEqual(2);
     } finally {
       announceSpy.mockRestore();
@@ -958,13 +816,8 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
     setRootPathname('/usage');
     try {
       await renderRoot();
-      // A background tab (ctrl-click / session restore) starts covered:
-      // no future visibilitychange fires while it stays hidden.
-      await waitFor(() =>
-        expect(
-          screen.queryAllByTestId('background-cover', { includeHiddenElements: true }).length
-        ).toBeGreaterThan(0)
-      );
+      // A background tab starts covered; no visibilitychange will fire.
+      await waitFor(() => expect(testIdCount('background-cover')).toBeGreaterThan(0));
     } finally {
       platform.OS = originalOS;
       setRootPathname('/');
@@ -975,9 +828,7 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
     const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
     const platform = Platform as unknown as { OS: string };
     const originalOS = platform.OS;
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(async () => true);
+    const announceSpy = spyOnAnnounce();
     const globals = globalThis as unknown as Record<string, unknown>;
     globals.document = {
       hidden: false,
@@ -993,8 +844,7 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
       await act(async () => {
         await Promise.resolve();
       });
-      // Web acquire is a noop resolve: there is no native flag to fail, so
-      // the failure announcement must not fire there either.
+      // Web acquire is a noop resolve, so no failure announcement either.
       expect(prevent).not.toHaveBeenCalled();
       expect(announceSpy).not.toHaveBeenCalledWith(
         'Screen-capture protection is unavailable, so this screen can be captured.'
@@ -1007,7 +857,7 @@ describe('web foreground sweep, capture protection and deferred restore', () => 
   });
 });
 
-describe('shared ref-counted screen-capture guard (#15)', () => {
+describe('shared ref-counted screen-capture guard', () => {
   const layout = require('../_layout') as typeof import('../_layout');
   const { useScreenCaptureProtection } = layout;
   const prevent = ScreenCapture.preventScreenCaptureAsync as jest.Mock;
@@ -1034,12 +884,6 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
     return { promise, resolve, reject };
   }
 
-  async function flushTicks(): Promise<void> {
-    await act(async () => {
-      for (let i = 0; i < 10; i += 1) await Promise.resolve();
-    });
-  }
-
   beforeEach(() => {
     prevent.mockImplementation(async () => undefined);
     allow.mockImplementation(async () => undefined);
@@ -1053,9 +897,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
   });
 
   afterEach(async () => {
-    // Drain any queued platform op from the test just run so its calls
-    // cannot land inside the next test's cleared mock counts, and restore
-    // the factory implementations the gate tests replaced.
+    // Drain queued ops so no call lands in the next test's counts.
     await flushTicks();
     prevent.mockImplementation(async () => undefined);
     allow.mockImplementation(async () => undefined);
@@ -1065,10 +907,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
   });
 
   it('re-exports the lib guard from the root layout (one counter, one module)', () => {
-    // connect/generation import the guard from `_layout`; Sheet and the
-    // remaining secret surfaces import `lib/screenCapture`. Both spellings
-    // must be the same functions over the same module state, or the counts
-    // split into two guards that clear each other's flags.
+    // Both import spellings must be the same functions over one counter.
     expect(layout.acquireScreenCaptureProtection).toBe(
       screenCaptureGuard.acquireScreenCaptureProtection
     );
@@ -1078,13 +917,11 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
   it('allows capture only when the last stacked hold is released', async () => {
     const releaseA = await layout.acquireScreenCaptureProtection();
     const releaseB = await layout.acquireScreenCaptureProtection();
-    // Two stacked secret surfaces, one platform engage — including the iOS
-    // app-switcher blur, engaged with the first hold.
+    // Two stacked holds, one platform engage (blur rides the first).
     expect(prevent).toHaveBeenCalledTimes(1);
     expect(enable).toHaveBeenCalledTimes(1);
 
-    // The top screen unmounting must not clear the flag (or the recents
-    // blur) under the revealed secret still on screen underneath it.
+    // Releasing one hold must not clear flags under the other.
     releaseA();
     await flushTicks();
     expect(allow).not.toHaveBeenCalled();
@@ -1095,7 +932,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
     await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
     expect(prevent).toHaveBeenCalledTimes(1);
     expect(disable).toHaveBeenCalledTimes(1);
-    // Blur comes off before capture is re-allowed, never the reverse gap.
+    // Blur comes off before capture is re-allowed.
     expect(disable.mock.invocationCallOrder[0] as number).toBeLessThan(
       allow.mock.invocationCallOrder[0] as number
     );
@@ -1105,8 +942,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
     enable.mockImplementationOnce(async () => {
       throw new Error('app-switcher protection unavailable');
     });
-    // Screenshots/recordings stay blocked by the engaged `prevent…`; the
-    // failed blur must not drop the hold or reject into the reveal path.
+    // The engaged screenshot block keeps the hold; a failed blur must not drop it.
     const release = await layout.acquireScreenCaptureProtection();
     expect(prevent).toHaveBeenCalledTimes(1);
     expect(enable).toHaveBeenCalledTimes(1);
@@ -1128,8 +964,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
     await flushTicks();
     expect(prevent).toHaveBeenCalledTimes(1);
     expect(enable).toHaveBeenCalledTimes(1);
-    // Awaiting acquire before revealing must cover the recents blur too,
-    // not just the screenshot flag that landed first.
+    // Awaiting acquire must cover the recents blur too.
     expect(aResolved).toBe(false);
 
     gate.resolve();
@@ -1146,8 +981,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
     try {
       const release = await layout.acquireScreenCaptureProtection();
       expect(prevent).toHaveBeenCalledTimes(1);
-      // Android recents are already blanked by FLAG_SECURE, and the native
-      // blur API does not exist there — calling it would only throw.
+      // No blur API off iOS.
       expect(enable).not.toHaveBeenCalled();
       release();
       await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
@@ -1158,12 +992,8 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
   });
 
   it('keeps money-route protection when a stacked secret surface unmounts', async () => {
-    // Integration shape production actually stacks: the root layout's hold
-    // on a money route underneath a reveal surface's own hold. Neither
-    // release may clear the platform flags under the other. One harness
-    // tree toggled by rerender (never a manual `unmount()` mid-suite, which
-    // poisons later RNTL renders in this file); the setup cleanup unmounts
-    // it after the test, as every other render here relies on.
+    // Root hold under a reveal hold; toggled by rerender (a manual unmount
+    // mid-suite poisons later renders in this file).
     const RootLayout = require('../_layout') as typeof import('../_layout');
     function StackedHarness({ probeOn }: { probeOn: boolean }) {
       return (
@@ -1180,19 +1010,17 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
 
     await view.rerender(<StackedHarness probeOn />);
     await flushTicks();
-    // The stacked hold joins the engaged flight — no second platform call.
+    // The stacked hold joins the flight — no second platform call.
     expect(prevent).toHaveBeenCalledTimes(1);
     expect(enable).toHaveBeenCalledTimes(1);
 
-    // The reveal surface leaves: its release must not clear the flags
-    // under the money route still holding its own.
+    // The reveal surface leaving must not clear flags under the root hold.
     await view.rerender(<StackedHarness probeOn={false} />);
     await flushTicks();
     expect(allow).not.toHaveBeenCalled();
     expect(disable).not.toHaveBeenCalled();
 
-    // Leaving the money route for an unprotected one releases the last
-    // hold, and only then do the platform flags come off.
+    // Leaving the protected set releases the last hold.
     setRootPathname('/models');
     await view.rerender(<StackedHarness probeOn={false} />);
     await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
@@ -1200,10 +1028,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
   });
 
   it('keeps one hold across protected→protected switches — no release/re-acquire window', async () => {
-    // The capture effect keys on protected-ness, not the raw pathname:
-    // `/` → `/usage` → `/keys` must not release (platform allow enqueued) and
-    // re-acquire (prevent enqueued behind it) with the money screen visible
-    // and unprotected in between.
+    // The effect keys on protected-ness, so route hops must not release.
     const RootLayout = require('../_layout') as typeof import('../_layout');
     function Harness() {
       return <RootLayout.default />;
@@ -1250,8 +1075,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
       return release;
     });
     await flushTicks();
-    // Both callers await the one flight: plaintext must not be revealed
-    // (the `await acquire` in a toggle handler) before the flag is set.
+    // Both callers await the one flight before any reveal.
     expect(prevent).toHaveBeenCalledTimes(1);
     expect(aResolved).toBe(false);
     expect(bResolved).toBe(false);
@@ -1273,8 +1097,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
     await flushTicks();
     expect(prevent).toHaveBeenCalledTimes(1);
 
-    // Unmount inside the flight: the hook's cancelled cleanup releases the
-    // hold the moment it resolves, instead of stranding FLAG_SECURE.
+    // Unmount inside the flight: cleanup releases on resolve.
     view.unmount();
     gate.resolve();
     await waitFor(() => expect(allow).toHaveBeenCalledTimes(1));
@@ -1288,8 +1111,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
       'capture blocked unavailable'
     );
     await flushTicks();
-    // Nothing was ever engaged, so there is nothing to allow — and the
-    // failed hold must not strand the count above zero.
+    // Nothing engaged, nothing to allow; the count must not strand.
     expect(allow).not.toHaveBeenCalled();
 
     const release = await layout.acquireScreenCaptureProtection();
@@ -1299,7 +1121,7 @@ describe('shared ref-counted screen-capture guard (#15)', () => {
   });
 });
 
-describe('credential rejection announcement (#16)', () => {
+describe('credential rejection announcement', () => {
   const REJECTED_MESSAGE = 'That key was rejected. OpenRouter no longer accepts the stored key.';
   const platform = Platform as unknown as { OS: string };
 
@@ -1312,9 +1134,7 @@ describe('credential rejection announcement (#16)', () => {
     return announceSpy.mock.calls.filter((call) => call[0] === REJECTED_MESSAGE).length;
   }
 
-  // Drives status and origin together: the announcer fires only for a
-  // `'verify'`-origin entry into invalid, so a status-only drive (origin
-  // left at whatever a prior hydrate stamped) would pin nothing.
+  // Status and origin together: only `'verify'`-origin invalid announces.
   async function setStatus(
     status: typeof previousStatus,
     invalidOrigin: typeof previousInvalidOrigin = null
@@ -1327,9 +1147,7 @@ describe('credential rejection announcement (#16)', () => {
   beforeEach(() => {
     previousStatus = useCredentialStore.getState().status;
     previousInvalidOrigin = useCredentialStore.getState().invalidOrigin;
-    announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(async () => true);
+    announceSpy = spyOnAnnounce();
     focusSpy = jest.spyOn(AccessibilityInfo, 'setAccessibilityFocus').mockImplementation(() => {});
     setRootPathname('/models');
   });
@@ -1345,8 +1163,7 @@ describe('credential rejection announcement (#16)', () => {
     const originalOS = platform.OS;
     platform.OS = 'ios';
     try {
-      // Mounted already invalid: the seeded-null previous status only
-      // records, so mounting straight into the rejected state is silent.
+      // Mounted already invalid: silent (no transition to announce).
       await setStatus('invalid', 'verify');
       await renderRoot();
       await act(async () => {
@@ -1360,30 +1177,22 @@ describe('credential rejection announcement (#16)', () => {
       expect(rejectedAnnouncements()).toBe(0);
       expect(focusSpy).not.toHaveBeenCalled();
 
-      // Cold-launch first probe: checking → invalid with origin 'verify'
-      // is a rejection of the stored key the user returned to — announced
-      // (focused) exactly once, even though `connected` never rendered.
+      // Cold-launch first probe: checking → invalid ('verify') announces once.
       await setStatus('checking');
       announceSpy.mockClear();
       focusSpy.mockClear();
       await setStatus('invalid', 'verify');
       await waitFor(() => expect(focusSpy).toHaveBeenCalled());
       expect(rejectedAnnouncements()).toBe(0);
-      expect(
-        screen.queryAllByTestId('credential-invalid-heading', { includeHiddenElements: true })
-          .length
-      ).toBeGreaterThan(0);
-      // The root focus-landing node is not a heading: the screens'
-      // NoKeyState headline is the one header-role stop, and a second
-      // invisible header made VoiceOver's rotor land twice on the claim.
+      expect(testIdCount('credential-invalid-heading')).toBeGreaterThan(0);
+      // The focus node is not a heading (one header-role stop only).
       for (const node of screen.queryAllByTestId('credential-invalid-heading', {
         includeHiddenElements: true,
       })) {
         expect(node.props.accessibilityRole).toBeUndefined();
       }
 
-      // Connect-origin: the Connect screen surfaces that throw itself, so
-      // the root announcer stays silent (no focus move, no announcement).
+      // Connect-origin: the Connect screen surfaces it; stay silent here.
       await setStatus('connected');
       announceSpy.mockClear();
       focusSpy.mockClear();
@@ -1394,8 +1203,7 @@ describe('credential rejection announcement (#16)', () => {
       expect(rejectedAnnouncements()).toBe(0);
       expect(focusSpy).not.toHaveBeenCalled();
 
-      // A live session rejected mid-flight: iOS moves focus to the new
-      // heading (which speaks the sentence) instead of announcing too.
+      // Live rejection: iOS focuses the heading instead of announcing.
       await setStatus('connected');
       announceSpy.mockClear();
       focusSpy.mockClear();
@@ -1403,8 +1211,7 @@ describe('credential rejection announcement (#16)', () => {
       await waitFor(() => expect(focusSpy).toHaveBeenCalled());
       expect(rejectedAnnouncements()).toBe(0);
 
-      // Staying invalid does not re-announce; a fresh connected → invalid
-      // transition does (once per transition).
+      // Staying invalid does not re-announce; a fresh transition does.
       const focusesAfterFirst = focusSpy.mock.calls.length;
       await setStatus('invalid', 'verify');
       await act(async () => {
@@ -1428,8 +1235,7 @@ describe('credential rejection announcement (#16)', () => {
       await act(async () => {
         await Promise.resolve();
       });
-      // Connect-origin rejections are announced by the Connect screen that
-      // surfaces the throw — never here.
+      // Connect-origin: announced by the Connect screen, never here.
       await setStatus('connected');
       announceSpy.mockClear();
       focusSpy.mockClear();
@@ -1447,10 +1253,7 @@ describe('credential rejection announcement (#16)', () => {
       await waitFor(() => expect(rejectedAnnouncements()).toBeGreaterThan(0));
       expect(focusSpy).not.toHaveBeenCalled();
       // The focus heading is iOS-only; Android gets the announcement.
-      expect(
-        screen.queryAllByTestId('credential-invalid-heading', { includeHiddenElements: true })
-          .length
-      ).toBe(0);
+      expect(testIdCount('credential-invalid-heading')).toBe(0);
     } finally {
       platform.OS = originalOS;
     }
@@ -1461,9 +1264,7 @@ describe('root ErrorBoundary', () => {
   const layout = require('../_layout') as typeof import('../_layout');
 
   it('is exported from the root layout so Expo Router wraps the routes in Try', () => {
-    // `fromImport` in expo-router only installs its boundary when the layout
-    // module exports one; without this export a render throw blanked the
-    // whole app with no recovery surface at all.
+    // Without this export a render throw blanks the app with no recovery.
     expect(typeof layout.ErrorBoundary).toBe('function');
   });
 
@@ -1474,37 +1275,26 @@ describe('root ErrorBoundary', () => {
     hide.mockClear();
     const replace = (require('expo-router') as { router: { replace: jest.Mock } }).router.replace;
     replace.mockClear();
-    // Both recovery paths await the public-catalog clear before retrying
-    // (pinned by ordering below); stub it resolved here so the real
-    // disk deletion (and its process-lifetime persist suppression) does
-    // not leak into the rest of this suite.
+    // Stub the catalog clear resolved so disk deletion cannot leak suites.
     const queryCacheModule =
       require('../../lib/storage/queryCache') as typeof import('../../lib/storage/queryCache');
     const clearSpy = jest
       .spyOn(queryCacheModule, 'clearPublicQueryCache')
       .mockResolvedValue(undefined);
 
-    // Rendered bare — no ThemeProvider, QueryClientProvider or SafeArea —
-    // exactly the state of the tree when the boundary replaces it. Any
-    // provider hook here would throw inside the fallback itself.
+    // Rendered bare: the state of the tree when the boundary replaces it.
     await render(<ErrorBoundary error={new Error('catalog exploded for key abc')} retry={retry} />);
 
     expect(screen.getByTestId('root-error-boundary')).toBeTruthy();
-    // Scrollable (flexGrow-centred content): at 2x type in landscape the
-    // column is taller than the viewport and a centred fixed column would
-    // clip the recovery buttons off both ends.
+    // Scrollable: a fixed column clips buttons at 2x type in landscape.
     expect(screen.getByTestId('root-error-scroll')).toBeTruthy();
     expect(screen.getByText('Something went wrong')).toBeTruthy();
-    // Honest recovery copy: the keychain key survives, but the persisted
-    // public catalog is cleared and the throwing screen's state is not —
-    // no blanket "everything else is untouched" promise.
+    // Copy promises the catalog clear, never "untouched".
     expect(screen.getByText(/saved public catalog is cleared/)).toBeTruthy();
     expect(screen.queryByText(/untouched/)).toBeNull();
-    // The thrown message (which can carry identifiers from the bad datum)
-    // is never put on screen.
+    // The thrown message is never put on screen.
     expect(screen.queryByText(/catalog exploded/)).toBeNull();
-    // A first-render throw never reaches the navigator's splash-hide
-    // effect, so the fallback hides the launch screen itself.
+    // A first-render throw never reaches the splash-hide effect.
     await waitFor(() => expect(hide).toHaveBeenCalled());
 
     await act(async () => {
@@ -1512,38 +1302,33 @@ describe('root ErrorBoundary', () => {
     });
     expect(retry).toHaveBeenCalledTimes(1);
 
-    // One-shot latch: a fast double-tap must not queue a second retry
-    // before the re-render lands (mirrors `+not-found`'s sole-CTA guard).
+    // One-shot latch: a double-tap must not queue a second retry.
     await act(async () => {
       fireEvent.press(screen.getByTestId('root-error-retry'));
     });
     expect(retry).toHaveBeenCalledTimes(1);
 
-    // The failsafe re-arms after 1500ms, so a retry that rethrows without
-    // remounting this fallback does not leave a dead button.
+    // The latch re-arms after 1500ms.
     await act(async () => {
       await new Promise<void>((resolve) => {
         setTimeout(resolve, 1600);
       });
     });
 
-    // "Back to Overview" leaves the throwing route first (navigation lives
-    // outside the boundary), then retries into the fresh tree.
+    // Home leaves the throwing route first, then retries.
     await act(async () => {
       fireEvent.press(screen.getByTestId('root-error-home'));
     });
     expect(replace).toHaveBeenCalledWith('/');
     expect(retry).toHaveBeenCalledTimes(2);
 
-    // The same latch covers the home action: an immediate second tap does
-    // not replace + retry again.
+    // The same latch covers home: a second tap does nothing.
     await act(async () => {
       fireEvent.press(screen.getByTestId('root-error-home'));
     });
     expect(replace).toHaveBeenCalledTimes(1);
     expect(retry).toHaveBeenCalledTimes(2);
-    // Both escapes cleared the persisted catalog exactly once each (the
-    // awaited-before-retry ordering itself is pinned separately below).
+    // Each escape cleared the catalog once.
     expect(clearSpy).toHaveBeenCalledTimes(2);
     clearSpy.mockRestore();
   });
@@ -1554,12 +1339,8 @@ describe('root ErrorBoundary', () => {
       <ErrorBoundary error={new Error('catalog exploded')} retry={jest.fn(async () => undefined)} />
     );
     const light = themes.light;
-    // Flatten the composite Pressable's style callback for the host at a
-    // given state (the Button.test.tsx pattern): RNTL's tree is host-only
-    // and the host style arrives pre-resolved at idle, so walk the fiber
-    // chain to the nearest Pressable carrying the function style.
-    // `hovered`/`focused` are web-runtime supplies — invoking the callback
-    // with them is the contract under test on native.
+    // Walk the fiber chain to the Pressable's style callback (RNTL hosts
+    // arrive pre-resolved at idle); invoke it per state.
     const flatStyle = (
       testID: string,
       state: { pressed: boolean; hovered?: boolean; focused?: boolean }
@@ -1585,8 +1366,7 @@ describe('root ErrorBoundary', () => {
       throw new Error('no Pressable style callback found above host');
     };
 
-    // Primary: resting accent fill at Button's radius.md; press and hover
-    // wash to accentPressed; web focus gets the 2dp accent outline.
+    // Primary: accent fill; press/hover wash; 2dp focus outline.
     expect(flatStyle('root-error-retry', { pressed: false })).toMatchObject({
       backgroundColor: light.colors.accent,
       borderRadius: light.radius.md,
@@ -1603,8 +1383,7 @@ describe('root ErrorBoundary', () => {
       outlineStyle: 'solid',
     });
 
-    // Secondary: radius.md rest; press/hover wash to surfacePressed; same
-    // focus outline.
+    // Secondary: surfacePressed wash; same focus outline.
     expect(flatStyle('root-error-home', { pressed: false }).borderRadius).toBe(light.radius.md);
     expect(flatStyle('root-error-home', { pressed: true }).backgroundColor).toBe(
       light.colors.surfacePressed
@@ -1624,9 +1403,7 @@ describe('root ErrorBoundary', () => {
     await render(
       <ErrorBoundary error={new Error('catalog exploded')} retry={jest.fn(async () => undefined)} />
     );
-    // Screen's central arrangement: full width, 640 cap, centred — the
-    // xl gutter still applies inside it. Without the cap a tablet/desktop
-    // crash screen sets ~950px lines from a 20pt gutter.
+    // 640 cap, centred: without it wide screens get edge-to-edge lines.
     expect(screen.getByTestId('root-error-scroll').props.contentContainerStyle).toMatchObject({
       width: '100%',
       maxWidth: 640,
@@ -1663,8 +1440,7 @@ describe('root ErrorBoundary', () => {
       await act(async () => {
         fireEvent.press(screen.getByTestId('root-error-retry'));
       });
-      // Clear in flight: the retry must not have fired yet — a synchronous
-      // retry can rehydrate the poisoned datum before the delete lands.
+      // Clear in flight: retry must not fire before the delete lands.
       expect(order).toEqual(['clear:start']);
       expect(retry).not.toHaveBeenCalled();
       await act(async () => {
@@ -1709,9 +1485,7 @@ describe('root ErrorBoundary', () => {
       await act(async () => {
         fireEvent.press(screen.getByTestId('root-error-home'));
       });
-      // Neither the route replacement nor the retry fires under the
-      // still-mounted fallback while the delete is in flight: Overview
-      // reads the same catalog, so replacing early buys nothing.
+      // Neither replace nor retry fires while the delete is in flight.
       expect(order).toEqual(['clear:start']);
       expect(replace).not.toHaveBeenCalled();
       expect(retry).not.toHaveBeenCalled();
@@ -1733,15 +1507,12 @@ describe('root ErrorBoundary', () => {
     const { ErrorBoundary } = layout;
     const platform = Platform as unknown as { OS: string };
     const originalOS = platform.OS;
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(async () => true);
+    const announceSpy = spyOnAnnounce();
     const focusSpy = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
       .mockImplementation(() => {});
     platform.OS = 'android';
-    // The RN accessibility mock is process-shared across this suite's
-    // earlier iOS renders; clear its history so only this mount counts.
+    // Clear shared mock history so only this mount counts.
     announceSpy.mockClear();
     focusSpy.mockClear();
     try {
@@ -1753,8 +1524,7 @@ describe('root ErrorBoundary', () => {
         )
       );
       expect(focusSpy).not.toHaveBeenCalled();
-      // Mount-once: the same boundary instance re-rendered (e.g. a retry
-      // rethrow landing back here) does not re-announce.
+      // Mount-once: a rerender does not re-announce.
       const callsAfterMount = announceSpy.mock.calls.length;
       await utils.rerender(<ErrorBoundary error={new Error('again')} retry={retry} />);
       expect(announceSpy.mock.calls.length).toBe(callsAfterMount);
@@ -1769,9 +1539,7 @@ describe('root ErrorBoundary', () => {
     const { ErrorBoundary } = layout;
     const platform = Platform as unknown as { OS: string };
     const originalOS = platform.OS;
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(async () => true);
+    const announceSpy = spyOnAnnounce();
     const focusSpy = jest
       .spyOn(AccessibilityInfo, 'setAccessibilityFocus')
       .mockImplementation(() => {});
@@ -1783,8 +1551,7 @@ describe('root ErrorBoundary', () => {
         <ErrorBoundary error={new Error('boom')} retry={jest.fn(async () => undefined)} />
       );
       await waitFor(() => expect(focusSpy).toHaveBeenCalled());
-      // Never both on one platform (double-speak) — the invalid-credential
-      // transition's platform split, applied to the crash swap.
+      // Never both on one platform (double-speak).
       expect(announceSpy).not.toHaveBeenCalledWith(
         'Something went wrong. This screen couldn’t be shown.'
       );
@@ -1878,12 +1645,7 @@ describe('web bfcache restore cover', () => {
       expect(clearSpy).not.toHaveBeenCalled();
 
       layout.handlePersistedPageshow({ persisted: true });
-      // Synchronous assertions — no await since the handler ran: the cover
-      // already exists (computed theme colour, fixed inset, max z-index,
-      // pointer-blocking) while the sweep is still pending, so the frozen
-      // authenticated tree never sits painted/interactive under it. The
-      // reload has NOT fired yet: the sweep must finish first (it may be
-      // clearing a retained clipboard candidate only the frozen heap sees).
+      // Synchronous: cover exists while the sweep pends; reload has not fired.
       expect(clearSpy).toHaveBeenCalledTimes(1);
       expect(created).toHaveLength(1);
       expect(created[0]?.style).toMatchObject({
@@ -1911,9 +1673,7 @@ describe('web bfcache restore cover', () => {
   });
 
   it('falls back to the theme token ground when the roots compute transparent', () => {
-    // Both roots transparent (the app ground lives on the RN root view,
-    // not <html>): the cover takes the token for the OS scheme — no
-    // hardcoded hex, and dark keeps a dark cover under a dark restore.
+    // Transparent roots: the cover takes the OS-scheme token.
     const dark = installBfcacheFakes('rgba(0, 0, 0, 0)', true);
     layout.paintBfcacheCover();
     expect(dark.created).toHaveLength(1);
@@ -1932,12 +1692,6 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
   const queryCacheModule =
     require('../../lib/storage/queryCache') as typeof import('../../lib/storage/queryCache');
 
-  async function flushMicrotasks(): Promise<void> {
-    await act(async () => {
-      for (let i = 0; i < 20; i += 1) await Promise.resolve();
-    });
-  }
-
   describe('onlineManager reconnect arm', () => {
     let verifySpy: jest.SpyInstance;
     let previousStatus: ReturnType<typeof useCredentialStore.getState>['status'];
@@ -1955,8 +1709,7 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
       await act(async () => {
         useCredentialStore.setState({ status: previousStatus, error: previousError });
       });
-      // onlineManager is a process singleton: never leak an offline state
-      // into the next suite sharing this worker.
+      // Process singleton: never leak offline state into the next suite.
       onlineManager.setOnline(true);
     });
 
@@ -1970,11 +1723,8 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
     it('re-verifies any retryable non-disconnected credential when connectivity returns', async () => {
       setRootPathname('/models');
       await renderRoot();
-      // Transport failures settle as checking / connected / invalid with the
-      // retryable error retained (credential.ts): an in-app reconnect with
-      // no foreground edge must re-probe all three, or fresh account data
-      // sits under the stale credential error indefinitely. The probe goes
-      // through the foreground path so verify's recency guard applies.
+      // Retryable failures settle in any non-disconnected status; reconnect
+      // re-probes via the foreground path (recency guard applies).
       for (const status of ['checking', 'connected', 'invalid'] as const) {
         await act(async () => {
           useCredentialStore.setState({
@@ -1988,9 +1738,7 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
         expect(verifySpy).toHaveBeenCalledWith({ source: 'foreground' });
       }
 
-      // A non-retryable failure is terminal for this arm: reconnecting must
-      // not re-probe a credential the server definitively refused to parse
-      // (a genuine 401 settles retryable:false, so it never reaches here).
+      // Non-retryable failures are never re-probed.
       await act(async () => {
         useCredentialStore.setState({
           status: 'checking',
@@ -2038,12 +1786,10 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
       return { tasks, cancel, restoreSpy, interactionSpy };
     }
 
-    // Fires every captured interaction task. The restore must already have
-    // started before any of these run — that is the no-outer-deferral pin —
-    // and firing them afterwards must not start a second restore.
+    // Fires captured tasks; restore must already have started, and must not restart.
     async function runCapturedTasks(captured: CapturedRestore): Promise<void> {
       for (const task of captured.tasks) task();
-      await flushMicrotasks();
+      await flushTicks(20);
     }
 
     function releaseCapture(captured: CapturedRestore): void {
@@ -2062,10 +1808,8 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
       setRootPathname('/models');
       try {
         await renderRoot();
-        await flushMicrotasks();
-        // Started by the mount effect itself: no captured interaction task
-        // has fired, and the per-bucket deferral inside the restore layer is
-        // the only one left (see `deferRestoreHydrate`).
+        await flushTicks(20);
+        // Started by the mount effect; no interaction task has fired.
         expect(captured.restoreSpy).toHaveBeenCalledTimes(1);
 
         await runCapturedTasks(captured);
@@ -2084,16 +1828,14 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
       resetCaptureStore();
       try {
         await render(<layout.default />);
-        await flushMicrotasks();
+        await flushTicks(20);
         expect(captured.restoreSpy).toHaveBeenCalledTimes(1);
 
         await act(async () => {
           jest.advanceTimersByTime(PERSIST_MAX_DEFERRAL_MS * 2);
         });
-        await flushMicrotasks();
-        // The old shape cancelled its interaction handle at this bound and
-        // restored then; there is no outer bound any more, so nothing fires
-        // and nothing is cancelled — the restore already ran at mount.
+        await flushTicks(20);
+        // No outer bound: nothing fires or cancels; restore ran at mount.
         expect(captured.cancel).not.toHaveBeenCalled();
         expect(captured.restoreSpy).toHaveBeenCalledTimes(1);
       } finally {
@@ -2107,22 +1849,19 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
       const captured = captureRestore();
       setRootPathname('/models');
       resetCaptureStore();
-      // Unmount by rerendering the layout out of the tree (its effects
-      // clean up exactly as on a real unmount) rather than calling
-      // `view.unmount()` — a manual unmount of a root-layout tree here
-      // poisons later RNTL renders in this file.
+      // Rerender out (cleanups run as on unmount); a manual unmount here
+      // poisons later renders in this file.
       function Harness({ mounted }: { mounted: boolean }) {
         return mounted ? <layout.default /> : null;
       }
       try {
         const view = await render(<Harness mounted />);
-        await flushMicrotasks();
+        await flushTicks(20);
         expect(captured.restoreSpy).toHaveBeenCalledTimes(1);
 
         await view.rerender(<Harness mounted={false} />);
-        await flushMicrotasks();
-        // No deferred task or timer outlived the effect to cancel, and a
-        // late-firing captured task cannot start a second restore.
+        await flushTicks(20);
+        // Nothing outlived the effect to cancel or restart.
         expect(captured.cancel).not.toHaveBeenCalled();
         await runCapturedTasks(captured);
         expect(captured.restoreSpy).toHaveBeenCalledTimes(1);
@@ -2135,9 +1874,7 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
 
   describe('root boot gate', () => {
     it('withholds the navigator until the theme read settles or BOOT_DEADLINE_MS passes', async () => {
-      // Hang only the theme-preference read; every other storage read
-      // answers normally. The reset seam re-arms the lazy promise so the
-      // hang is what this mount consumes.
+      // Hang only the theme read; other storage reads answer normally.
       const getItemSpy = jest
         .spyOn(AsyncStorage, 'getItem')
         .mockImplementation((key: string) =>
@@ -2151,21 +1888,19 @@ describe('root safety arms (foreground reconnect, restore start, boot gate)', ()
       };
       try {
         await render(<layout.default />);
-        await flushMicrotasks();
-        // RootNavigator (and therefore the Stack) is withheld behind the
-        // gate while the read hangs — the splash is the first frame.
+        await flushTicks(20);
+        // Navigator withheld behind the gate while the read hangs.
         expect(capture().routes).toHaveLength(0);
 
         await act(async () => {
           jest.advanceTimersByTime(BOOT_DEADLINE_MS);
         });
-        await flushMicrotasks();
+        await flushTicks(20);
         expect(capture().routes.length).toBeGreaterThan(0);
       } finally {
         jest.useRealTimers();
         getItemSpy.mockRestore();
-        // Re-arm a fresh lazy read against the restored storage mock so
-        // later mounts in this process settle instead of hanging.
+        // Re-arm the lazy read so later mounts settle instead of hanging.
         resetStoredThemePreferenceForTests();
         setRootPathname('/');
       }
@@ -2177,43 +1912,6 @@ describe('cross-tab wipe propagation (web)', () => {
   const crossTab = require('../crossTabWipe') as typeof import('../crossTabWipe');
   const platform = Platform as unknown as { OS: string };
   const globals = globalThis as unknown as Record<string, unknown>;
-
-  type BCListener = (event: { data: unknown }) => void;
-
-  class FakeBroadcastChannel {
-    static instances: FakeBroadcastChannel[] = [];
-
-    readonly name: string;
-    listeners = new Set<BCListener>();
-    onmessage: BCListener | null = null;
-    closed = false;
-
-    constructor(name: string) {
-      this.name = name;
-      FakeBroadcastChannel.instances.push(this);
-    }
-
-    addEventListener(type: string, callback: BCListener): void {
-      if (type === 'message') this.listeners.add(callback);
-    }
-
-    removeEventListener(type: string, callback: BCListener): void {
-      if (type === 'message') this.listeners.delete(callback);
-    }
-
-    postMessage(message: unknown): void {
-      for (const instance of FakeBroadcastChannel.instances) {
-        if (instance === this || instance.closed || instance.name !== this.name) continue;
-        instance.listeners.forEach((callback) => callback({ data: message }));
-        instance.onmessage?.({ data: message });
-      }
-    }
-
-    close(): void {
-      this.closed = true;
-      this.listeners.clear();
-    }
-  }
 
   interface FakeAnnounceNode {
     textContent: string;
@@ -2232,10 +1930,7 @@ describe('cross-tab wipe propagation (web)', () => {
     const storage = new Map<string, string>();
     const windowListeners = new Map<string, (() => void)[]>();
     const documentListeners = new Map<string, (() => void)[]>();
-    // The web `announce()` singleton live region (`States.webAnnounceRegion`)
-    // creates its node through `document.createElement`: the fake document
-    // must provide it (and a `body` to append to), or a receipt-path
-    // announcement throws inside the handler under test.
+    // The fake document must serve `createElement` for the live region.
     const announceNodes: FakeAnnounceNode[] = [];
     const makeAnnounceNode = (): FakeAnnounceNode => {
       const node: FakeAnnounceNode = {
@@ -2297,19 +1992,14 @@ describe('cross-tab wipe propagation (web)', () => {
     previousProfile = state.profile;
     previousEpoch = state.epoch;
     previousError = state.error;
-    // The boot-gate test above spies `AsyncStorage.getItem` and restores it;
-    // on this jest mock that restore leaves `getItem` returning `undefined`,
-    // which every earlier (iOS-path) test tolerated but the web theme/vault
-    // reads in these tests do not. Re-arm the factory implementation against
-    // the mock's own store so these mounts read like any other.
+    // The boot-gate restore leaves `getItem` returning undefined; re-arm it.
     const getItemMock = AsyncStorage.getItem as unknown as jest.Mock;
     if (typeof getItemMock?.mockImplementation === 'function') {
       const store = (AsyncStorage as unknown as { __store?: Map<string, string> }).__store;
       getItemMock.mockImplementation(async (key: string) => store?.get(key) ?? null);
     }
     crossTab.resetCrossTabWipeForTests();
-    // Start disconnected with no profile; each test connects *after* mount so
-    // the layout's subscription records this session's connected-at baseline.
+    // Connect after mount so the session baseline is recorded.
     useCredentialStore.setState({ status: 'disconnected', profile: null, error: null });
   });
 
@@ -2348,16 +2038,10 @@ describe('cross-tab wipe propagation (web)', () => {
       await renderRoot();
       await connectAfterMount();
 
-      // No `disconnect` spy: spying on the zustand action and restoring it
-      // leaves the store's `disconnect` returning `undefined` for later tests
-      // in this file (the same restore pathology as the AsyncStorage mock
-      // above). The outcome assertions below *are* the proof it ran — the
-      // receipt handler's only path to `disconnected` + null profile is the
-      // real `disconnect()` settling.
+      // No `disconnect` spy (restoring breaks later tests); outcomes prove it.
       const otherTab = new FakeBroadcastChannel(crossTab.CROSS_TAB_WIPE_CHANNEL);
       await act(async () => {
-        // Timestamped after this session connected (future-proofed a few
-        // seconds against same-ms equality in the baseline comparison).
+        // Timestamped after this session connected.
         otherTab.postMessage({
           type: 'or.credential-wiped',
           at: Date.now() + 5_000,
@@ -2366,12 +2050,7 @@ describe('cross-tab wipe propagation (web)', () => {
       });
       await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
       expect(useCredentialStore.getState().profile).toBeNull();
-      // The layout receipt is the transport that dropped this session, so it
-      // speaks the kind-specific settle (the vault listener's kind-neutral
-      // claim stays silent — one announcement, claimed once). This is the
-      // suite's first receipt, so the claim token is unspent. Asserted on
-      // the `announce` call, not the live-region text: the disconnect's own
-      // epoch bump legitimately clears the region right after.
+      // Asserted on the call: the disconnect's epoch bump clears the region.
       expect(announceSpy.mock.calls.map((call) => call[0])).toContain(
         'Disconnected in another tab. This tab is now disconnected.'
       );
@@ -2381,12 +2060,7 @@ describe('cross-tab wipe propagation (web)', () => {
   });
 
   it('defers the layout-receipt settle announcement while hidden and speaks it on return', async () => {
-    // The residual race: the vault transport defers while `document.hidden`,
-    // but the layout receipt claimed the shared token and announced bare —
-    // into a live region nobody could hear, spending the token so the
-    // deferring path stayed silent. Driving the real broadcast receipt
-    // (not the helper in isolation) pins both halves: silent while hidden,
-    // spoken exactly once on the `visibilitychange` to visible.
+    // Silent while hidden; spoken once on return to visible.
     const { documentListeners } = installWebFakes();
     (globals.document as unknown as { hidden: boolean }).hidden = true;
     const statesModule =
@@ -2395,9 +2069,7 @@ describe('cross-tab wipe propagation (web)', () => {
     const verifySpy = jest
       .spyOn(useCredentialStore.getState(), 'verify')
       .mockResolvedValue('verified');
-    // Jump the shared claim token's clock past any earlier suite claim
-    // (the token has no test reset; +60s puts this receipt outside its
-    // 3s window regardless of declaration order).
+    // Jump past any earlier claim token window.
     const nowBase = Date.now() + 60_000;
     const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(nowBase);
     const settleMessage = 'Disconnected in another tab. This tab is now disconnected.';
@@ -2417,10 +2089,10 @@ describe('cross-tab wipe propagation (web)', () => {
         });
       });
       await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
-      // Dropped while hidden, but not spoken into the unheard live region.
+      // Dropped while hidden, but not spoken.
       expect(announceSpy.mock.calls.map((call) => call[0])).not.toContain(settleMessage);
 
-      // Return to the tab: the deferred announcement lands exactly once.
+      // Return: spoken exactly once.
       (globals.document as unknown as { hidden: boolean }).hidden = false;
       const visibilityCallbacks = documentListeners.get('visibilitychange') ?? [];
       expect(visibilityCallbacks.length).toBeGreaterThan(0);
@@ -2431,7 +2103,7 @@ describe('cross-tab wipe propagation (web)', () => {
         announceSpy.mock.calls.map((call) => call[0]).filter((m) => m === settleMessage);
       expect(settleCalls()).toHaveLength(1);
 
-      // A further visibility flip does not re-speak the settled message.
+      // A further flip does not re-speak.
       await act(async () => {
         visibilityCallbacks.forEach((callback) => callback());
       });
@@ -2466,9 +2138,7 @@ describe('cross-tab wipe propagation (web)', () => {
         });
       });
       await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
-      // A plain Disconnect leaves the public catalog intact in the
-      // publishing tab; the receiving tab must match it, not clear wider
-      // than the action that reached it.
+      // Plain Disconnect leaves the public catalog intact.
       expect(clearSpy).not.toHaveBeenCalled();
     } finally {
       clearSpy.mockRestore();
@@ -2498,9 +2168,7 @@ describe('cross-tab wipe propagation (web)', () => {
         });
       });
       await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
-      // The other tab's Delete-all deleted the shared public-catalog files;
-      // this receipt suppresses this process's persist and deletes its
-      // bucket files too, or the next public refetch resurrects them.
+      // Delete-all deleted the shared catalog files; this receipt clears too.
       expect(clearSpy).toHaveBeenCalledTimes(1);
     } finally {
       clearSpy.mockRestore();
@@ -2517,7 +2185,7 @@ describe('cross-tab wipe propagation (web)', () => {
       await renderRoot();
       await connectAfterMount();
 
-      // Tab A wiped while this tab was hidden: only the sentinel survived.
+      // Wiped while hidden: only the sentinel survived.
       storage.set(crossTab.CROSS_TAB_WIPE_STORAGE_KEY, String(Date.now() + 5_000));
       verifySpy.mockClear();
       const focusCallbacks = windowListeners.get('focus') ?? [];
@@ -2526,7 +2194,7 @@ describe('cross-tab wipe propagation (web)', () => {
         focusCallbacks.forEach((callback) => callback());
       });
       await waitFor(() => expect(useCredentialStore.getState().status).toBe('disconnected'));
-      // The sweep disconnected instead of probing the wiped credential.
+      // Disconnected instead of probing the wiped credential.
       expect(verifySpy).not.toHaveBeenCalledWith({ source: 'foreground' });
     } finally {
       verifySpy.mockRestore();
@@ -2543,7 +2211,6 @@ describe('cross-tab wipe propagation (web)', () => {
       received.push(event.data);
     });
     await connectAfterMount();
-    // Connecting cleared any sentinel; the disconnect must re-stamp it.
     expect(storage.has(crossTab.CROSS_TAB_WIPE_STORAGE_KEY)).toBe(false);
 
     await act(async () => {
@@ -2551,13 +2218,11 @@ describe('cross-tab wipe propagation (web)', () => {
     });
     await waitFor(() => expect(storage.get(crossTab.CROSS_TAB_WIPE_STORAGE_KEY)).toBeTruthy());
     const sentinel = storage.get(crossTab.CROSS_TAB_WIPE_STORAGE_KEY) ?? '';
-    // Timestamp only — no secret, no account data rides the sentinel.
+    // Timestamp only: no secret rides the sentinel.
     expect(Number(sentinel)).toBeGreaterThan(0);
     expect(sentinel).not.toContain('sk-or');
     await waitFor(() => expect(received.length).toBeGreaterThan(0));
-    // A store-transition disconnect announces kind 'disconnect' (the wipe
-    // generation publishes 'wipe' instead) — receiving tabs must be able
-    // to tell the two apart.
+    // Store-transition disconnects announce kind 'disconnect'.
     expect(received[0]).toMatchObject({
       type: 'or.credential-wiped',
       kind: 'disconnect',
@@ -2576,10 +2241,7 @@ describe('cross-tab wipe propagation (web)', () => {
       await connectAfterMount();
       clearSpy.mockClear();
 
-      // An epoch-only change (status unchanged) must still clear: the early
-      // return for an unchanged status runs after the epoch check, so
-      // account-derived text from the previous epoch cannot outlive it in
-      // the permanent aria-live node.
+      // Epoch-only changes clear too (previous epoch's text must not linger).
       const epoch = useCredentialStore.getState().epoch;
       await act(async () => {
         useCredentialStore.setState({ epoch: epoch + 1 });
@@ -2611,25 +2273,21 @@ describe('cross-tab wipe propagation (web)', () => {
 
     const clearAll =
       require('../../lib/storage/clearAll') as typeof import('../../lib/storage/clearAll');
-    // The generation claim is synchronous (before the wipe's first await):
-    // the `'wipe'` publish and the publish-suppression claim for this wipe's
-    // own follow-up disconnect both land immediately.
+    // The generation claim is synchronous, so the publish lands immediately.
     const wiping = clearAll.clearAllLocalData(null);
     await waitFor(() => expect(received.some((message) => message.kind === 'wipe')).toBe(true));
     const wipeSentinel = storage.get(crossTab.CROSS_TAB_WIPE_STORAGE_KEY);
     expect(wipeSentinel).toBeTruthy();
     const receivedAfterWipe = received.length;
 
-    // The wipe-caused disconnect must not republish: a second sentinel would
-    // land after the sweep reported the first one removed (#11).
+    // The wipe-caused disconnect must not republish.
     await act(async () => {
       useCredentialStore.setState({ status: 'disconnected', profile: null });
     });
     expect(received.length).toBe(receivedAfterWipe);
     expect(storage.get(crossTab.CROSS_TAB_WIPE_STORAGE_KEY)).toBe(wipeSentinel);
 
-    // Reconnecting supersedes the consumed claim: this session's own later
-    // disconnect publishes normally.
+    // Reconnecting supersedes the claim; later disconnects publish normally.
     await act(async () => {
       useCredentialStore.setState({
         status: 'connected',
@@ -2643,7 +2301,6 @@ describe('cross-tab wipe propagation (web)', () => {
     await waitFor(() => expect(received.length).toBeGreaterThan(receivedAfterWipe));
     expect(storage.get(crossTab.CROSS_TAB_WIPE_STORAGE_KEY)).not.toBe(wipeSentinel);
 
-    // Let the wipe's sweeps settle so nothing dangles past the test.
     await wiping;
   });
 });

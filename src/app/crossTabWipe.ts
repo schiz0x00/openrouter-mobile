@@ -1,48 +1,12 @@
 /**
- * Cross-tab credential wipe propagation (web only).
- *
- * On web the secret lives only in this tab's JS memory — the vault refuses
- * `localStorage` — so every wipe mechanism in the app (the process-lifetime
- * write suppression, the query-cache clear, the keychain clear) is
- * process-local by construction. A second live tab therefore kept
- * authenticating with a key another tab had just deleted: its foreground
- * sweep re-verified happily (the server still accepts a locally-wiped key),
- * showed the full account again after the user was told "Deleted", and could
- * re-persist wiped storage (a >1h-stale credential-profile mirror, a theme
- * toggle) behind the wipe's back. The bfcache `pageshow` reload in
- * `_layout.tsx` covers a frozen same-context tab, never a second live one.
- *
- * Two channels, both carrying *only a timestamp* (plus, on the broadcast
- * channel only, which of the two events it was — see `CrossTabWipeKind`) —
- * never a secret, never account data:
- *
- *  1. `BroadcastChannel` (`or.credential.wipe.v1`) — the immediate signal:
- *     other live tabs disconnect the moment a wipe/disconnect lands here.
- *  2. A `localStorage` sentinel (`or.credentialWipe.v1`, epoch-ms string) —
- *     the fallback for browsers without `BroadcastChannel`, for a tab that
- *     was frozen when the message was posted, and for the foreground sweep
- *     re-check in `_layout.tsx` before it re-verifies. The `'storage'` event
- *     fires in other tabs when the sentinel is written.
- *
- * Staleness is handled by the session baseline alone: a tab records when
- * *its own* session last became connected (`markCrossTabSessionConnected`),
- * so a sentinel left behind by an earlier wipe cannot disconnect a session
- * that connected after it. The sentinel is deliberately NOT deleted when a
- * session connects: it is the durable fallback for a sibling tab that was
- * frozen (missed broadcast/storage event) while another tab wiped *and*
- * reconnected — deleting it on that reconnect would strand the frozen tab,
- * whose thaw sweep would read "no wipe", re-verify against the server (it
- * still accepts the locally-wiped key), and resurrect the full account
- * after a successful Delete-all. The timestamp-only sentinel therefore
- * persists until the next wipe overwrites it; the baseline + handled
- * checks above are what keep it stale-proof for every newer session. A
- * wipe only counts for a tab when its timestamp is newer than that tab's
- * connected-at time (and newer than the last wipe that tab already handled
- * — the same wipe arrives over both channels, and a wipe + its follow-up
- * disconnect publish twice).
- *
- * Native platforms have no second tab and no `localStorage` to write: every
- * entry point no-ops off web, keyed on `Platform.OS` at call time.
+ * Cross-tab wipe propagation (web only). On web the key lives only in this
+ * tab's memory, so a wipe in one tab is invisible to a second live tab —
+ * which would keep authenticating with the deleted key. Two channels carry
+ * only a timestamp (never a secret): the `BroadcastChannel` for live tabs,
+ * and a `localStorage` sentinel read by the foreground sweep of a tab that
+ * was frozen when the broadcast posted. The sentinel is deliberately not
+ * deleted on reconnect (a frozen sibling may still need it); staleness is
+ * handled by each tab's own connected-at baseline. Off web everything no-ops.
  */
 
 import { Platform } from 'react-native';
@@ -55,23 +19,10 @@ export const CROSS_TAB_WIPE_STORAGE_KEY = 'or.credentialWipe.v1';
 const MESSAGE_TYPE = 'or.credential-wiped';
 
 /**
- * Which credential-dropping event a cross-tab message announces.
- *
- * `'wipe'` is the Delete-all-local-data path (`clearAllLocalData` claiming
- * its generation): the publishing tab deleted the shared storage *and* the
- * public query-cache files, so a receiving tab must also suppress its own
- * public-cache persist and delete its bucket files — otherwise its next
- * public refetch quietly resurrects the files the wipe just deleted
- * (public data only, but the wipe reported them gone). `'disconnect'` is
- * the plain Disconnect button: the wiping-side behaviour for disconnect
- * leaves the public catalog intact, and receiving tabs must match it, so
- * this kind never clears the catalog.
- *
- * The kind rides only on the `BroadcastChannel` message. The `localStorage`
- * sentinel stays a bare epoch-ms string (its format is pinned by readers
- * that predates kinds), so a sentinel-only receipt reports `'disconnect'`
- * — the conservative reading: an ambiguous receipt drops the credential
- * but never clears a catalog it cannot prove was wiped.
+ * `'wipe'` (Delete-all) also clears the receiving tab's public cache, which
+ * the publishing tab deleted; `'disconnect'` leaves it intact. The kind rides
+ * only on the broadcast message, so a sentinel-only receipt reads as
+ * `'disconnect'` — never clear a catalog on an ambiguous signal.
  */
 export type CrossTabWipeKind = 'wipe' | 'disconnect';
 
@@ -100,7 +51,6 @@ interface BroadcastChannelLike {
 interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
-  removeItem(key: string): void;
 }
 
 interface WindowLike {
@@ -156,22 +106,10 @@ function broadcastChannelConstructor(): (new (name: string) => BroadcastChannelL
 }
 
 /**
- * How far a wipe timestamp may sit ahead of this tab's clock and still be
- * believed. Publishers stamp with their own `Date.now()` on the same
- * device, so a genuine wipe can be at most momentarily ahead (clock
- * resolution between the two tabs); five minutes is generous headroom for
- * that and nothing else. The bound is future-side only — old sentinels
- * must keep passing, because staleness is `sessionConnectedAt`'s job.
- *
- * Without it a far-future stamp (a clock excursion in the publishing tab,
- * corrected afterwards) becomes this tab's `lastHandledWipeAt` high-water
- * mark via `markCrossTabWipeHandled`, and every later genuine wipe —
- * stamped with the corrected, real now — then fails `at <=
- * lastHandledWipeAt` and is silently ignored until reload: this tab keeps
- * authenticating with a key another tab deleted, exactly the resurrection
- * this module exists to prevent. Both ingestion parsers run every
- * broadcast/sentinel timestamp through this check, so the poisoned value
- * never reaches the high-water mark.
+ * Future-skew bound for wipe timestamps. Without it, a far-future stamp
+ * (a corrected clock excursion) would poison `lastHandledWipeAt` and mute
+ * every later genuine wipe. Future-side only: old sentinels stay valid,
+ * since staleness is the session baseline's job.
  */
 const MAX_FUTURE_WIPE_SKEW_MS = 300_000;
 
@@ -195,14 +133,8 @@ function parseWipeMessage(data: unknown): CrossTabWipeMessage | null {
 }
 
 /**
- * Broadcasts a wipe/disconnect to other tabs and writes the sentinel for
- * tabs the broadcast cannot reach. Returns the published timestamp (the
- * publish itself is best-effort: a tab with neither channel simply keeps
- * its old process-local behaviour).
- *
- * `kind` defaults to `'disconnect'`; the Delete-all path publishes
- * `'wipe'` so receiving tabs also clear their public query cache (see
- * `CrossTabWipeKind`). The sentinel carries only `at` either way.
+ * Broadcasts a wipe/disconnect and writes the sentinel. Best-effort: a tab
+ * with neither channel keeps its process-local behaviour. Returns `at`.
  */
 export function publishCrossTabWipe(
   at: number = Date.now(),
@@ -230,19 +162,6 @@ export function publishCrossTabWipe(
   return at;
 }
 
-/**
- * Removes the sentinel. Explicit callers only — never on session connect
- * (see the module header: a frozen sibling may still need it at thaw). The
- * sentinel normally persists until the next wipe overwrites it.
- */
-export function clearCrossTabWipeSentinel(): void {
-  try {
-    storageLike()?.removeItem(CROSS_TAB_WIPE_STORAGE_KEY);
-  } catch {
-    // A blocked storage write/remove is never fatal to the session.
-  }
-}
-
 /** The sentinel timestamp, or null when there is none (or this is not web). */
 export function readCrossTabWipeSentinel(): number | null {
   if (!isWeb()) return null;
@@ -254,10 +173,8 @@ export function readCrossTabWipeSentinel(): number | null {
 }
 
 /**
- * Records that this tab's session just became connected, advancing the
- * staleness baseline so a wipe from *before* this connection can never
- * disconnect it. The sentinel itself is deliberately left in place (see
- * the module header): other, older tabs may still need to read it.
+ * Records this session's connected-at baseline. The sentinel is left in
+ * place (see the module header): older tabs may still need it.
  */
 export function markCrossTabSessionConnected(at: number = Date.now()): void {
   sessionConnectedAt = at;
@@ -281,12 +198,7 @@ export function markCrossTabWipeHandled(at: number): boolean {
 
 /**
  * Listens for other tabs' wipes over `BroadcastChannel` and the `storage`
- * sentinel event. Returns an unsubscribe. No-ops off web.
- *
- * The callback receives the event's `CrossTabWipeKind`: the broadcast
- * channel carries the publisher's kind, while the timestamp-only sentinel
- * (which cannot encode one) reports `'disconnect'` — see `CrossTabWipeKind`
- * for why that default is the safe reading.
+ * event. Returns an unsubscribe. No-ops off web.
  */
 export function subscribeCrossTabWipe(
   onWipe: (at: number, kind: CrossTabWipeKind) => void

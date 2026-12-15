@@ -226,7 +226,7 @@ they remove the copy on this device and do not revoke the key at OpenRouter.
   provider hosts) with no key or account data.
 - Two fixed attribution headers are sent on client requests (`HTTP-Referer`,
   `X-OpenRouter-Title` — `ATTRIBUTION_HEADERS` in `src/lib/api/client.ts` lines
-  63-66). They are build-time constants containing no user information; they exist
+  33-36). They are build-time constants containing no user information; they exist
   because OpenRouter attributes public app rankings. One further header is
   conditional: `X-OpenRouter-App-Visibility: hidden` is sent only when the user
   turns on the marketplace-visibility toggle in Settings. Sent on every client

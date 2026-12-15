@@ -1,12 +1,4 @@
-/**
- * Time-series construction.
- *
- * The failures here were all invisible on a hand-aligned fixture and only
- * appeared on a real one: a range whose start is not already on the bucket
- * grid made every server bucket miss the lookup, so 24H and 90D rendered a flat
- * zero line and "$0.00" on an account with a full day of traffic. The tests
- * below deliberately use an *off-boundary* clock, which is what exposed it.
- */
+/** Time-series construction, deliberately at an off-boundary clock (14:37Z) — aligned fixtures hide grid-anchor defects. */
 
 import { buildTimeRange, fillTimeBuckets, RANGE_OPTIONS, type RangeKey } from '../../format/dates';
 import {
@@ -15,12 +7,8 @@ import {
   buildTimeSeries,
   collapseRanked,
   describeShape,
-  isRawApiKeyLabel,
   maskApiKeyLabel,
   peakInfo,
-  peakPoint,
-  peakTieCount,
-  percentChange,
   plottableValues,
   trendDirection,
   trendWord,
@@ -35,25 +23,45 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const WEEK_MS = 7 * DAY_MS;
 
-/**
- * One unit per bucket across a range, the way the server would return it if
- * every bucket had a single unit of the metric in it.
- */
-function hourlyRows(range: ReturnType<typeof buildTimeRange>): Record<string, unknown>[] {
+/** One unit per bucket across a range, keyed on `column` every `stepMs`. */
+function unitRows(
+  range: ReturnType<typeof buildTimeRange>,
+  column: string,
+  stepMs: number
+): Record<string, unknown>[] {
   const rows: Record<string, unknown>[] = [];
-  for (let t = range.start.getTime(); t < range.end.getTime(); t += HOUR_MS) {
-    rows.push({ date__hour: new Date(t).toISOString(), total_usage: 1 });
+  for (let t = range.start.getTime(); t < range.end.getTime(); t += stepMs) {
+    rows.push({ [column]: new Date(t).toISOString(), total_usage: 1 });
   }
   return rows;
 }
 
-function weeklyRows(range: ReturnType<typeof buildTimeRange>): Record<string, unknown>[] {
-  const rows: Record<string, unknown>[] = [];
-  for (let t = range.start.getTime(); t < range.end.getTime(); t += WEEK_MS) {
-    rows.push({ date__week: new Date(t).toISOString(), total_usage: 1 });
-  }
-  return rows;
+const hourlyRows = (range: ReturnType<typeof buildTimeRange>) =>
+  unitRows(range, 'date__hour', HOUR_MS);
+const weeklyRows = (range: ReturnType<typeof buildTimeRange>) =>
+  unitRows(range, 'date__week', WEEK_MS);
+
+/** Hand-built series over daily points; shape/trend/peak helpers read only `points` (+`isRate`). */
+function seriesOf(values: number[]): Series {
+  const total = values.reduce((s, v) => s + v, 0);
+  return {
+    points: values.map((v, i) => ({ t: i * DAY_MS, v })),
+    total,
+    windowTotal: total,
+    trimmedBucketValue: 0,
+    trimmedWeight: 0,
+    trimmedPartialBucket: false,
+    peak: values.reduce((max, v) => (v > max ? v : max), 0),
+    hasNonZero: values.some((v) => v !== 0),
+    weightedMean: null,
+    hasValue: true,
+    granularity: 'day',
+  };
 }
+
+const HASH = '0123456789abcdef'.repeat(4); // 64-hex, ends "cdef"
+const groupedHash = (sep: string, size = 8) =>
+  Array.from({ length: 64 / size }, (_, i) => HASH.slice(i * size, i * size + size)).join(sep);
 
 describe('buildTimeRange: the window is grid-aligned', () => {
   it.each(RANGE_OPTIONS.map((o) => o.key))(
@@ -62,16 +70,14 @@ describe('buildTimeRange: the window is grid-aligned', () => {
       const range = buildTimeRange(key, NOW);
       const step =
         range.granularity === 'hour' ? HOUR_MS : range.granularity === 'day' ? DAY_MS : WEEK_MS;
-      // A start off the grid is the whole defect: the emit loop and the row
-      // lookup then walk two different sequences and nothing ever matches.
+      // Off-grid start: emit loop and row lookup walk different sequences, nothing matches.
       expect(range.start.getTime() % step).toBe(0);
       expect(range.end.getTime()).toBeLessThanOrEqual(NOW.getTime());
     }
   );
 
   it('excludes the in-progress UTC day from the day ranges', () => {
-    // 7d yields exactly seven complete days, not eight with a half-finished
-    // one at the right that reads as a spend cliff.
+    // Exactly seven complete days, no half-finished eighth.
     const range = buildTimeRange('7d', NOW);
     expect(range.end.getTime()).toBe(new Date('2026-09-28T00:00:00.000Z').getTime());
     const buckets = (range.end.getTime() - range.start.getTime()) / DAY_MS;
@@ -79,12 +85,7 @@ describe('buildTimeRange: the window is grid-aligned', () => {
   });
 
   it('ends 90d at now, not at the start of the current week', () => {
-    // Flooring the end to the week boundary silently dropped up to six days of
-    // real spend off the right-hand edge: the emit loop only produces whole
-    // buckets inside the window, so a mid-week reading asked for 90 days and
-    // plotted 84, with nothing saying the newest week was missing. The
-    // trailing *partial* week is trimmed by `buildTimeSeries` on the basis of
-    // time, which is the one place a partial bucket belongs.
+    // End is `now`; the trailing partial week is trimmed by `buildTimeSeries`.
     const range = buildTimeRange('90d', NOW);
     expect(range.end.getTime()).toBe(NOW.getTime());
     // The start stays grid-aligned, which is what the row lookup depends on.
@@ -118,9 +119,7 @@ describe('buildTimeSeries: the grid and the lookup share an anchor', () => {
   });
 
   it('drops the trailing partial bucket rather than plotting a spend cliff', () => {
-    // The guard used to be value-based (`last.v === 0`), which kept exactly
-    // the bucket it existed to suppress whenever that bucket carried spend —
-    // which is the interesting case.
+    // Trimming is by time, so the partial bucket is dropped even when it carries spend.
     const range = buildTimeRange('24h', NOW);
     const series = buildTimeSeries(hourlyRows(range), {
       valueColumn: 'total_usage',
@@ -136,10 +135,7 @@ describe('buildTimeSeries: the grid and the lookup share an anchor', () => {
 
 describe('fillTimeBuckets', () => {
   it('walks the same grid the rows are keyed on, whatever the start is', () => {
-    // Deliberately unaligned. The old epoch-anchored snap keyed every row on
-    // a boundary the emit loop never visited, so the whole series read zero.
-    // Anchoring the lookup to `start` instead means the 15:00 row lands in the
-    // 14:37 bucket that covers it, and the next bucket is empty.
+    // Deliberately unaligned: lookup anchors to `start`, so the 15:00 row lands in the 14:37 bucket.
     const start = new Date('2026-09-28T14:37:00.000Z');
     const end = new Date(start.getTime() + 4 * HOUR_MS);
     const filled = fillTimeBuckets(start, end, 'hour', [
@@ -166,9 +162,7 @@ describe('fillTimeBuckets', () => {
 
 describe('Series: unavailable is not zero', () => {
   it('reports hasValue false when the column is absent entirely', () => {
-    // `/analytics/query` omits a metric it has no data for. Every point reads
-    // 0, and without a presence flag the UI renders a confident "0 ms" for an
-    // account that simply does not report latency.
+    // Omitted metric reads all-zero; `hasValue` distinguishes that from a real 0.
     const range = buildTimeRange('7d', NOW);
     const series = buildTimeSeries(hourlyRows(range), { valueColumn: 'avg_latency', range });
     expect(series.total).toBe(0);
@@ -223,8 +217,7 @@ describe('buildTimeSeries: rows outside the emitted grid', () => {
   });
 
   it('keeps the one-step clamp for the bucket containing the start', () => {
-    // Sep 20 is the day bucket containing the Sep 21 start instant's window
-    // edge: within one step before the start, so it still lands in bin one.
+    // Within one step before the start still clamps into bin 0.
     const range = buildTimeRange('7d', NOW);
     const series = buildTimeSeries(
       [
@@ -305,9 +298,7 @@ describe('buildTimeSeries: nonNegative floors count buckets, spend stays signed'
 
 describe('Series: the rate metric is weighted, not averaged twice', () => {
   it('weights per-bucket averages by their request counts', () => {
-    // Day 1: one request at 5,000 ms. Day 2: 1,000 requests at 100 ms.
-    // The unweighted mean-of-means reads ~2,550 ms; the account's actual
-    // average latency is ~135 ms. A 19x overstatement on a headline number.
+    // 5,000ms×1 + 100ms×1,000: unweighted mean-of-means ≈2,550ms, true average ≈135ms.
     const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
     const rows = [
       { date__day: '2026-09-01T00:00:00.000Z', avg_latency: 5000, request_count: 1 },
@@ -319,8 +310,6 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
       range,
     });
     expect(series.weightedMean).toBeCloseTo((5000 * 1 + 100 * 1000) / 1001, 5);
-    // The unweighted mean is retained, and is genuinely a different quantity.
-    expect(series.mean).not.toBeCloseTo(series.weightedMean ?? 0, 1);
   });
 
   it('weights inside a bucket before summing it', () => {
@@ -337,15 +326,13 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
     });
     // (1000 ms x 1 request + 100 ms x 9 requests) / 10 requests.
     expect(series.weightedMean).toBeCloseTo(190, 5);
-    // The plotted point is that same per-bucket weighted average — not the
-    // 1100 ms sum of the two row averages `fillTimeBuckets` produces.
+    // Plotted point is the per-bucket weighted average, not the 1100ms sum.
     expect(series.points.map((p) => p.v).filter((v) => v !== null)).toEqual([190]);
     expect(series.peak).toBe(190);
   });
 
   it('plots the weighted average, not the sum, for a multi-row rate bucket', () => {
-    // (100 ms x 10) + (300 ms x 30) in one bucket: the point, peak and
-    // weighted headline must all say 250 ms — the sum (400) agreed with none.
+    // (100ms×10)+(300ms×30): point, peak and headline all say 250ms, not the 400 sum.
     const range = buildTimeRange('7d', new Date('2026-09-02T00:00:00.000Z'));
     const series = buildTimeSeries(
       [
@@ -417,10 +404,7 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
   });
 
   it('carries the trimmed bucket weight under the weighted-mean rules', () => {
-    // 24h at NOW trims the in-progress 14:00 hour. Only that bucket reported:
-    // the weighted mean is null (its weight is excluded with the bucket),
-    // while trimmedWeight still reports the counts — reported rows only,
-    // negative weights skipped, a reported zero latency counting its weight.
+    // Only the trimmed 14:00 hour reported: mean is null, trimmedWeight still counts.
     const range = buildTimeRange('24h', NOW);
     const trimmedHour = '2026-09-28T14:00:00.000Z';
     const series = buildTimeSeries(
@@ -435,9 +419,7 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
     expect(series.trimmedPartialBucket).toBe(true);
     expect(series.weightedMean).toBeNull();
     expect(series.trimmedWeight).toBe(10);
-    // The trimmed value is the bucket's weighted average ((200x7 + 0x3) / 10),
-    // from the same accumulator — not the 200 sum of its reported rows, and
-    // the negative-weight and unreported rows contribute neither.
+    // Weighted average ((200×7+0×3)/10), not the 200 sum.
     expect(series.trimmedBucketValue).toBe(140);
   });
 
@@ -465,18 +447,12 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
       valueColumn: 'avg_latency',
       range,
     });
-    // An account with no requests has no average latency. Zero is a
-    // measurement; this is the absence of one.
+    // No requests ⇒ no average; zero would be a measurement.
     expect(series.weightedMean).toBeNull();
   });
 
   it('ignores negative weights for the weighted mean instead of cancelling into zero', () => {
-    // (100 ms × 10) and (200 ms × −5): admitting the negative weight gives a
-    // confident 0 ms headline. The mean is over positive weights only — the
-    // true 100 ms — and the plotted points follow the same rule: the
-    // negative-only bucket has no eligible value to plot (`null`, excluded
-    // from the total/peak) instead of adding its raw 200 into the chart
-    // while the headline ignores it.
+    // Negative weights never enter: mean is over positives only (100ms); the negative-only bucket plots nothing.
     const range = buildTimeRange('7d', new Date('2026-09-03T00:00:00.000Z'));
     const series = buildTimeSeries(
       [
@@ -490,8 +466,7 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
     expect(series.total).toBe(100);
     expect(series.peak).toBe(100);
 
-    // Same-bucket variant: the negative-weight row must not dilute its bucket
-    // (nor add its raw 999 into the plotted point).
+    // Same-bucket variant: negative row neither dilutes nor adds its raw value.
     const sameBucket = buildTimeSeries(
       [
         { date__day: '2026-09-01T00:00:00.000Z', avg_latency: 100, request_count: 10 },
@@ -517,17 +492,14 @@ describe('Series: the rate metric is weighted, not averaged twice', () => {
       { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
     );
     expect(zeroOnly.weightedMean).toBeNull();
-    // A zero weight is not negative: with no positive weight anywhere the
-    // point falls back to the mean of the bucket's reported values.
+    // Zero weight is eligible for the plain-mean fallback point.
     expect(zeroOnly.points.map((p) => p.v).filter((v) => v !== null)).toEqual([200]);
   });
 });
 
 describe('boundedDelta', () => {
   it('refuses the raw 41937%-style figure off a tiny base', () => {
-    // Requests 366 -> 34,288 is +9,268%: a true ratio (`percentChange` still
-    // reports it — it stays pure) that no screen may print as a percent.
-    expect(percentChange(34288, 366)).toBeCloseTo(92.68, 2);
+    // 366 -> 34,288 is a true +9,268% ratio that no screen may print as a percent.
     expect(boundedDelta(34288, 366)).toEqual({ kind: 'fromBase', previous: 366 });
     expect(boundedDelta(34288, 366, { minBase: 1000 })).toEqual({
       kind: 'fromBase',
@@ -544,8 +516,7 @@ describe('boundedDelta', () => {
   });
 
   it('honours a per-metric minimum base', () => {
-    // 500 -> 700 is a respectable +40% arithmetically, but under a caller-set
-    // floor of 1,000 requests the honest label is the absolute previous.
+    // +40% arithmetically, but under a 1,000 floor the honest label is the absolute previous.
     expect(boundedDelta(700, 500, { minBase: 1000 })).toEqual({
       kind: 'fromBase',
       previous: 500,
@@ -579,8 +550,7 @@ describe('boundedDelta', () => {
 });
 
 describe('buildRanked: zero totals and deterministic order', () => {
-  // The all-$0.00 wall: every value ties at zero, so the tie-break metric IS
-  // the ranking, and there is no share to print.
+  // All-zero values tie, so the tie-break metric is the ranking; no share exists.
   const freeRows = [
     {
       model: 'chatroom',
@@ -655,7 +625,6 @@ describe('buildRanked: zero totals and deterministic order', () => {
     expect(ranked.length).toBe(3);
     for (const item of ranked) {
       expect(item.hasShare).toBe(false);
-      // The compat shim stays a number, but screens must not render it.
       expect(item.share).toBe(0);
     }
   });
@@ -745,10 +714,7 @@ describe('buildRanked: zero totals and deterministic order', () => {
   });
 
   it('never presents a half-reported token pair as a token total', () => {
-    // Prompt-only (the query asked only for `tokens_prompt`): the summed
-    // prompt figure is half a measurement, so the item exposes no total —
-    // `tokens: 0` with `hasTokens: false`, the `hasShare` convention — and a
-    // completion-only item is treated the same way.
+    // Prompt-only sums are half a measurement: `tokens: 0`, `hasTokens: false`.
     const promptOnly = buildRanked([{ model: 'a/b', total_usage: 10, tokens_prompt: 1000 }], {
       dimension: 'model',
       valueColumn: 'total_usage',
@@ -760,8 +726,7 @@ describe('buildRanked: zero totals and deterministic order', () => {
     );
     expect(completionOnly[0]).toMatchObject({ tokens: 0, hasTokens: false });
 
-    // Both halves reported *for the item* (split across sibling rows, as
-    // `summarizeRows`' `hasTokens` counts them) does make a total.
+    // Both halves across sibling rows still make a total.
     const splitHalves = buildRanked(
       [
         { model: 'a/b', total_usage: 10, tokens_prompt: 100 },
@@ -771,8 +736,7 @@ describe('buildRanked: zero totals and deterministic order', () => {
     );
     expect(splitHalves[0]).toMatchObject({ tokens: 150, hasTokens: true });
 
-    // And the tokens tie-break cannot rank a prompt-only giant above a
-    // completely-reported item on the strength of its half measurement.
+    // Tie-break must not rank a half measurement above a complete one.
     const ranked = buildRanked(
       [
         { model: 'half', total_usage: 0, request_count: 1, tokens_prompt: 100_000 },
@@ -804,11 +768,7 @@ describe('buildRanked: zero totals and deterministic order', () => {
   });
 
   it('upgrades a not-reported fallback label when a later row for the same key carries one', () => {
-    // The first row has no dimension or label column, so it lands on the
-    // 'unknown' key carrying this dimension's per-dimension 'not reported'
-    // sentinel label ('Model not reported' here, from `rows.ts` — not a
-    // literal 'Unknown'). A sibling row for that same key that names the
-    // entity must repair the label, not inherit the fallback.
+    // First row lands on 'unknown' with the not-reported sentinel; a named sibling repairs it.
     const ranked = buildRanked(
       [
         { total_usage: 1, request_count: 1, tokens_prompt: 1 },
@@ -850,9 +810,7 @@ describe('buildRanked: zero totals and deterministic order', () => {
   });
 
   it('reads request counts from the requests alias, reported zero included', () => {
-    // An account whose meta advertises only 'requests' (no 'request_count'):
-    // the tie-break and the per-row counts must still work, not degenerate
-    // to alphabetical over a wall of zeros.
+    // Only the 'requests' alias advertised: counts must still rank, not fall back to key order.
     const ranked = buildRanked(
       [
         { api_key_id: 'k1', total_usage: 0, requests: 4 },
@@ -864,7 +822,6 @@ describe('buildRanked: zero totals and deterministic order', () => {
     expect(ranked.map((i) => i.key)).toEqual(['k2', 'k1']);
     expect(ranked.find((i) => i.key === 'k2')?.requestCount).toBe(100);
     expect(ranked.find((i) => i.key === 'k1')?.requestCount).toBe(4);
-    // A reported request_count of 0 is a measurement and wins over the alias.
     const zero = buildRanked([{ model: 'm', total_usage: 1, request_count: 0, requests: 500 }], {
       dimension: 'model',
       valueColumn: 'total_usage',
@@ -873,10 +830,7 @@ describe('buildRanked: zero totals and deterministic order', () => {
   });
 
   it('takes a reported zero token column over its alias, not the alias value', () => {
-    // The `||` fallthrough: tokens_prompt 0 fell through to a stale
-    // prompt_tokens of 500. A reported zero is a measurement — and with the
-    // completion half also reported (0), the item's total is a measured 0
-    // (`hasTokens: true`), not the alias's 500 and not "unavailable".
+    // Reported `tokens_prompt: 0` wins over the alias (never `||`); with completion 0 the total is a measured 0.
     const ranked = buildRanked(
       [
         {
@@ -894,32 +848,13 @@ describe('buildRanked: zero totals and deterministic order', () => {
 });
 
 describe('trendDirection with a negative first half', () => {
-  const seriesOf = (values: number[]): Series => ({
-    points: values.map((v, i) => ({ t: i * DAY_MS, v })),
-    total: values.reduce((s, v) => s + v, 0),
-    windowTotal: values.reduce((s, v) => s + v, 0),
-    trimmedBucketValue: 0,
-    trimmedWeight: 0,
-    trimmedPartialBucket: false,
-    peak: Math.max(0, ...values),
-    trough: values.length ? Math.min(...values) : 0,
-    hasNonZero: values.some((v) => v !== 0),
-    mean: values.length ? values.reduce((s, v) => s + v, 0) / values.length : 0,
-    weightedMean: null,
-    hasValue: true,
-    peakShare: 0,
-    granularity: 'day',
-  });
-
   it('reports a rise from a negative first half into positive territory as up', () => {
-    // Signed division gave (20 - (-20)) / -20 = -2 — "down" for a rise.
     expect(trendDirection(seriesOf([-10, -10, 10, 10]))).toBe('up');
-    // Recovering toward zero from deep in credit territory is also up.
     expect(trendDirection(seriesOf([-30, -30, -10, -10]))).toBe('up');
   });
 
   it('reports a deepening negative second half as down', () => {
-    // Signed division gave (-60 - (-20)) / -20 = +2 — "up" for a deepening.
+    // Signed denominators inverted both directions; `|firstMean|` fixes them.
     expect(trendDirection(seriesOf([-10, -10, -30, -30]))).toBe('down');
   });
 
@@ -930,9 +865,7 @@ describe('trendDirection with a negative first half', () => {
   });
 
   it('reads the sign of the second half when the first half is zero', () => {
-    // The zero-first short-circuit used to return 'up' unconditionally, so a
-    // window starting flat and going into negative (refund) buckets was
-    // announced as trending up.
+    // Zero first half: verdict is the sign of the second half.
     expect(trendDirection(seriesOf([0, 0, -5, -5]))).toBe('down');
     expect(trendDirection(seriesOf([0, 0, 5, 5]))).toBe('up');
     expect(trendDirection(seriesOf([0, 0, 0, 0, 0, 0, -50]))).toBe('down');
@@ -940,28 +873,7 @@ describe('trendDirection with a negative first half', () => {
   });
 });
 
-describe('describeShape and peakPoint', () => {
-  const shapeOf = (values: number[]): Series => {
-    const total = values.reduce((s, v) => s + v, 0);
-    const peak = values.reduce((max, v) => (v > max ? v : max), 0);
-    return {
-      points: values.map((v, i) => ({ t: i * DAY_MS, v })),
-      total,
-      windowTotal: total,
-      trimmedBucketValue: 0,
-      trimmedWeight: 0,
-      trimmedPartialBucket: false,
-      peak,
-      trough: values.length ? values.reduce((min, v) => (v < min ? v : min), values[0] ?? 0) : 0,
-      hasNonZero: values.some((v) => v !== 0),
-      mean: values.length ? total / values.length : 0,
-      weightedMean: null,
-      hasValue: true,
-      peakShare: total > 0 ? peak / total : 0,
-      granularity: 'day',
-    };
-  };
-
+describe('describeShape and peakInfo', () => {
   it.each([
     ['empty series', [], 'No data'],
     ['all-zero series', [0, 0, 0], 'No activity'],
@@ -979,24 +891,23 @@ describe('describeShape and peakPoint', () => {
     ['spike label gated below four buckets', [0, 100], 'Intermittent'],
     ['peaky label gated below four buckets', [10, 100], 'Mixed'],
   ])('labels %s', (_name, values, expected) => {
-    expect(describeShape(shapeOf(values as number[]))).toBe(expected);
+    expect(describeShape(seriesOf(values as number[]))).toBe(expected);
   });
 
   it('never calls violently swinging series Steady', () => {
     const alternating = Array.from({ length: 90 }, (_, i) => (i % 2 === 0 ? 1 : 1000));
-    expect(describeShape(shapeOf(alternating))).not.toBe('Steady');
-    // All-negative, judged on magnitudes like its positive mirror image.
-    expect(describeShape(shapeOf([-100, -1, -50, -50]))).not.toBe('Steady');
-    expect(describeShape(shapeOf([-100, -1, -50, -50]))).toBe(
-      describeShape(shapeOf([100, 1, 50, 50]))
+    expect(describeShape(seriesOf(alternating))).not.toBe('Steady');
+    expect(describeShape(seriesOf([-100, -1, -50, -50]))).not.toBe('Steady');
+    expect(describeShape(seriesOf([-100, -1, -50, -50]))).toBe(
+      describeShape(seriesOf([100, 1, 50, 50]))
     );
   });
 
-  it('peakPoint returns the largest bucket, or null for an empty series', () => {
-    expect(peakPoint(shapeOf([]))).toBeNull();
-    expect(peakPoint(shapeOf([1, 9, 3]))).toEqual({ t: DAY_MS, v: 9 });
+  it('peakInfo returns the largest bucket, or null for an empty series', () => {
+    expect(peakInfo(seriesOf([])).point).toBeNull();
+    expect(peakInfo(seriesOf([1, 9, 3])).point).toEqual({ t: DAY_MS, v: 9 });
     // All-negative: the least-negative bucket is the peak.
-    expect(peakPoint(shapeOf([-5, -2, -9]))).toEqual({ t: DAY_MS, v: -2 });
+    expect(peakInfo(seriesOf([-5, -2, -9])).point).toEqual({ t: DAY_MS, v: -2 });
   });
 
   it('trendWord speaks every verdict without inventing "Trending flat"', () => {
@@ -1008,8 +919,7 @@ describe('describeShape and peakPoint', () => {
 
 describe('readNumber', () => {
   it('treats a whitespace-only cell as absent, like readString does', () => {
-    // `Number('  ')` is 0, so a blank cell used to become a real measurement
-    // while readString correctly called the same cell empty.
+    // Blank cells are absent (`Number('  ')` would read 0).
     expect(readNumber({ total_usage: '   ' }, 'total_usage')).toBeNull();
     expect(readNumber({ total_usage: '' }, 'total_usage')).toBeNull();
     expect(readNumber({ total_usage: ' 1.5 ' }, 'total_usage')).toBe(1.5);
@@ -1017,13 +927,7 @@ describe('readNumber', () => {
 });
 
 describe('summarizeBalance', () => {
-  /**
-   * The hero figure on the Overview tab. It used to coerce both sides with
-   * `?? 0`, so an account whose `/credits` response simply omitted
-   * `total_usage` rendered "$0.00 of $100.00 used" and a full remaining-balance
-   * meter — a confident zero for a quantity nobody reported, on the one number
-   * the app leads with.
-   */
+  // Unreported side stays absent (null), never an invented zero.
   it('computes the difference when both sides are reported', () => {
     const balance = summarizeBalance({ total_credits: 100, total_usage: 37.5 });
     expect(balance.purchased).toBe(100);
@@ -1035,8 +939,7 @@ describe('summarizeBalance', () => {
   it('keeps an unreported side absent rather than inventing a zero', () => {
     const noUsage = summarizeBalance({ total_credits: 100, total_usage: null });
     expect(noUsage.used).toBeNull();
-    // A difference needs two figures. Reporting $100 remaining would be a
-    // claim that nothing was ever spent.
+    // A difference needs two figures.
     expect(noUsage.remaining).toBeNull();
     expect(noUsage.utilisation).toBeNull();
     expect(noUsage.isEmpty).toBe(false);
@@ -1057,15 +960,7 @@ describe('summarizeBalance', () => {
     expect(balance.utilisation).toBe(0);
   });
 
-  /**
-   * `total_usage` is signed on the wire and a credit adjustment drives it below
-   * zero. The old expectation here — clamp it to 0 and report `$100.00`
-   * remaining — asserted a floor on the *input*, which is the "never invent a
-   * number" failure in the expensive direction: an account that had been
-   * credited back was shown as having spent nothing. The floor belongs on the
-   * derived remainder (a negative balance is not a state `/credits` reports),
-   * not on the measurement.
-   */
+  // Signed usage stays signed; only the derived remainder floors at 0.
   it('reports a negative usage as the signed measurement it is, and floors only the remainder', () => {
     const balance = summarizeBalance({ total_credits: 100, total_usage: -5 });
     expect(balance.used).toBe(-5);
@@ -1092,18 +987,16 @@ describe('negative buckets: trough, hasNonZero and ranked shares', () => {
     }));
     return { range, rows };
   };
-  it('reports an all-negative window as non-zero activity with a true trough', () => {
+  it('reports an all-negative window as non-zero activity', () => {
     const { range, rows } = dayRows([-5, -2, -9]);
     const s = buildTimeSeries(rows, { valueColumn: 'total_usage', range });
     expect(s.hasNonZero).toBe(true);
-    expect(s.trough).toBe(-9);
     expect(s.total).toBe(-16);
   });
   it('reports an all-zero window as zero activity', () => {
     const { range, rows } = dayRows([0, 0]);
     const s = buildTimeSeries(rows, { valueColumn: 'total_usage', range });
     expect(s.hasNonZero).toBe(false);
-    expect(s.trough).toBe(0);
   });
   it('buildRanked shares positives against the positive total only', () => {
     const ranked = buildRanked(
@@ -1132,27 +1025,8 @@ describe('negative buckets: trough, hasNonZero and ranked shares', () => {
 });
 
 describe('trendDirection: odd-length halves compare per-bucket means', () => {
-  const seriesOf = (values: number[]): Series => ({
-    points: values.map((v, i) => ({ t: i * DAY_MS, v })),
-    total: values.reduce((s, v) => s + v, 0),
-    windowTotal: values.reduce((s, v) => s + v, 0),
-    trimmedBucketValue: 0,
-    trimmedWeight: 0,
-    trimmedPartialBucket: false,
-    peak: Math.max(0, ...values),
-    trough: values.length ? Math.min(...values) : 0,
-    hasNonZero: values.some((v) => v !== 0),
-    mean: values.length ? values.reduce((s, v) => s + v, 0) / values.length : 0,
-    weightedMean: null,
-    hasValue: true,
-    peakShare: 0,
-    granularity: 'day',
-  });
-
   it('reads constant odd-length series as flat, not up', () => {
-    // Summing floor(n/2) buckets against the longer remainder called a
-    // constant 7D window "up" (30 vs 40) — the common case, since 7D always
-    // has 7 points and 90D 12–13.
+    // Per-bucket means: constant odd-length series are flat, not 'up' by bucket count.
     expect(trendDirection(seriesOf(Array.from({ length: 7 }, () => 10)))).toBe('flat');
     expect(trendDirection(seriesOf(Array.from({ length: 13 }, () => 10)))).toBe('flat');
     expect(trendDirection(seriesOf(Array.from({ length: 5 }, () => 10)))).toBe('flat');
@@ -1168,96 +1042,49 @@ describe('trendDirection: odd-length halves compare per-bucket means', () => {
 });
 
 describe('describeShape: a monotonic ramp is Building/Fading, not Mixed/Steady', () => {
-  const shapeOf = (values: number[]): Series => {
-    const total = values.reduce((s, v) => s + v, 0);
-    const peak = values.reduce((max, v) => (v > max ? v : max), 0);
-    return {
-      points: values.map((v, i) => ({ t: i * DAY_MS, v })),
-      total,
-      windowTotal: total,
-      trimmedBucketValue: 0,
-      trimmedWeight: 0,
-      trimmedPartialBucket: false,
-      peak,
-      trough: values.length ? values.reduce((min, v) => (v < min ? v : min), values[0] ?? 0) : 0,
-      hasNonZero: values.some((v) => v !== 0),
-      mean: values.length ? total / values.length : 0,
-      weightedMean: null,
-      hasValue: true,
-      peakShare: total > 0 ? peak / total : 0,
-      granularity: 'day',
-    };
-  };
-
   it('never calls a monotonic ramp Mixed or Steady', () => {
     const up = Array.from({ length: 10 }, (_, i) => i + 1);
-    expect(describeShape(shapeOf(up))).toBe('Building');
-    expect(describeShape(shapeOf([...up].reverse()))).toBe('Fading');
+    expect(describeShape(seriesOf(up))).toBe('Building');
+    expect(describeShape(seriesOf([...up].reverse()))).toBe('Fading');
   });
 
   it('does not call a gentle ramp Steady beside its own trend word', () => {
-    expect(describeShape(shapeOf([8, 9, 10, 11, 12]))).toBe('Building');
-    expect(describeShape(shapeOf([12, 11, 10, 9, 8]))).toBe('Fading');
+    expect(describeShape(seriesOf([8, 9, 10, 11, 12]))).toBe('Building');
+    expect(describeShape(seriesOf([12, 11, 10, 9, 8]))).toBe('Fading');
   });
 
   it('keeps prior labels for monotonic series that are spiky or trend-flat', () => {
-    // Ascending into one dominant bucket is still a spike, not a build.
-    expect(describeShape(shapeOf([1, 1, 1, 1, 100]))).toBe('One dominant spike');
-    expect(describeShape(shapeOf([10, 10, 10, 10, 40]))).toBe('Peaky');
-    // Monotonic but within the trend threshold: no direction to build toward.
-    expect(describeShape(shapeOf([10, 10, 10, 11]))).toBe('Steady');
+    // Dominant final bucket stays a spike.
+    expect(describeShape(seriesOf([1, 1, 1, 1, 100]))).toBe('One dominant spike');
+    expect(describeShape(seriesOf([10, 10, 10, 10, 40]))).toBe('Peaky');
+    expect(describeShape(seriesOf([10, 10, 10, 11]))).toBe('Steady');
   });
 });
 
 describe('peak ties: a tied displayed peak is not a single busiest day', () => {
-  const shapeOf = (values: number[]): Series => {
-    const total = values.reduce((s, v) => s + v, 0);
-    const peak = values.reduce((max, v) => (v > max ? v : max), 0);
-    return {
-      points: values.map((v, i) => ({ t: i * DAY_MS, v })),
-      total,
-      windowTotal: total,
-      trimmedBucketValue: 0,
-      trimmedWeight: 0,
-      trimmedPartialBucket: false,
-      peak,
-      trough: values.length ? values.reduce((min, v) => (v < min ? v : min), values[0] ?? 0) : 0,
-      hasNonZero: values.some((v) => v !== 0),
-      mean: values.length ? total / values.length : 0,
-      weightedMean: null,
-      hasValue: true,
-      peakShare: total > 0 ? peak / total : 0,
-      granularity: 'day',
-    };
-  };
   const cents = (v: number): string => `$${v.toFixed(2)}`;
 
   it('counts raw ties, including the all-equal series', () => {
-    expect(peakTieCount(shapeOf([3, 3, 1]))).toBe(2);
-    expect(peakTieCount(shapeOf([10, 10, 10]))).toBe(3);
-    expect(peakTieCount(shapeOf([1, 9, 3]))).toBe(1);
-    expect(peakInfo(shapeOf([3, 3, 1])).isTied).toBe(true);
-    expect(peakInfo(shapeOf([1, 9, 3]))).toMatchObject({ tieCount: 1, isTied: false });
-    expect(peakInfo(shapeOf([]))).toEqual({ point: null, tieCount: 0, isTied: false });
+    expect(peakInfo(seriesOf([3, 3, 1])).tieCount).toBe(2);
+    expect(peakInfo(seriesOf([10, 10, 10])).tieCount).toBe(3);
+    expect(peakInfo(seriesOf([1, 9, 3])).tieCount).toBe(1);
+    expect(peakInfo(seriesOf([3, 3, 1])).isTied).toBe(true);
+    expect(peakInfo(seriesOf([1, 9, 3]))).toMatchObject({ tieCount: 1, isTied: false });
+    expect(peakInfo(seriesOf([]))).toEqual({ point: null, tieCount: 0, isTied: false });
   });
 
   it('counts ties by displayed value and returns the first displayed peak', () => {
-    // $1.001 and $1.004 both display as $1.00: raw peak is day 2, displayed
-    // peak is tied from day 1.
-    const series = shapeOf([1.001, 1.004, 0.5]);
-    expect(peakPoint(series)?.t).toBe(DAY_MS);
-    expect(peakPoint(series, cents)?.t).toBe(0);
-    expect(peakTieCount(series, cents)).toBe(2);
-    expect(peakTieCount(series)).toBe(1);
+    // $1.001/$1.004 both display $1.00: raw peak is day 2, displayed peak ties from day 1.
+    const series = seriesOf([1.001, 1.004, 0.5]);
+    expect(peakInfo(series).point?.t).toBe(DAY_MS);
+    expect(peakInfo(series, cents).point?.t).toBe(0);
+    expect(peakInfo(series, cents).tieCount).toBe(2);
+    expect(peakInfo(series).tieCount).toBe(1);
   });
 
   it('formats each measured bucket once per peakInfo call (single pass)', () => {
-    // peakInfo used to call peakPoint, then peakTieCount, which called
-    // peakPoint again — the maximum and every bucket were formatted/scanned
-    // repeatedly. The shared single-pass core finds the raw maximum once,
-    // formats it (as one of the per-bucket formats) once, and counts the
-    // displayed ties in that same loop.
-    const series = shapeOf([1.001, 1.004, 0.5]);
+    // One pass: each bucket formatted once, displayed ties counted in the same loop.
+    const series = seriesOf([1.001, 1.004, 0.5]);
     let calls = 0;
     const countingCents = (v: number): string => {
       calls += 1;
@@ -1309,11 +1136,7 @@ describe('buildRanked limit contract: 0 and negatives mean zero rows', () => {
   });
 
   it("renames a real '__other__' group when the tail folds, so keys stay unique", () => {
-    // A server dimension literally named `__other__` would otherwise share
-    // its React key with the folded-tail sentinel appended by the same
-    // fold (and be merged into the aggregate by consumers). Mirrors
-    // `summarizeActivity`'s repair: the real group becomes
-    // `__other__#name`, its label untouched, only when a tail actually folds.
+    // A real `__other__` group must not share the folded sentinel's key.
     const ranked = buildRanked(
       [
         { model: '__other__', total_usage: 5 },
@@ -1327,8 +1150,7 @@ describe('buildRanked limit contract: 0 and negatives mean zero rows', () => {
     expect(ranked[1]).toMatchObject({ label: '__other__', value: 5 });
     expect(ranked[2]).toMatchObject({ label: 'Other · 1 more', value: 1 });
 
-    // The rename loops past a real `__other__#name` group instead of
-    // colliding with it.
+    // Rename loops past a real `__other__#name`.
     const chained = buildRanked(
       [
         { model: '__other__', total_usage: 5 },
@@ -1346,7 +1168,6 @@ describe('buildRanked limit contract: 0 and negatives mean zero rows', () => {
     ]);
     expect(new Set(chained.map((i) => i.key)).size).toBe(chained.length);
 
-    // No tail folds -> no rename: the real group keeps its own key.
     const unfolded = buildRanked(
       [
         { model: '__other__', total_usage: 5 },
@@ -1367,9 +1188,7 @@ describe('buildRanked limit contract: 0 and negatives mean zero rows', () => {
       { dimension: 'model', valueColumn: 'total_usage', limit: 1 }
     );
     const other = ranked.find((i) => i.key === '__other__');
-    // One folded item's tokens are a prompt-only half measurement, so the
-    // fold's figure is unavailable — not the complete item's 200 alone, and
-    // not 200 + 999 dressed as a total.
+    // One half-reported folded item makes the fold unavailable, never partial.
     expect(other).toMatchObject({ tokens: 0, hasTokens: false });
 
     const complete = buildRanked(
@@ -1388,14 +1207,13 @@ describe('buildRanked limit contract: 0 and negatives mean zero rows', () => {
 });
 
 describe('buildRanked masks a raw apiKey label centrally', () => {
-  const hash = '0123456789abcdef'.repeat(4); // 64-hex, ends "cdef"
   const byKey = (rows: Record<string, unknown>[]) =>
     buildRanked(rows, { dimension: 'api_key_id', valueColumn: 'total_usage' });
 
   it('keeps only the last four of a 64-hex hash used as its own label', () => {
-    const ranked = byKey([{ api_key_id: hash, total_usage: 3 }]);
+    const ranked = byKey([{ api_key_id: HASH, total_usage: 3 }]);
     expect(ranked[0]?.label).toBe('Key ••••cdef');
-    expect(ranked[0]?.key).toBe(hash);
+    expect(ranked[0]?.key).toBe(HASH);
   });
 
   it('emits a plain mask for a numeric or short id used as its own label', () => {
@@ -1404,128 +1222,114 @@ describe('buildRanked masks a raw apiKey label centrally', () => {
   });
 
   it('still masks when invisibles are interleaved in the key or the label', () => {
-    const interleavedKey = `${hash.slice(0, 10)}\u200d${hash.slice(10, 20)}\ufe0f${hash.slice(20)}`;
+    const interleavedKey = `${HASH.slice(0, 10)}\u200d${HASH.slice(10, 20)}\ufe0f${HASH.slice(20)}`;
     const fromKey = byKey([{ api_key_id: interleavedKey, total_usage: 1 }]);
-    expect(fromKey[0]?.key).toBe(hash);
+    expect(fromKey[0]?.key).toBe(HASH);
     expect(fromKey[0]?.label).toBe('Key ••••cdef');
 
-    const interleavedLabel = `${hash.slice(0, 10)}\u200d${hash.slice(10, 20)}\ufe0f${hash.slice(20)}`;
+    const interleavedLabel = `${HASH.slice(0, 10)}\u200d${HASH.slice(10, 20)}\ufe0f${HASH.slice(20)}`;
     const fromLabel = byKey([
-      { api_key_id: hash, api_key_id_label: interleavedLabel, total_usage: 1 },
+      { api_key_id: HASH, api_key_id_label: interleavedLabel, total_usage: 1 },
     ]);
     expect(fromLabel[0]?.label).toBe('Key ••••cdef');
   });
 
   it('masks a hash label decorated with variation selectors beyond U+FE0F, U+034F or U+2065', () => {
-    // The round-6 strip set covered ZWJ/U+FE0F only: interleaving U+FE0B
-    // (a variation selector the rows strip sets do not remove from prose
-    // labels), U+034F (combining grapheme joiner) or U+2065 left the label
-    // unequal to the key, so the equality-gated mask returned the full hash.
+    // Invisibles beyond the usual strip sets must not defeat the mask.
     const decorated = (cp: number) =>
-      `${hash.slice(0, 10)}${String.fromCharCode(cp)}${hash.slice(10, 32)}${String.fromCharCode(cp)}${hash.slice(32)}`;
+      `${HASH.slice(0, 10)}${String.fromCharCode(cp)}${HASH.slice(10, 32)}${String.fromCharCode(cp)}${HASH.slice(32)}`;
     for (const cp of [0xfe0b, 0xfe00, 0x034f, 0x2065, 0xfff9, 0x17b4, 0x3164]) {
-      const ranked = byKey([{ api_key_id: hash, api_key_id_label: decorated(cp), total_usage: 1 }]);
+      const ranked = byKey([{ api_key_id: HASH, api_key_id_label: decorated(cp), total_usage: 1 }]);
       expect(ranked[0]?.label).toBe('Key ••••cdef');
       expect(ranked[0]?.label).not.toMatch(/[0-9a-f]{64}/i);
     }
   });
 
   it('masks a separator-grouped hash label, spaces or hyphens', () => {
-    const grouped = (sep: string) =>
-      Array.from({ length: 8 }, (_, i) => hash.slice(i * 8, i * 8 + 8)).join(sep);
     for (const sep of [' ', '-']) {
-      const ranked = byKey([{ api_key_id: hash, api_key_id_label: grouped(sep), total_usage: 1 }]);
+      const ranked = byKey([
+        { api_key_id: HASH, api_key_id_label: groupedHash(sep), total_usage: 1 },
+      ]);
       expect(ranked[0]?.label).toBe('Key ••••cdef');
     }
   });
 
   it('masks a separator-grouped hash label that differs from the key', () => {
-    // The central mask strips space / NBSP / narrow NBSP / hyphen /
-    // underscore from both the label and the key before the 64-hex test and
-    // the stripped-equality test, so a grouped hash on a *different* (here
-    // numeric) key still masks — equality with the key is not required.
-    const grouped = (sep: string) =>
-      Array.from({ length: 8 }, (_, i) => hash.slice(i * 8, i * 8 + 8)).join(sep);
+    // Grouped hash on a different (numeric) key still masks; equality not required.
     for (const sep of [' ', ' ', ' ', '-', '_']) {
       const ranked = byKey([
-        { api_key_id: '482910', api_key_id_label: grouped(sep), total_usage: 1 },
+        { api_key_id: '482910', api_key_id_label: groupedHash(sep), total_usage: 1 },
       ]);
       expect(ranked[0]?.label).toBe('Key ••••cdef');
       expect(ranked[0]?.label).not.toMatch(/[0-9a-f]{4}[-_ .  ]/i);
     }
-    // And the same separators in the key itself, differing from the label
-    // column's plain hash, still mask by stripped equality / 64-hex shape.
+    // Same separators in the key itself also mask.
     for (const sep of [' ', ' ', '_']) {
-      const ranked = byKey([{ api_key_id: grouped(sep), total_usage: 1 }]);
+      const ranked = byKey([{ api_key_id: groupedHash(sep), total_usage: 1 }]);
       expect(ranked[0]?.label).toBe('Key ••••cdef');
     }
   });
 
   it('masks an upper-case hash label against a lower-case key (and vice versa)', () => {
     const fromLabel = byKey([
-      { api_key_id: hash, api_key_id_label: hash.toUpperCase(), total_usage: 1 },
+      { api_key_id: HASH, api_key_id_label: HASH.toUpperCase(), total_usage: 1 },
     ]);
     expect(fromLabel[0]?.label).toBe('Key ••••CDEF');
-    const fromKey = byKey([{ api_key_id: hash.toUpperCase(), total_usage: 1 }]);
+    const fromKey = byKey([{ api_key_id: HASH.toUpperCase(), total_usage: 1 }]);
     expect(fromKey[0]?.label).toBe('Key ••••CDEF');
     expect(fromKey[0]?.label).not.toMatch(/[0-9a-f]{64}/i);
   });
 
   it('masks a hash carried by the label column of a numeric-id key', () => {
-    // Unconditional: equality with the key is not required — the label *is*
-    // a raw hash, on a key whose own id is numeric.
-    const ranked = byKey([{ api_key_id: '482910', api_key_id_label: hash, total_usage: 1 }]);
+    // The label is a raw hash on a numeric-id key; equality not required.
+    const ranked = byKey([{ api_key_id: '482910', api_key_id_label: HASH, total_usage: 1 }]);
     expect(ranked[0]?.label).toBe('Key ••••cdef');
     expect(ranked[0]?.key).toBe('482910');
   });
 
   it('repairs a decorated raw-hash label from a sibling row real name', () => {
-    const decorated = `${hash.slice(0, 10)}${String.fromCharCode(0xfe0b)}${hash.slice(10)}`;
+    const decorated = `${HASH.slice(0, 10)}${String.fromCharCode(0xfe0b)}${HASH.slice(10)}`;
     const ranked = byKey([
-      { api_key_id: hash, api_key_id_label: decorated, total_usage: 1 },
-      { api_key_id: hash, api_key_id_label: 'Production key', total_usage: 2 },
+      { api_key_id: HASH, api_key_id_label: decorated, total_usage: 1 },
+      { api_key_id: HASH, api_key_id_label: 'Production key', total_usage: 2 },
     ]);
     expect(ranked[0]?.label).toBe('Production key');
     expect(ranked[0]?.value).toBe(3);
   });
 
   it('leaves a server-supplied key name untouched, including a repaired one', () => {
-    const named = byKey([{ api_key_id: hash, api_key_id_label: 'Production key', total_usage: 1 }]);
+    const named = byKey([{ api_key_id: HASH, api_key_id_label: 'Production key', total_usage: 1 }]);
     expect(named[0]?.label).toBe('Production key');
 
-    // A raw-id first row masked at the end must not block a sibling row's
-    // real name from repairing the label during aggregation.
+    // Masking happens after repair, so a sibling's real name still wins.
     const repaired = byKey([
-      { api_key_id: hash, total_usage: 1 },
-      { api_key_id: hash, api_key_id_label: 'Production key', total_usage: 2 },
+      { api_key_id: HASH, total_usage: 1 },
+      { api_key_id: HASH, api_key_id_label: 'Production key', total_usage: 2 },
     ]);
     expect(repaired[0]?.label).toBe('Production key');
     expect(repaired[0]?.value).toBe(3);
   });
 
   it('does not mask other dimensions whose label equals the key', () => {
-    const ranked = buildRanked([{ model: hash, total_usage: 1 }], {
+    const ranked = buildRanked([{ model: HASH, total_usage: 1 }], {
       dimension: 'model',
       valueColumn: 'total_usage',
     });
-    expect(ranked[0]?.label).toBe(hash);
+    expect(ranked[0]?.label).toBe(HASH);
   });
 
   it('masks a hash with a word affixed on either side, on any key', () => {
-    // The whole-label shape test let any extra word character through:
-    // "hash prod", "prod hash" and "key:hash" all rendered (and were
-    // spoken) verbatim under the "masked when it is a raw id" caption.
-    for (const label of [`${hash} prod`, `prod ${hash}`, `key:${hash}`, `prod key ${hash}`]) {
-      for (const key of [hash, '482910']) {
+    // Word-affixed hashes mask on any key.
+    for (const label of [`${HASH} prod`, `prod ${HASH}`, `key:${HASH}`, `prod key ${HASH}`]) {
+      for (const key of [HASH, '482910']) {
         const ranked = byKey([{ api_key_id: key, api_key_id_label: label, total_usage: 1 }]);
         expect(ranked[0]?.label).toBe('Key ••••cdef');
         expect(ranked[0]?.label).not.toMatch(/[0-9a-f]{64}/i);
       }
     }
-    // The suffix is the matched run's last four, never the label's: a
-    // trailing word must not hijack it (`label.slice(-4)` gave "prod").
+    // Suffix is the run's last four, never the trailing word.
     const trailing = byKey([
-      { api_key_id: '482910', api_key_id_label: `${hash} prod`, total_usage: 1 },
+      { api_key_id: '482910', api_key_id_label: `${HASH} prod`, total_usage: 1 },
     ]);
     expect(trailing[0]?.label).toBe('Key ••••cdef');
     expect(trailing[0]?.label).not.toContain('prod');
@@ -1533,19 +1337,15 @@ describe('buildRanked masks a raw apiKey label centrally', () => {
 
   it('masks an sk-or-v1-prefixed hash label on a numeric-id key', () => {
     const ranked = byKey([
-      { api_key_id: '482910', api_key_id_label: `sk-or-v1-${hash}`, total_usage: 1 },
+      { api_key_id: '482910', api_key_id_label: `sk-or-v1-${HASH}`, total_usage: 1 },
     ]);
     expect(ranked[0]?.label).toBe('Key ••••cdef');
   });
 
   it('masks supplementary-plane and format invisibles interleaved in the hash', () => {
-    // String.fromCodePoint reaches the planes fromCharCode cannot: the
-    // variation-selector supplement (U+E0101), a Mongolian FVS (U+180B),
-    // the braille blank (U+2800) and deprecated format controls
-    // (U+206A, U+070F) all used to survive the strip sets and defeat
-    // both the exact-shape test and sibling repair.
+    // Supplementary-plane/format invisibles interleaved in the hash still mask.
     for (const cp of [0xe0101, 0x180b, 0x2800, 0x206a, 0x070f]) {
-      const decorated = `${hash.slice(0, 12)}${String.fromCodePoint(cp)}${hash.slice(12, 40)}${String.fromCodePoint(cp)}${hash.slice(40)}`;
+      const decorated = `${HASH.slice(0, 12)}${String.fromCodePoint(cp)}${HASH.slice(12, 40)}${String.fromCodePoint(cp)}${HASH.slice(40)}`;
       const ranked = byKey([{ api_key_id: '482910', api_key_id_label: decorated, total_usage: 1 }]);
       expect(ranked[0]?.label).toBe('Key ••••cdef');
       expect(ranked[0]?.label).not.toMatch(/[0-9a-f]{64}/i);
@@ -1553,18 +1353,16 @@ describe('buildRanked masks a raw apiKey label centrally', () => {
   });
 
   it('masks a slash- or colon-grouped hash label', () => {
-    const grouped = (sep: string) =>
-      Array.from({ length: 8 }, (_, i) => hash.slice(i * 8, i * 8 + 8)).join(sep);
     for (const sep of ['/', ':']) {
       const ranked = byKey([
-        { api_key_id: '482910', api_key_id_label: grouped(sep), total_usage: 1 },
+        { api_key_id: '482910', api_key_id_label: groupedHash(sep), total_usage: 1 },
       ]);
       expect(ranked[0]?.label).toBe('Key ••••cdef');
     }
   });
 
   it('masks a fullwidth hash label (NFKC comparison copy)', () => {
-    const fullwidth = hash.replace(/[0-9a-f]/g, (ch) => {
+    const fullwidth = HASH.replace(/[0-9a-f]/g, (ch) => {
       const code = ch.charCodeAt(0);
       // 0-9 -> U+FF10.., a-f -> U+FF41..
       return String.fromCodePoint(code <= 57 ? 0xff10 + (code - 48) : 0xff41 + (code - 97));
@@ -1575,15 +1373,14 @@ describe('buildRanked masks a raw apiKey label centrally', () => {
   });
 
   it('masks an over-long 65-hex run, keeping the run last four', () => {
-    const ranked = byKey([{ api_key_id: '482910', api_key_id_label: `${hash}a`, total_usage: 1 }]);
+    const ranked = byKey([{ api_key_id: '482910', api_key_id_label: `${HASH}a`, total_usage: 1 }]);
     // The run is 65 hex ("...cdef" + "a"); its last four are "defa".
     expect(ranked[0]?.label).toBe('Key ••••defa');
     expect(ranked[0]?.label).not.toMatch(/[0-9a-f]{16}/i);
   });
 
   it('does not mask a legitimate name that merely contains a short numeric id', () => {
-    // No key-as-substring clause: the digits appearing inside a real name
-    // must not brand it a raw id.
+    // A short id inside a legitimate name stays a name.
     const named = byKey([
       { api_key_id: '482910', api_key_id_label: 'Project 482910 backup', total_usage: 1 },
     ]);
@@ -1592,13 +1389,13 @@ describe('buildRanked masks a raw apiKey label centrally', () => {
 
   it('repairs a word-affixed decorated hash label from a sibling real name', () => {
     const ranked = byKey([
-      { api_key_id: hash, api_key_id_label: `prod ${hash}`, total_usage: 1 },
-      { api_key_id: hash, api_key_id_label: 'Production key', total_usage: 2 },
+      { api_key_id: HASH, api_key_id_label: `prod ${HASH}`, total_usage: 1 },
+      { api_key_id: HASH, api_key_id_label: 'Production key', total_usage: 2 },
     ]);
     expect(ranked[0]?.label).toBe('Production key');
     expect(ranked[0]?.value).toBe(3);
 
-    const braille = `${hash.slice(0, 10)}${String.fromCodePoint(0x2800)}${hash.slice(10)}`;
+    const braille = `${HASH.slice(0, 10)}${String.fromCodePoint(0x2800)}${HASH.slice(10)}`;
     const repaired = byKey([
       { api_key_id: '482910', api_key_id_label: braille, total_usage: 1 },
       { api_key_id: '482910', api_key_id_label: 'Production key', total_usage: 2 },
@@ -1668,9 +1465,8 @@ describe('rate series: quiet buckets are absent, not 0 ms', () => {
     expect(series.points[1]).toMatchObject({ v: 200, reported: true });
     expect(series.points[3]).toMatchObject({ v: 100, reported: true });
     expect(plottableValues(series)).toEqual([null, 200, null, 100, null, null, null]);
-    // The headline was always right; now the plot stops contradicting it.
     expect(series.weightedMean).toBeCloseTo(150, 5);
-    expect(peakPoint(series)?.v).toBe(200);
+    expect(peakInfo(series).point?.v).toBe(200);
   });
 
   it('isRate alone (no weight column) also nulls quiet buckets', () => {
@@ -1719,28 +1515,23 @@ describe('rate series: quiet buckets are absent, not 0 ms', () => {
   });
 });
 
-describe('spillover: exported apiKey mask helpers', () => {
-  const hash = '0123456789abcdef'.repeat(4); // 64-hex, ends "cdef"
-
+describe('maskApiKeyLabel helpers', () => {
   it('flags a hash run anywhere in the label and masks to the run suffix', () => {
-    expect(isRawApiKeyLabel('482910', `${hash} prod`)).toBe(true);
-    expect(maskApiKeyLabel('482910', `${hash} prod`)).toBe('Key ••••cdef');
-    expect(isRawApiKeyLabel(hash, hash.toUpperCase())).toBe(true);
+    expect(maskApiKeyLabel('482910', `${HASH} prod`)).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel(HASH, HASH.toUpperCase())).toBe('Key ••••CDEF');
   });
 
   it('flags whole-label equality with the key and masks plainly', () => {
-    expect(isRawApiKeyLabel('482910', '482910')).toBe(true);
     expect(maskApiKeyLabel('482910', '482910')).toBe('Key ••••');
   });
 
   it('leaves a legitimate name merely containing a short id untouched', () => {
-    expect(isRawApiKeyLabel('482910', 'Project 482910 backup')).toBe(false);
     expect(maskApiKeyLabel('482910', 'Project 482910 backup')).toBe('Project 482910 backup');
     expect(maskApiKeyLabel('k1', 'My Key')).toBe('My Key');
   });
 });
 
-describe('spillover: buildTimeSeries skips non-object rows', () => {
+describe('buildTimeSeries: non-object rows', () => {
   it('does not throw on a direct [null, validRow] call and keeps the valid row', () => {
     const range = buildTimeRange('7d', NOW);
     const rows = [
@@ -1756,7 +1547,7 @@ describe('spillover: buildTimeSeries skips non-object rows', () => {
   });
 });
 
-describe('spillover: buildRanked reportable totalTokens', () => {
+describe('buildRanked: reportable totalTokens', () => {
   it('uses a server-reported total when the halves are incomplete, keeping hasTokens false', () => {
     const ranked = buildRanked(
       [{ model: 'a/b', total_usage: 10, tokens_prompt: 100, tokens_total: 1000 }],
@@ -1837,7 +1628,7 @@ describe('spillover: buildRanked reportable totalTokens', () => {
   });
 });
 
-describe('spillover: collapseRanked folds totalTokens', () => {
+describe('collapseRanked: folded totalTokens', () => {
   it('sums reportable totals across the tail, including total-only items', () => {
     const ranked = buildRanked(
       [
@@ -1848,8 +1639,7 @@ describe('spillover: collapseRanked folds totalTokens', () => {
       { dimension: 'model', valueColumn: 'total_usage', limit: 1 }
     );
     const other = ranked.find((i) => i.key === '__other__');
-    // c/d is both-halves (200); e/f is total-only (23). The tail total is
-    // reportable even though the both-halves `tokens` fold is not.
+    // Tail total is reportable (200 + 23) even though the both-halves fold is not.
     expect(other?.totalTokens).toBe(223);
     expect(other).toMatchObject({ tokens: 0, hasTokens: false });
   });
@@ -1900,9 +1690,7 @@ describe('spillover: collapseRanked folds totalTokens', () => {
   });
 
   it('saturates the folded value/requests/token sums', () => {
-    // Limit 0 folds everything: each item saturates to MAX_VALUE from its
-    // own two rows, and the fold of MAX_VALUE + MAX_VALUE saturates again
-    // instead of overflowing to Infinity.
+    // Limit 0 folds everything; each sum saturates instead of overflowing.
     const ranked = buildRanked(
       [
         { model: 'c/d', total_usage: 1e308, request_count: 1e308, tokens_total: 1e308 },
@@ -1920,84 +1708,65 @@ describe('spillover: collapseRanked folds totalTokens', () => {
 });
 
 describe('mask: punctuation grouping and combining marks cannot bypass it', () => {
-  const hash = '0123456789abcdef'.repeat(4); // 64-hex, ends "cdef"
-  const grouped = (sep: string, size = 8) =>
-    Array.from({ length: 64 / size }, (_, i) => hash.slice(i * size, i * size + size)).join(sep);
-
-  // Every separator outside the old strip enumeration used to keep the
-  // maximal hex run at one group (< 64) and fail equality with the key, so
-  // the full hash rendered and was spoken under the "masked" caption —
-  // and, through the credential store's own call, persisted as the
-  // profile label. The comparison copy now keeps only [A-Za-z0-9], so no
-  // separator alphabet can break the run.
+  // Keep-only-alphanumeric copies rejoin grouped hashes whatever the separator.
   it.each([',', ';', '|', '•', '·', '*', '#', '+', "'", '~', ' – ', '***', '[', ']'])(
     'masks a hash grouped with %j on a numeric-id key',
     (sep) => {
-      const label = grouped(sep);
-      expect(isRawApiKeyLabel('482910', label)).toBe(true);
+      const label = groupedHash(sep);
       expect(maskApiKeyLabel('482910', label)).toBe('Key ••••cdef');
       // The credential profile-label path passes the real key: a grouped
       // hash must mask there too, to the genuine suffix.
-      expect(maskApiKeyLabel(hash, label)).toBe('Key ••••cdef');
+      expect(maskApiKeyLabel(HASH, label)).toBe('Key ••••cdef');
     }
   );
 
   it('masks a hash grouped every 4 chars with commas', () => {
-    expect(maskApiKeyLabel('482910', grouped(',', 4))).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel('482910', groupedHash(',', 4))).toBe('Key ••••cdef');
   });
 
   it('masks a hash interleaved with combining marks after every character', () => {
-    // U+0301 after every hex char: NFKC alone would compose e.g. `a` +
-    // U+0301 into `á` and drop the letter from the copy entirely; the
-    // decompose-first pipeline keeps the base letters and drops the marks.
-    const interleaved = hash
-      .split('')
+    // Combining mark after every hex char: decompose-first keeps base letters.
+    const interleaved = HASH.split('')
       .map((ch) => ch + '\u0301')
       .join('');
-    expect(isRawApiKeyLabel('482910', interleaved)).toBe(true);
     expect(maskApiKeyLabel('482910', interleaved)).toBe('Key ••••cdef');
-    expect(maskApiKeyLabel(hash, interleaved)).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel(HASH, interleaved)).toBe('Key ••••cdef');
   });
 
   it('masks a hash interleaved with non-hex letters via the hex-only copy', () => {
-    // `x` between every character breaks the alphanumeric run at every
-    // char; the hex-only copy drops the `x`s and rejoins the hash.
-    const interleaved = hash.split('').join('x');
-    expect(isRawApiKeyLabel('482910', interleaved)).toBe(true);
+    // Non-hex letters between chars: the hex-only copy rejoins the hash.
+    const interleaved = HASH.split('').join('x');
     expect(maskApiKeyLabel('482910', interleaved)).toBe('Key ••••cdef');
-    expect(maskApiKeyLabel(hash, interleaved)).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel(HASH, interleaved)).toBe('Key ••••cdef');
   });
 
   it('masks the comma-grouped hash in buildRanked on a numeric-id key', () => {
     const ranked = buildRanked(
-      [{ api_key_id: '482910', api_key_id_label: grouped(',,'), total_usage: 1 }],
+      [{ api_key_id: '482910', api_key_id_label: groupedHash(',,'), total_usage: 1 }],
       { dimension: 'api_key_id', valueColumn: 'total_usage' }
     );
     expect(ranked[0]?.label).toBe('Key ••••cdef');
   });
 
   it('still passes legitimate names through, punctuation and short ids included', () => {
-    // The substring clause is length-gated to the hex-only copy: a short
-    // numeric id inside a punctuated name is not a raw id.
+    // Short numeric id inside a punctuated name is not a raw id.
     expect(maskApiKeyLabel('482910', 'Release 482910, prod; backup')).toBe(
       'Release 482910, prod; backup'
     );
-    expect(maskApiKeyLabel(hash, 'My key, prod (main) #2')).toBe('My key, prod (main) #2');
-    expect(isRawApiKeyLabel('482910', 'Project 482910 backup')).toBe(false);
+    expect(maskApiKeyLabel(HASH, 'My key, prod (main) #2')).toBe('My key, prod (main) #2');
   });
 
   it('masks hashes grouped with non-Latin and emoji separators, upper-cased or word-affixed', () => {
-    // The separator alphabet is unbounded Unicode: the keep-only-[A-Za-z0-9]
-    // copy drops CJK and emoji groups too, so the run rejoins either way.
-    expect(maskApiKeyLabel('482910', grouped('漢'))).toBe('Key ••••cdef');
-    expect(maskApiKeyLabel('482910', grouped('🔑'))).toBe('Key ••••cdef');
-    expect(maskApiKeyLabel('482910', grouped(')(', 4))).toBe('Key ••••cdef');
+    // CJK/emoji separators drop out of the copy either way.
+    expect(maskApiKeyLabel('482910', groupedHash('漢'))).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel('482910', groupedHash('🔑'))).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel('482910', groupedHash(')(', 4))).toBe('Key ••••cdef');
     // Upper-case grouped hash: the run match is case-insensitive and the
     // suffix keeps the label copy's own casing.
-    const upper = hash.toUpperCase().match(/.{8}/g)!.join(',');
+    const upper = HASH.toUpperCase().match(/.{8}/g)!.join(',');
     expect(maskApiKeyLabel('482910', upper)).toBe('Key ••••CDEF');
     // A word affixed to a grouped hash never hijacks the suffix.
-    expect(maskApiKeyLabel('482910', `key: ${grouped(';')} prod`)).toBe('Key ••••cdef');
+    expect(maskApiKeyLabel('482910', `key: ${groupedHash(';')} prod`)).toBe('Key ••••cdef');
   });
 });
 
@@ -2007,7 +1776,7 @@ describe('overflow: paired 1e308 magnitudes stay finite and proportional', () =>
   const dayRows = (values: number[]) =>
     values.map((total_usage, i) => ({ date__day: day(i + 1), total_usage }));
 
-  it('saturates additive totals while mean and peakShare keep true proportions', () => {
+  it('saturates additive totals instead of overflowing to Infinity', () => {
     const series = buildTimeSeries(dayRows([1e308, 1e308]), {
       valueColumn: 'total_usage',
       range,
@@ -2015,11 +1784,6 @@ describe('overflow: paired 1e308 magnitudes stay finite and proportional', () =>
     expect(series.points[0]?.v).toBe(1e308);
     expect(series.total).toBe(Number.MAX_VALUE);
     expect(series.windowTotal).toBe(Number.MAX_VALUE);
-    // Two equal huge buckets: peak share is exactly one half (dividing by
-    // the saturated total read 1e308 / MAX_VALUE ≈ 0.555), and the mean is
-    // the true 2e308/7 over the zero-filled week, not MAX_VALUE/7.
-    expect(series.peakShare).toBe(0.5);
-    expect(Math.abs(series.mean / (1e308 * (2 / 7)) - 1)).toBeLessThan(1e-12);
     expect(series.points.every((p) => p.v === null || Number.isFinite(p.v))).toBe(true);
   });
 
@@ -2043,8 +1807,7 @@ describe('overflow: paired 1e308 magnitudes stay finite and proportional', () =>
       ],
       { valueColumn: 'avg_latency', weightColumn: 'request_count', range }
     );
-    // Raw `value * weight` overflowed to Infinity and the mean read
-    // Infinity/Infinity = NaN; the scaled accumulators recover both.
+    // Scaled accumulators keep the weighted mean finite (7.5e307).
     expect(series.points[0]?.v).toBe(1e308);
     expect(Number.isFinite(series.weightedMean)).toBe(true);
     expect(Math.abs((series.weightedMean as number) / 7.5e307 - 1)).toBeLessThan(1e-12);
@@ -2069,8 +1832,6 @@ describe('overflow: paired 1e308 magnitudes stay finite and proportional', () =>
     });
     expect(series.total).toBe(-Number.MAX_VALUE);
     expect(series.windowTotal).toBe(-Number.MAX_VALUE);
-    expect(Number.isFinite(series.mean)).toBe(true);
-    expect(series.peakShare).toBe(0);
   });
 
   it('keeps the no-weight plain-mean rate fallback finite', () => {
@@ -2114,7 +1875,6 @@ describe('overflow: paired 1e308 magnitudes stay finite and proportional', () =>
       valueColumn: 'total_usage',
       range,
     });
-    // Raw half-sums overflowed to Infinity and Infinity/Infinity read NaN.
     expect(trendDirection(series)).toBe('down');
     expect(describeShape(series)).toBe('Fading');
   });
@@ -2124,13 +1884,14 @@ describe('overflow: paired 1e308 magnitudes stay finite and proportional', () =>
       valueColumn: 'total_usage',
       range,
     });
-    // Raw mean/variance overflowed to Infinity/NaN, so the near-even gate
-    // silently never fired at this magnitude.
+    // Scaled CV gate still fires at this magnitude.
     expect(describeShape(series)).toBe('Steady');
   });
 
-  it('percentChange of opposite-sign extremes is the true ratio, not Infinity', () => {
-    expect(percentChange(1e308, -1e308)).toBe(2);
-    expect(percentChange(-1e308, 1e308)).toBe(-2);
+  it('boundedDelta of opposite-sign extremes is the true ratio, not Infinity', () => {
+    // Overflow path: scaled ratio is exactly -2 (raw subtraction overflows).
+    expect(boundedDelta(-1e308, 1e308)).toEqual({ kind: 'percent', value: -2 });
+    // Non-positive previous is the guard's job, unchanged.
+    expect(boundedDelta(1e308, -1e308)).toEqual({ kind: 'none' });
   });
 });

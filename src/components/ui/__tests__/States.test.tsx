@@ -1,22 +1,8 @@
 /**
- * The §6.9 state components.
- *
- * These are the states a data screen is *mostly* made of, and every one of them
- * is a claim the app makes to the user when something is not right: what is
- * happening, whether it is their fault, and what they can do about it. The
- * assertions below defend the parts of that contract that are easy to lose in a
- * refactor and invisible in a screenshot —
- *
- *   - `FreshnessLine` renders **one** line. §6.9 has offline *replace* the
- *     "Updated…" line rather than stack on it, and the way that regresses is a
- *     second boolean prop, not a wrong string.
- *   - the stale line turns `warning` past 15 minutes (tone, not a persistent
- *     alert role — a ticking live region re-announces forever; the transition
- *     announcement is `FreshnessNote`'s focused-tab announcer job). A stale
- *     figure nobody can see the age of is the failure the rule exists to
- *     prevent.
- *   - the gated onboarding surface is `ManagementGate` alone (there is no
- *     second, unwired gate primitive here to drift from it).
+ * The §6.9 state components. Pins the contracts that are easy to lose in a refactor and
+ * invisible in a screenshot: FreshnessLine renders one line (offline replaces the age
+ * line), the stale line turns warning past 15 minutes without a persistent alert role,
+ * and the gated surface is ManagementGate alone.
  */
 
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react-native';
@@ -64,8 +50,6 @@ import type { Theme } from '@/theme/tokens';
 
 // `ErrorState`'s Retry-After tick is gated on tab focus + app-active (the
 // `SkeletonPulse`/`RefreshLine` precedent). The router stub reports every
-// screen focused and there is no app-state driver in this suite, so the two
-// signals are mocked behind mutable flags the gating test flips.
 let mockTabFocused = true;
 let mockAppActive = true;
 jest.mock('../../../hooks/useTabWarm', () => ({
@@ -149,12 +133,8 @@ function resolvedStyleOf(node: { props: { style?: unknown } }): Record<string, u
 type InteractionState = { pressed: boolean; hovered?: boolean; focused?: boolean };
 
 /**
- * The `style`/`children` interaction functions of the Pressable owning a
- * rendered node, read off its fiber (the Display Chip precedents): a live
- * press drives them through Pressability, but hover — and the release leg
- * after a pressed re-render — never reach Pressability in this env, so the
- * contract is pinned by driving the functions with the exact state RN
- * supplies on web hover / press release (`{hovered: true}` etc.).
+ * The `style`/`children` interaction functions of the Pressable owning a rendered node,
+ * read off its fiber (the Display Chip precedents): a live
  */
 function pressableInteractionOf(node: unknown): {
   styleFn: ((state: InteractionState) => unknown) | null;
@@ -384,10 +364,6 @@ describe('PartialNotice', () => {
   it('announceOnMount speaks a directly-mounted present notice exactly once (the conditional-mount production shape)', async () => {
     // Every production caller mounts this notice inside its failure
     // ternary (`{failed ? <PartialNotice/> : null}`), so a failed
-    // retained-data refresh is a fresh mount already present — the
-    // absent→present rerender above never happens in production. With
-    // `announceOnMount` the mount label is the transition and speaks
-    // once; without it (the test above) that shape was silent on native.
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -710,8 +686,6 @@ describe('RefreshLine', () => {
     const line = screen.getByTestId('refresh-line');
     // Motion enabled (the test env does not reduce motion): the full-width
     // container must be transparent and the travelling third must carry the
-    // accent fill. Accent-on-transparent over a full-width accent container
-    // (the old paint order) made the sweep move an invisible box.
     expect(flatStyleOf(line).backgroundColor).toBe('transparent');
     const styles = styleNodesOf(rendered.toJSON() as StyleNode);
     expect(
@@ -941,11 +915,6 @@ describe('ErrorState', () => {
     await renderInTheme(<ErrorState error={error} onRetry={() => {}} />);
     // The static headline/remedy block carries the `alert` role for web (a
     // live region there); it is not itself an accessible stop on native —
-    // the retry beside it must stay independently focusable — so native
-    // relies on the announce-on-message-change effect pinned below
-    // instead. The ticking wait prose and retry button sit OUTSIDE the
-    // region (pinned separately below) so the countdown is not
-    // re-announced every second.
     const roles = ancestorsOf(screen.getByText('The server refused the query.')).map(
       (node) => node.props.accessibilityRole
     );
@@ -1062,8 +1031,6 @@ describe('ErrorState', () => {
   it('on web, re-announces a busy retry settling onto the identical message/remedy, but not a remedy-only change', async () => {
     // The same busy-ended case as above, on web: the alert block cannot
     // speak an unchanged headline+remedy (no DOM mutation), so the polite
-    // region must — while a remedy *change* is already spoken by the
-    // alert block's mutation and must not double-speak.
     const node = {
       textContent: '',
       style: { cssText: '' },
@@ -1251,8 +1218,6 @@ describe('ErrorState', () => {
     expect(screen.getByText('Try again in 30s')).toBeTruthy();
     // The enforceable contract (jest has no real font metrics to measure
     // a pixel width against): the tabular flag reaches the visible label
-    // `Text`, so its figures render at equal widths and the
-    // shrink-wrapped button stops breathing wider/narrower each tick.
     expect(flatStyleOf(screen.getByText('Try again in 30s')).fontVariant).toEqual(['tabular-nums']);
   });
 
@@ -1315,9 +1280,6 @@ describe('ErrorState', () => {
 
       // The clock jumps 30s (device slept, NTP step) without any tick
       // firing: the next wake (the adaptive minute-boundary timer, shifted
-      // with the clock) lands 30s of timer-time later, at which point the
-      // deadline's remaining wait is ~29s — where a decrementing counter
-      // that only aged by ticks fired would still read ~59s.
       jest.setSystemTime(Date.now() + 30_000);
       await act(async () => {
         jest.advanceTimersByTime(31_000);
@@ -1421,9 +1383,6 @@ describe('ErrorState', () => {
   it('renders no opener for an unauthenticated error with no carried remedyUrl', async () => {
     // The kind alone would derive the credits opener; an unauthenticated
     // error must not send a reader with no usable credential to fix their
-    // balance. (Constructed as a bare shape: the `ApiError` constructor's
-    // kind defaults always fill `remedyUrl`, so `undefined` + unauthenticated
-    // is only reachable this way — the guard is what `remedyLinkFor` owns.)
     const error = {
       kind: 'insufficient_credits',
       message: 'Your OpenRouter account is out of credits.',
@@ -1498,8 +1457,6 @@ describe('ErrorState', () => {
     try {
       // No `onRetry` (the sheet mutation-error shape): there is no button
       // countdown to tick, but the wait PROSE renders — and gating the
-      // tick on the button froze it on its mount value forever, claiming
-      // a 60s wait indefinitely after it elapsed.
       const error = new ApiError({
         kind: 'rate_limited',
         message: 'OpenRouter is rate limiting this key.',
@@ -1903,9 +1860,6 @@ describe('Disclosure', () => {
       );
       // RN's Pressable folds `aria-*` into the host element's synthesised
       // `accessibilityState` (the Controls.test.tsx precedent), so the
-      // expanded state is asserted there; on RN-web the same folded state
-      // is what renders as the DOM `aria-expanded` attribute — the
-      // attribute RNW would otherwise drop with `accessibilityState`.
       const toggle = () => screen.getByRole('button', { name: 'Why this matters' });
       expect(toggle().props.accessibilityState).toEqual({ expanded: false });
       await fireEvent.press(toggle());
@@ -1940,9 +1894,6 @@ describe('Disclosure', () => {
     spy.mockClear();
     // The caller's own ref on the paragraph must survive the primitive's
     // ref-chaining (and doubles as the expected focus target): the spy
-    // must land on this Text's native handle — a plain View wrapper is not
-    // an accessibility element on iOS, so focusing it (the old behaviour)
-    // silently did nothing.
     const textRef = React.createRef<React.ComponentRef<typeof Text>>();
     try {
       await renderInTheme(
@@ -1995,9 +1946,6 @@ describe('Disclosure', () => {
     spy.mockClear();
     // Settings' legal/security/about disclosures pass several JSX children
     // (`<Text>` + a mapped list + `<Text>`), which React hands over as an
-    // ARRAY — not a valid element, so a walk that only recurses elements
-    // returned it untouched, captured nothing, and the iOS focus move
-    // silently no-opped. The array must be entered with the same walk.
     const firstTextRef = React.createRef<React.ComponentRef<typeof Text>>();
     try {
       await renderInTheme(
@@ -2030,10 +1978,6 @@ describe('Disclosure', () => {
     announceSpy.mockClear();
     // Connect's "Why this matters" shape: paragraphs rendered inside
     // `<Bullet>` components. The walk cannot see through the component
-    // boundary to the `Text` it renders, so nothing is captured — the
-    // iOS fallback announces the title instead of silently doing nothing
-    // (expanded state + insertion order alone left the revealed text
-    // below the fold unlanded-on).
     function Bullet() {
       return <Text>Inside the bullet.</Text>;
     }
@@ -2332,11 +2276,6 @@ describe('InlineLink row variant', () => {
   it('renders BOTH trailing glyphs in the disabled tone when the row is disabled', async () => {
     // The inline variant already pairs its external glyph with the
     // disabled tone; the row variant's external + chevron glyphs must
-    // follow suit, or a disabled row kept two tertiary glyphs signalling
-    // "tappable" beside disabled-ink text.
-    // The static-SVG glyphs resolve their tone into the SVG path's `stroke`,
-    // which react-native-svg folds to an ARGB brush payload (0xFFRRGGBB) —
-    // the Controls.test.tsx `strokeMatches` pattern, keyed here by path data.
     const EXTERNAL_D =
       'M14 4h6v6M20 4L11 13M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5';
     const CHEVRON_D = 'M9 4.5L16.5 12L9 19.5';
@@ -2422,9 +2361,6 @@ describe('InlineLink inline variant', () => {
 
     // Drive the press through the responder system (`Button`/`Chip`
     // precedent): the ink now arrives via the Pressable
-    // children-as-function, whose `{pressed}` only Pressability flips —
-    // a bare `pressIn` event reaches no InlineLink-owned handler, because
-    // there are none any more.
     const touch = {
       identifier: 1,
       timestamp: 1,
@@ -2473,10 +2409,6 @@ describe('InlineLink inline variant', () => {
 
     // Web hover is unreachable through Pressability in this env (the host
     // tree only carries the resolved style), so drive the contract
-    // directly (the Chip precedent): the Pressable style function's
-    // `{hovered: true}` branch — what RNW supplies on web hover — takes
-    // the wash, and the children function's hovered branch takes the
-    // accent-pressed ink with it.
     const { styleFn, childrenFn } = pressableInteractionOf(link());
     expect(styleFn).not.toBeNull();
     expect(childrenFn).not.toBeNull();
@@ -2534,8 +2466,6 @@ describe('InlineLink inline variant', () => {
     );
     // Native takes no minHeight of its own in this branch (hitSlop makes
     // the target up): the caller's entry, appended last like the row
-    // variant's, is the only place the documented box can land — dropping
-    // it left the activity log link at line-box height.
     const style = resolvedStyleOf(screen.getByRole('button', { name: 'Open the logs' }));
     expect(style.minHeight).toBe(44);
     expect(style.justifyContent).toBe('center');
@@ -2556,9 +2486,6 @@ describe('InlineLink inline variant', () => {
 describe('InlineLink web keyboard activation', () => {
   // RNW renders a role=link Pressable as a div with no anchor, and its
   // PressResponder fires Space only for button roles while suppressing
-  // onPress on keyup for links — so without a hand-wired keydown, web
-  // Enter did nothing and Space scrolled. The APG link pattern is Enter
-  // only, once, on keydown.
   it('activates a link (inline) on Enter on web — once, guarded against repeat, Space and disabled', async () => {
     await withPlatformOS('web', async () => {
       const onPress = jest.fn();
@@ -2663,8 +2590,6 @@ describe('SkeletonPulse / SkeletonBars', () => {
   it('puts aria-hidden on a silenced NESTED leaf pulse on web (RNW drops accessibilityElementsHidden)', async () => {
     // Subtree-hiding is reserved for silent leaf pulses: a nested shell
     // inside an already-labelled region. The outermost silent pulse is
-    // the context provider and must NOT hide (next test), so the web
-    // `aria-hidden` mirror lives on the leaf shell only.
     await withPlatformOS('web', async () => {
       const rendered = await renderInTheme(
         <SkeletonPulse>
@@ -2719,8 +2644,6 @@ describe('SkeletonPulse / SkeletonBars', () => {
     expect(screen.getByLabelText('Loading keys')).toBeTruthy();
     // …but exactly one node carries an animated opacity (the outer
     // pulse's): the shell owns no shared value/`withRepeat` and does not
-    // re-apply an animated style, so the trough is never squared
-    // (0.75 × 0.75, under the contrast floor).
     const animated: Record<string, unknown>[] = [];
     walkTree(rendered.toJSON(), (node) => {
       const flat = (StyleSheet.flatten(node.props?.style as never) ?? {}) as Record<
@@ -2779,9 +2702,6 @@ describe('SkeletonPulse / SkeletonBars', () => {
   it('cancels the shared pulse on blur/background and restarts it exactly once on refocus', async () => {
     // The active-count contract: the loop must stop when its last ACTIVE
     // pulse blurs/backgrounds (NativeTabs keeps the screen mounted, so a
-    // mount refcount alone leaves the infinite `withRepeat` evaluating for
-    // an unseen tab all session), and refocusing must start it exactly
-    // once more — not per sibling, not stuck cancelled.
     const mock = jest.requireMock('react-native-reanimated') as {
       withRepeat: (...args: unknown[]) => unknown;
       cancelAnimation: (...args: unknown[]) => unknown;
@@ -2841,12 +2761,8 @@ describe('SkeletonPulse / SkeletonBars', () => {
   });
 
   it('cancels when the focused starter unmounts leaving only a blurred sibling mounted', async () => {
-    // Round-8 regression shape: the focused pulse starts the shared loop
-    // and unmounts (its data lands) while a blurred tab's pulse stays
-    // mounted. The mount refcount never reached zero, so the loop ran
-    // forever writing opacity to a hidden view. The blurred sibling must
-    // hold no claim, the starter's unmount must not double-release, and
-    // refocusing the survivor must restart cleanly.
+    // The focused starter unmounts while a blurred sibling stays mounted: the loop must
+    // still cancel.
     const mock = jest.requireMock('react-native-reanimated') as {
       withRepeat: (...args: unknown[]) => unknown;
       cancelAnimation: (...args: unknown[]) => unknown;
@@ -2934,8 +2850,6 @@ describe('SkeletonPulse / SkeletonBars', () => {
     );
     // Each block used to wrap itself in an infinite pulse with its own
     // accessible "Loading" group — dozens of desynced animations in a
-    // cluster. Unwrapped blocks are plain static views now; grouping (and
-    // its one announcement) is the region's job via SkeletonPulse.
     expect(screen.queryByLabelText('Loading')).toBeNull();
   });
 

@@ -1,39 +1,13 @@
 /**
- * Live-payload regression tests.
- *
- * Every fixture here is a **verbatim slice of a real response**, captured from
- * the live OpenRouter API on 2026-09-29, trimmed only of fields no screen reads
- * (descriptions, benchmarks, links, architecture). They exist because the
- * failures they cover were invisible to a type check and took a whole tab down
- * with them:
- *
- *   - `pricing.overrides[]` entries are not all token-threshold overrides. Eight
- *     of the eighty live ones are `utc_start`/`utc_end` clock windows or
- *     `utc_days` sets and carry **no** `min_prompt_tokens` at all. Declaring
- *     that field required failed all 464 models, so the Models tab and every
- *     model behind it rendered a red error state instead of a list.
- *   - `knowledge_cutoff` and `expiration_date` are ISO **date strings**, not
- *     epoch numbers, on the 180 models that report them. The numeric coercion
- *     turned every one into `null`, so no model ever showed a knowledge cutoff.
- *   - `/endpoints/zdr` sends the same integer `status` code the per-model
- *     endpoint route does, not the string the spec's `strOrNull` implied.
- *   - `GET /workspaces/{ref}/budgets` answers an envelope, not a bare array.
- *
- * The point of each test is that a future server-side change fails CI rather
- * than shipping a blank tab.
+ * Regression tests against verbatim slices of real API responses: pricing
+ * overrides without `min_prompt_tokens` (clock windows / weekday sets),
+ * ISO-date `knowledge_cutoff`s, and the budgets envelope. A server-side
+ * change here should fail CI, not blank a tab.
  */
 
-import {
-  modelListSchema,
-  modelPricingSchema,
-  workspaceBudgetListSchema,
-  zdrEndpointListSchema,
-} from '../schemas';
+import { modelListSchema, modelPricingSchema, workspaceBudgetListSchema } from '../schemas';
 
-/**
- * Five real models, one per pricing-override shape in the catalogue, plus the
- * free variant and the one that reports a knowledge cutoff.
- */
+/** Five real models covering each pricing-override shape, plus a free variant. */
 const LIVE_MODELS = {
   data: [
     {
@@ -290,45 +264,40 @@ const LIVE_MODELS = {
 } as const;
 
 describe('modelListSchema against the live catalogue', () => {
+  let data: ReturnType<typeof modelListSchema.parse>['data'];
+  beforeAll(() => {
+    data = modelListSchema.parse(LIVE_MODELS).data;
+  });
+  const modelById = (id: string) => data.find((m) => m.id === id);
+
   it('parses real models with no pricing overrides', () => {
-    const parsed = modelListSchema.safeParse(LIVE_MODELS);
-    expect(parsed.success).toBe(true);
+    expect(modelListSchema.safeParse(LIVE_MODELS).success).toBe(true);
   });
 
   it('keeps a token-threshold override', () => {
-    const parsed = modelListSchema.parse(LIVE_MODELS);
-    const model = parsed.data.find((m) => m.id === 'openai/gpt-6.1-sol-pro');
+    const model = modelById('openai/gpt-6.1-sol-pro');
     expect(model?.pricing?.overrides?.[0]?.min_prompt_tokens).toBeGreaterThan(0);
   });
 
   it('keeps a clock-window override that has no token threshold at all', () => {
-    // `tencent/hy4-preview` prices itself by time of day. Requiring
-    // `min_prompt_tokens` is what failed the entire catalogue.
-    const parsed = modelListSchema.parse(LIVE_MODELS);
-    const model = parsed.data.find((m) => m.id === 'tencent/hy4-preview');
-    const override = model?.pricing?.overrides?.[0];
+    const override = modelById('tencent/hy4-preview')?.pricing?.overrides?.[0];
     expect(override).toBeDefined();
     expect(override?.min_prompt_tokens).toBeNull();
     expect(override?.utc_start).not.toBeNull();
   });
 
   it('keeps a weekday-scoped override', () => {
-    const parsed = modelListSchema.parse(LIVE_MODELS);
-    const model = parsed.data.find((m) => m.id === 'deepseek/deepseek-v4-pro-0813');
-    const override = model?.pricing?.overrides?.[0];
+    const override = modelById('deepseek/deepseek-v4-pro-0813')?.pricing?.overrides?.[0];
     expect(override?.min_prompt_tokens).toBeNull();
     expect(override?.utc_days?.length).toBeGreaterThan(0);
   });
 
   it('reads the knowledge cutoff as the date string the API sends', () => {
-    const parsed = modelListSchema.parse(LIVE_MODELS);
-    const model = parsed.data.find((m) => m.id === 'sakana/fugu-ultra-v2');
-    expect(model?.knowledge_cutoff).toBe('2026-08-28');
+    expect(modelById('sakana/fugu-ultra-v2')?.knowledge_cutoff).toBe('2026-08-28');
   });
 
   it('still prices a free variant as zero rather than "unpriced"', () => {
-    const parsed = modelListSchema.parse(LIVE_MODELS);
-    const model = parsed.data.find((m) => m.id === 'apodex/apodex-1.1-mini:free');
+    const model = modelById('apodex/apodex-1.1-mini:free');
     expect(model?.pricing?.prompt).toBe(0);
     expect(model?.pricing?.completion).toBe(0);
   });
@@ -336,36 +305,11 @@ describe('modelListSchema against the live catalogue', () => {
 
 describe('modelPricingSchema', () => {
   it('treats the -1 "not priced" sentinel as unavailable, not as a price', () => {
-    // Verified live: some models answer {"prompt":"-1","completion":"-1"}.
     const parsed = modelPricingSchema.safeParse({ prompt: '-1', completion: '-1' });
     expect(parsed.success).toBe(true);
     if (!parsed.success) return;
     expect(parsed.data.prompt).toBeNull();
     expect(parsed.data.completion).toBeNull();
-  });
-});
-
-describe('zdrEndpointListSchema', () => {
-  it('accepts the integer status code every live ZDR row carries', () => {
-    // All 925 sampled rows send an integer; the schema declared a string.
-    const parsed = zdrEndpointListSchema.safeParse({
-      data: [
-        {
-          name: 'Seed',
-          model_id: 'bytedance-seed/seedream-5-0-flash',
-          provider_name: 'Seed',
-          tag: 'seed',
-          quantization: null,
-          context_length: 0,
-          max_completion_tokens: 0,
-          status: 0,
-          uptime_last_30m: 99.9,
-        },
-      ],
-    });
-    expect(parsed.success).toBe(true);
-    if (!parsed.success) return;
-    expect(parsed.data.data[0]?.status).toBe('live');
   });
 });
 
@@ -385,9 +329,6 @@ describe('workspaceBudgetListSchema', () => {
   };
 
   it("parses the route's documented envelope", () => {
-    // The route answers `{ data: [...], include_byok_in_budgets }`. Declaring
-    // a bare array made every read a parse error, so the Workspaces screen
-    // rendered no cap rows at all.
     const parsed = workspaceBudgetListSchema.safeParse(SPEC_LIST_BODY);
     expect(parsed.success).toBe(true);
     if (!parsed.success) return;

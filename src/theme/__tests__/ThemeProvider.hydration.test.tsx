@@ -3,20 +3,9 @@
  */
 
 /**
- * Hydration of the theme.
- *
- * The static web build renders in Node, where there is no `matchMedia`, so the
- * exported HTML is always the light palette. `useColorScheme()` reads
- * `Appearance.getColorScheme()` *during render* (that is react-native-web's
- * implementation), so in a dark-preference browser the first client render
- * would be dark — React finds different text and colours than the HTML it is
- * hydrating and throws the whole tree away. This test renders the provider
- * with `react-dom/server`, hydrates it with a dark Appearance, and asserts
- * that the hydration render agrees with the server and that the live scheme
- * applies immediately afterwards.
- *
- * It deliberately does not use RNTL: React Native Testing Library renders
- * client-side only, so it cannot observe a hydration pass at all.
+ * Hydration: the static HTML is always light (Node has no matchMedia), so
+ * the first client render must agree with it, then apply the live scheme.
+ * Uses react-dom/server + hydrateRoot (RNTL cannot observe hydration).
  */
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -26,19 +15,8 @@ import { Appearance, Platform } from 'react-native';
 import { resetStoredThemePreferenceForTests, ThemeProvider, useTheme } from '../ThemeProvider';
 import { themes } from '../tokens';
 
-// jsdom does not implement the web globals React's DOM server build reads at
-// module scope. Node's are drop-ins, and they have to exist before that module
-// loads.
-//
-// `MessageChannel` is the exception: it must NOT be Node's worker_threads
-// implementation. `react-dom/client` pulls in the scheduler, which builds a
-// module-scope `MessageChannel` whose ports are never closed or unref'd —
-// real worker ports keep Jest's event loop alive ("did not exit
-// gracefully…force exiting"), and a suite that trains everyone to ignore
-// `--detectOpenHandles` masks the next real leak. So before any react-dom
-// code loads we install a fake backed by `queueMicrotask`: it satisfies the
-// scheduler's uses (`port1.onmessage = …`, `port2.postMessage(…)`) with no
-// OS handles at all. The root unmount below then has nothing left behind.
+// Fake MessageChannel backed by queueMicrotask: real worker ports keep
+// Jest's event loop alive. Installed before react-dom loads (scheduler).
 class FakeMessagePort {
   onmessage: ((event: { data: unknown }) => void) | null = null;
   onmessageerror: ((event: { data: unknown }) => void) | null = null;
@@ -150,11 +128,8 @@ describe('the theme hydrates against the palette the server rendered', () => {
   });
 
   it('syncs web theme-color metas and the document background to a forced preference', async () => {
-    // `+html.tsx`'s metas/background are keyed to the OS scheme for the
-    // pre-hydration paint. Once the stored preference (here: forced dark on
-    // a light-OS browser) lands, the provider must rewrite both metas to
-    // the resolved background with their `media` dropped — otherwise the
-    // chrome asserts the opposite theme for the whole session.
+    // Forced-dark preference lands after hydration: metas/background must
+    // be rewritten to the resolved theme, media dropped.
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     const { createRoot } = require('react-dom/client') as typeof import('react-dom/client');
 
@@ -198,15 +173,8 @@ describe('the theme hydrates against the palette the server rendered', () => {
         await act(async () => {});
       }
       expect(container.textContent).toBe('dark');
-      // Relational, not the literal hex: pinning the expectation to
-      // `themes.dark.colors.background` means a dark-token change that the
-      // provider faithfully syncs still passes, while a provider that
-      // stops syncing (leaving a stale seed behind) fails — a literal
-      // expectation would stay green through a token change that left
-      // the two sides disagreeing. The seed literals above stay as the
-      // simulated pre-hydration `+html.tsx` HTML. The document
-      // background expectation is the same token parsed to the
-      // `rgb()` form jsdom normalises a hex assignment to.
+      // Relational to `themes.dark.colors.background`, not a literal hex:
+      // a stale-seed sync bug must fail; a token change must not.
       const darkBackground = themes.dark.colors.background;
       const darkMatch = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(darkBackground);
       const darkBackgroundRgb = darkMatch

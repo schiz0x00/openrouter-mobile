@@ -1,14 +1,8 @@
 /**
- * Open an external URL without ever producing an unhandled rejection.
- *
- * `Linking.openURL` rejects on Android devices with no browser, a restricted
- * work profile, or a disabled handler — and RN's `_validateURL` throws
- * synchronously on an empty string (e.g. an unconfigured legal-link constant).
- * One helper owns both failure shapes so call sites stay one-liners. It
- * resolves `false` when nothing opened the URL (empty/malformed URL, sync
- * throw, rejection, or an explicit `false` resolution) so a caller can tell
- * the user instead of leaving a silent dead tap; `openExternalOrSay` bundles
- * that announcement for the common case.
+ * External URL opening. `Linking.openURL` rejects with no handler and throws
+ * synchronously on a bad URL; `openExternal` resolves `false` for both (and
+ * for empty URLs / a `false` resolution). `useOpenExternal` adds
+ * latest-press-wins ordering and a visible failure note.
  */
 import React from 'react';
 import { Linking } from 'react-native';
@@ -24,7 +18,7 @@ export function openExternal(url: string): Promise<boolean> {
   }
 }
 
-/** Open, and announce when no browser handled it. Caller supplies the say fn. */
+/** Open, and announce via `say` when no handler took the URL. */
 export async function openExternalOrSay(
   url: string,
   say: (msg: string) => void,
@@ -36,54 +30,23 @@ export async function openExternalOrSay(
 }
 
 export interface UseOpenExternalOptions {
-  /**
-   * Spoken failure announcement, handed to `openExternalOrSay` (which owns
-   * the em-dash sentence). Token-gated by the hook: a press superseded by a
-   * later one settles silently instead of announcing its destination over
-   * the newer outcome (the `ErrorState` remedy-epoch pattern).
-   */
+  /** Spoken failure announcement. Token-gated: superseded presses stay silent. */
   say?: (msg: string) => void;
-  /**
-   * Custom failure side-effect, replacing `say`. Receives the destination
-   * and runs only when the failing press is still the latest. For callers
-   * whose announcement differs in wording or platform gating (the
-   * ManagementGate speaks its own sentence on native only, where its
-   * visible Notice's alert role is inert).
-   */
+  /** Custom failure side-effect replacing `say`; runs only for the latest press. */
   onFailure?: (destination: string) => void;
-  /**
-   * Arm the pending ref synchronously at press entry and drop every press
-   * until the in-flight open settles — a double-tap (or a second control
-   * sharing the flight) cannot stack browser intents/choosers. Default
-   * `false`: concurrent presses both fire and the settlement token alone
-   * orders their outcomes (the Settings `openExternalVisible` shape).
-   */
+  /** Drop presses while an open is in flight (no stacked browser intents). */
   singleFlight?: boolean;
-  /**
-   * Mirror the flight into `pending` state, for consumers that show it
-   * (a loading spinner, a disabled link). Off by default: a ref-only
-   * consumer (a large screen whose opener has no flight UI) must not
-   * re-render its whole tree twice per external open.
-   */
+  /** Mirror the flight into `pending` state for consumers that show it. */
   trackPending?: boolean;
-  /**
-   * Clear `failedDest` at press entry rather than when the press settles
-   * successfully — the Settings visible-note shape, where the next attempt
-   * dismisses the stale note immediately. Default `false` (the
-   * ManagementGate shape: the failure stays on screen through the retry's
-   * flight and clears only when the retry's success lands).
-   */
+  /** Clear `failedDest` at press entry instead of on settled success. */
   clearOnStart?: boolean;
 }
 
 export interface OpenExternalHook {
   /**
-   * Open `url`, announcing `destination` when nothing handled it. Resolves
-   * `true` only when a handler opened the URL; a press dropped by the
-   * single-flight guard resolves `false` without firing `openURL` at all.
-   * `noteKey` (destination by default) is what `failedDest` carries on
-   * failure — several controls sharing one destination key their visible
-   * note to the tapped control instead of lighting up every one of them.
+   * Open `url`; resolves `true` only when a handler opened it. A press dropped
+   * by single-flight resolves `false` without firing. `noteKey` (default:
+   * destination) is what `failedDest` carries on failure.
    */
   open: (url: string, destination: string, noteKey?: string) => Promise<boolean>;
   /** `noteKey` of the latest failed press, or `null` after a success. */
@@ -93,20 +56,9 @@ export interface OpenExternalHook {
 }
 
 /**
- * The one external-open state machine: settlement token + single-flight
- * pending ref + visible `failedDest`, shared by every screen that opens
- * `openrouter.ai` externally so the ordering rules live in one place.
- *
- * The token is bumped at every accepted press and once more on unmount, so
- * only the latest press may settle state or announce: a slow first failure
- * resolving after a later success can neither resurrect its note nor speak
- * over the newer outcome, and a settlement landing after unmount is dropped
- * whole. In single-flight mode the pending ref is armed synchronously at
- * entry — before the first `await` — so no later press can even start until
- * the in-flight open settles and clears the guard in `finally`; the token
- * then only has to cover the unmount case. In token-only mode concurrent
- * presses are expected and the `finally` clears the pending ref only for
- * the press that still owns the token.
+ * Latest press wins: the token bumps per accepted press and once on unmount,
+ * so only the newest press may set state or announce. Single-flight arms the
+ * pending ref synchronously at entry, before any `await`.
  */
 export function useOpenExternal(options: UseOpenExternalOptions = {}): OpenExternalHook {
   const {
@@ -145,8 +97,7 @@ export function useOpenExternal(options: UseOpenExternalOptions = {}): OpenExter
               },
               destination
             );
-        // Superseded (a later press landed, or unmount bumped the token):
-        // drop the settlement whole — no note, no announcement.
+        // Superseded (later press or unmount): drop the settlement whole.
         if (tokenRef.current !== token) return opened;
         if (opened) {
           setFailedDest(null);
@@ -168,14 +119,7 @@ export function useOpenExternal(options: UseOpenExternalOptions = {}): OpenExter
   return { open, failedDest, pending };
 }
 
-/**
- * `useOpenExternal` with the single-flight guard forced on: used by the
- * ManagementGate (whose Create button and docs link share one visible
- * flight) and the Workspaces empty-state opener. The duplicated
- * pending-ref + settlement-token pairs those screens carried by hand are
- * this hook now, so the drop-while-pending and latest-press-wins rules
- * cannot drift between copies.
- */
+/** `useOpenExternal` with single-flight forced on (one flight per screen). */
 export function useSingleFlightExternalOpen(
   options: UseOpenExternalOptions = {}
 ): OpenExternalHook {

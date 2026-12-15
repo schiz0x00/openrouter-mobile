@@ -1,18 +1,9 @@
 /**
- * Text.
- *
- * Every string in the app goes through here, which is how the type scale stays
- * consistent and — more importantly — how a figure never jitters as it changes.
- *
- * The `tabular` flag on each type style maps to `fontVariant: ['tabular-nums']`.
- * Without it, a live-updating spend counter re-flows on every refresh as `1`
- * becomes `11` and the digits visibly shift, which is the single most common
- * tell of a cheap dashboard. Proportional digits are reserved for prose.
- *
- * A style that carries a `fontFamily` (`mono`) has it applied here too, so
- * the family lives in the token rather than as an inline override at the call
- * sites that remembered it — every other use of `variant="mono"` rendered
- * code-aligned text in a proportional font.
+ * Text. Every string goes through here so the type scale stays consistent.
+ * Styles with `tabular` figures use `fontVariant: ['tabular-nums']` so live
+ * counters do not re-flow as digits change width; proportional digits are
+ * reserved for prose. A style carrying `fontFamily` (`mono`) has it applied
+ * here, so the family lives in the token, not at call sites.
  */
 
 import React, { forwardRef } from 'react';
@@ -52,14 +43,9 @@ const TONE_COLOR: Record<TextTone, keyof ThemeColors> = {
   onAccent: 'onAccent',
 };
 
-/**
- * iOS Bold Text weight bumps. RN applies no bold trait to custom-sized text,
- * so the OS accommodation is applied here as weight bumps rather than in the
- * tokens (raw `RNText` borrowers of token metrics keep OS-independent
- * metrics). `600` steps only to `700` — where `700` itself goes to `800` —
- * so already-strong styles do not overshoot the heaviest tier and the
- * hierarchy stays strictly ordered at the top of the scale.
- */
+/** iOS Bold Text weight bumps (RN applies no bold trait to custom-sized text).
+ * Kept here, not in the tokens, so raw `RNText` borrowers keep
+ * OS-independent metrics. `600` steps only to `700`. */
 const BOLD_FONT_WEIGHT: Record<string, TextStyle['fontWeight']> = {
   '400': '600',
   '500': '700',
@@ -68,19 +54,11 @@ const BOLD_FONT_WEIGHT: Record<string, TextStyle['fontWeight']> = {
 };
 
 /**
- * The base style (metrics + family + tone colour) is fully determined by
- * (theme, variant, tone, tabular, boldText), and thousands of `Text` nodes
- * stay mounted across the five tabs — so it is built once per theme and
- * reused by reference rather than constructed fresh for every node on every
- * render (a parent
- * re-render — poll flip, search keystroke, scrub tick — used to allocate one
- * 6-field object per leaf). The array around it still allocates when a caller
- * style is present, which is unavoidable; the saving is the object construct,
- * and identical refs let RN's style diffing skip unchanged leaves. Bounded:
- * variants × tones × tabular × boldText per theme. `center` is not part of
- * the key — it stays the `StyleSheet`-registered entry below, like `tabular`/`uppercase`
- * as conditionals (keyed here only because the resolved flag is already paid
- * for, and it keeps the entry honest about everything the base was built from).
+ * The base style is fully determined by (theme, variant, tone, tabular,
+ * boldText) and thousands of `Text` nodes stay mounted across the tabs, so
+ * it is built once per theme and reused by reference — a parent re-render
+ * must not allocate one object per leaf. `center` stays a conditional
+ * StyleSheet entry below, not part of the key.
  */
 const baseStyleCache = new WeakMap<Theme, Map<string, TextStyle>>();
 
@@ -114,9 +92,8 @@ export const Text = forwardRef<RNText, AppTextProps>(function Text(
   const theme = useTheme();
   const boldText = useBoldText();
   const scale = theme.type[variant];
-  // `tabular ?? scale.tabular` already resolves the token default, so the
-  // render condition is this alone: an explicit `tabular={false}` on a
-  // tabular-by-default style (`mono`) must be able to turn figures off.
+  // `??` (not `||`) so an explicit `tabular={false}` can turn figures off on
+  // a tabular-by-default style such as `mono`.
   const useTabular = tabular ?? scale.tabular;
   // Only `mono` carries a family today; the other styles have no such key.
   const fontFamily = 'fontFamily' in scale ? scale.fontFamily : undefined;

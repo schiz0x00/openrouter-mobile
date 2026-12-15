@@ -1,32 +1,10 @@
 /**
- * `app-store/app-store-review-notes.md` is pasted into App Store Connect, so
- * its factual claims have to stay true of the built app. These tests are the
- * drift alarm for the claims most recently corrected:
- *
- *   - the attribution headers really are `ATTRIBUTION_HEADERS` in
- *     `src/lib/api/client.ts` (at whatever lines they occupy today —
- *     derived below, never hard-coded), and the connect/verify probe
- *     (`probeKey` in `src/state/credential.ts`) really does send them (with
- *     the conditional visibility header) — so the review notes, the Play
- *     listing accuracy table and the nutrition label must not claim the
- *     probe sends none, matching `privacy-policy.md` §3;
- *   - Settings → Disconnect really does reset the marketplace-visibility
- *     preference to off (it does not survive), leaving only the theme
- *     preference and the public caches — in both §4 and the §8 copy-paste
- *     block;
- *   - the iOS Keychain-reinstall-survival sentence really lives in the
- *     Security section ('Uninstalling is not a revoke' + 'The full security
- *     picture' disclosure), not in either removal control — §4 and §8 cite
- *     it there;
- *   - the shipped `assets/PrivacyInfo.xcprivacy` really does declare two
- *     collected data types (Credentials and User ID, linked, not tracking,
- *     App Functionality), making the manifest the more inclusive statement
- *     than the one-type App Privacy label, with the 2026-12-14 decision
- *     recorded in `privacy-nutrition-label.md`.
- *
- * Same Node-environment note as `privacy-nutrition-label.test.ts`: the app
- * tsconfig restricts `types` to `jest`, so the two Node globals used here
- * are declared with the narrow shapes the assertions need.
+ * Drift alarm for factual claims in `app-store-review-notes.md` (pasted
+ * into App Store Connect): attribution-header line cites and probe
+ * behaviour, what Disconnect leaves behind, Keychain-reinstall location,
+ * and the PrivacyInfo manifest vs App Privacy label. Line numbers are
+ * derived from source, never hard-coded. Node globals declared narrowly
+ * (app tsconfig restricts `types` to jest).
  */
 
 declare const __dirname: string;
@@ -48,14 +26,11 @@ const collapsed = (relative: string): string =>
 const notes = collapsed('../../app-store/app-store-review-notes.md');
 const playListing = collapsed('../../app-store/play-store-listing.md');
 const nutritionLabel = collapsed('../../app-store/privacy-nutrition-label.md');
+const rawPlay = read('../../app-store/play-store-listing.md');
 
 describe('app-store review notes — attribution headers and the probe', () => {
   it('cites ATTRIBUTION_HEADERS symbol-first at its real definition', () => {
-    // Derive the line numbers from client.ts itself (the sibling
-    // nutrition-label/Data Safety tests' `lineOf` pattern): a hard-coded
-    // "lines 62-65" stayed green when a comment above the constant moved
-    // it, leaving both documents citing dead lines. The closing line is
-    // the `});` after the last header entry.
+    // Derive line numbers from client.ts (a hard-coded cite went stale).
     const clientLines = read('../lib/api/client.ts').split('\n');
     const lineOf = (needle: string): number => {
       const found = clientLines.findIndex((line) => line.includes(needle));
@@ -97,8 +72,7 @@ describe('app-store review notes — attribution headers and the probe', () => {
       expect(doc).not.toContain('sends no attribution headers');
       expect(doc).not.toContain('send no attribution headers');
     }
-    // The probe really does send them: probeKey spreads ATTRIBUTION_HEADERS
-    // and adds the conditional visibility header, exactly as privacy-policy §3 says.
+    // Probe spreads ATTRIBUTION_HEADERS + the conditional visibility header.
     const credential = read('../state/credential.ts');
     const probeStart = credential.indexOf('async function probeKey(secret');
     expect(probeStart).toBeGreaterThanOrEqual(0);
@@ -137,11 +111,7 @@ describe('app-store review notes — what Disconnect leaves behind', () => {
 
 describe('app-store review notes — iOS reinstall survival lives in Security', () => {
   it('§4 and §8 cite the Security section, not either removal control', () => {
-    // Neither the Disconnect nor the Delete-all section/sheet carries the
-    // reinstall sentence — it exists only in the Security section's
-    // 'Uninstalling is not a revoke' fact and 'The full security picture'
-    // disclosure, so the notes must point a reviewer there explicitly
-    // rather than claiming both removal controls state it.
+    // Sentence lives only in Security, not in either removal control.
     expect(notes).not.toContain('app states in both sections that the Keychain survives reinstall');
     expect(notes).toContain(
       "Security section — the 'Uninstalling is not a revoke' fact says deleting the app doesn't reliably remove the key"
@@ -203,7 +173,6 @@ describe('app-store review notes — generation lookup wording', () => {
 });
 
 describe('play-store listing — verbatim full description', () => {
-  const rawPlay = read('../../app-store/play-store-listing.md');
   const listingBlock = rawPlay.split('## Full description')[1]!.split('```')[1]!.slice(1, -1);
 
   it('is unwrapped to one line per paragraph/bullet and its stated count is honest', () => {
@@ -233,8 +202,6 @@ describe('play-store listing — verbatim full description', () => {
 });
 
 describe('play-store listing — app name and short description counts', () => {
-  const rawPlay = read('../../app-store/play-store-listing.md');
-
   /** Fenced blocks between two `##` headings, unwrapped as transcribed. */
   const fencesIn = (section: string): string[] =>
     section
@@ -248,8 +215,7 @@ describe('play-store listing — app name and short description counts', () => {
   const shortDescriptions = fencesIn(shortSection);
 
   it('pins both App name fences at their stated counts (Play limit 30)', () => {
-    // Extracted from the fences themselves, not the prose claims: an edit
-    // past 30 was previously only rejected at Play Console transcription.
+    // Extracted from the fences themselves, not the prose claims.
     expect(appNames).toHaveLength(2);
     const [recommended, fallback] = appNames;
     expect(recommended).toBe('OpenRouter: AI Spend & Keys');

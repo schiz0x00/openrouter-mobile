@@ -1,17 +1,7 @@
 /**
- * The in-app privacy summary (`buildDataSummary(isEphemeralStorage())` in
- * Settings; the native branch is `buildDataSummary(false)`) is shown when no
- * hosted privacy policy is configured, so every sentence in it has to be
- * true of the built app — including where lab logos come from. These tests
- * pin the logo disclosure so a future edit cannot quietly restore the old
- * "requests only to openrouter.ai" claim, which was false: favicons are
- * retrieved from Google's favicon service through OpenRouter's image-proxy
- * (see `src/lib/catalog/vendorLogos.ts`).
- *
- * They also pin the platform and tier branches: on web the vault is
- * memory-only, so a Keychain/Keystore claim there would contradict the
- * StorageFacts disclosure on the same screen; and balance/activity are
- * Management-key reads, not regular-key ones.
+ * Pins for `buildDataSummary`: every sentence must be true of the built
+ * app. Covers logo hosts, platform (web vs native) and tier branches,
+ * the hosted privacy policy and terms.
  */
 
 import {
@@ -22,20 +12,22 @@ import {
   TERMS_OF_SERVICE_URL,
 } from '../legal';
 
-/**
- * This test runs in Jest's Node environment, where `fs`, `path` and
- * `__dirname` genuinely exist — but the app tsconfig restricts `types` to
- * `jest` (React Native code has no Node globals), so nothing declares them.
- * Rather than pull `@types/node` into the app typecheck for one drift-alarm
- * read of the hosted policy, the two globals actually used are declared here
- * with the narrow shapes the assertions need (the clipboard-plugin test's
- * pattern).
- */
+// Node globals used below, declared narrowly (the tsconfig restricts
+// `types` to `jest`, so `@types/node` is not pulled in for this file).
 declare const __dirname: string;
 declare function require(moduleId: string): unknown;
 
 const fs = require('fs') as { readFileSync: (path: string, encoding: string) => string };
 const nodePath = require('path') as { join: (...parts: string[]) => string };
+
+/** Extracts a `## N.` section from whitespace-normalized policy text. */
+function sectionOf(text: string, heading: string, nextHeading: string): string {
+  const start = text.indexOf(heading);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const end = text.indexOf(nextHeading, start);
+  expect(end).toBeGreaterThan(start);
+  return text.slice(start, end);
+}
 
 describe('buildDataSummary (native branch)', () => {
   const DATA_SUMMARY = buildDataSummary(false);
@@ -49,12 +41,8 @@ describe('buildDataSummary (native branch)', () => {
   });
 
   it('discloses the provider-list icon URLs fetched through the proxy', () => {
-    // Arbitrary validated public https icon URLs from OpenRouter's provider
-    // list are retained and fetched through the same image-proxy, so a
-    // gstatic-only disclosure would be inaccurate. The https-only bound and
-    // the syntactic client-side rejection of literal-IP/localhost/metadata-
-    // host targets (no DNS resolution) are part of the disclosure, not a
-    // detail to drop; the app must not claim private-network rejection.
+    // Provider-list icon URLs are proxied like favicons; the https-only
+    // bound and syntactic rejection (no DNS) are part of the disclosure.
     expect(DATA_SUMMARY).toContain(
       'public https lab/provider icon URLs from OpenRouter’s provider list'
     );
@@ -77,8 +65,7 @@ describe('buildDataSummary (native branch)', () => {
   });
 
   it('covers every on-disk store the hosted policy §4 discloses', () => {
-    // The AsyncStorage credential profile, the theme and app-visibility
-    // preferences, and the on-disk public catalog/provider-icon files.
+    // Profile, preferences, and on-disk catalog/logo files.
     expect(DATA_SUMMARY).toContain('label, type and account id are stored in this app’s storage');
     expect(DATA_SUMMARY).toContain('marketplace-visibility choices are stored alongside them');
     expect(DATA_SUMMARY).toContain('public model catalog and provider logos are cached');
@@ -94,10 +81,8 @@ describe('buildDataSummary (native branch)', () => {
   });
 
   it('discloses the stored generation content a regular key can read, with no false "only" clause', () => {
-    // Both tiers hold `generation.detail` (capabilities REGULAR/MANAGEMENT):
-    // a looked-up generation carries its stored prompt/completion when
-    // Input & Output Logging was on, so "reads only that key's usage and
-    // limits, plus the public catalog" understated the most sensitive read.
+    // Both tiers hold `generation.detail`: a looked-up generation can carry
+    // stored prompt/completion, so no false "only usage and limits" clause.
     expect(DATA_SUMMARY).toContain('including its stored prompt and completion content');
     expect(DATA_SUMMARY).toContain('Input & Output Logging on when the request ran');
     expect(DATA_SUMMARY).not.toContain('reads only that key’s usage and limits');
@@ -118,8 +103,7 @@ describe('buildDataSummary platform branches', () => {
     const native = buildDataSummary(false);
     expect(native).toContain('secure keystore (iOS Keychain / Android Keystore)');
     expect(native).not.toContain('browsing session only');
-    // The sessionStorage SHA-256 comparator is a web-only artifact; the
-    // native build never writes it, so the disclosure must not claim it.
+    // The sessionStorage comparator is web-only; native never writes it.
     expect(native).not.toContain('sessionStorage');
     expect(native).not.toContain('SHA-256');
   });
@@ -132,11 +116,8 @@ describe('buildDataSummary platform branches', () => {
     expect(web).not.toContain('Android Keystore');
     // The tier disclosure is platform-independent.
     expect(web).toContain('With a Management key it additionally reads your account balance');
-    // The profile/public-cache half is not: on web the vault refuses to
-    // persist the label, type and account id (memory mirror only, legacy
-    // stored profile swept) and the public catalog/logos are memory-only
-    // too, while theme/visibility preferences really are stored via
-    // AsyncStorage.
+    // On web the profile and public caches are memory-only; theme and
+    // visibility preferences really are stored via AsyncStorage.
     expect(web).toContain(
       'The key’s label, type and account id are kept in memory for this session only on the web'
     );
@@ -149,10 +130,7 @@ describe('buildDataSummary platform branches', () => {
     expect(web).not.toContain('label, type and account id are stored in this app’s storage');
     expect(web).not.toContain('stored alongside them');
     expect(web).not.toContain('provider logos are cached');
-    // The one credential-derived item ever written on web: a one-way
-    // SHA-256 hash of a copied key (never the key itself) in sessionStorage,
-    // kept only so the clipboard copy can be cleared after a reload, and
-    // deleted when the copy is cleared or all local data is deleted.
+    // Web-only artifact: the sessionStorage SHA-256 comparator.
     expect(web).toContain('SHA-256');
     expect(web).toContain('sessionStorage');
     expect(web).toContain('never the key itself');
@@ -160,15 +138,8 @@ describe('buildDataSummary platform branches', () => {
   });
 
   it('discloses the two cross-tab coordination keys on web, and not on native', () => {
-    // Sibling tabs learn of a wipe/disconnect through the vault tombstone
-    // and the wipe sentinel in localStorage (both web-only): the cleared
-    // tombstone holds a random nonce + timestamp, the wipe sentinel only an
-    // epoch-ms string — never the key. The two values are stated separately
-    // (mirroring the hosted policy §4), because the wipe key carries no
-    // nonce: a reviewer inspecting localStorage would find the conflated
-    // "a random nonce and timestamp" claim false of `or.credentialWipe.v1`.
-    // Without this sentence the web disclosure claimed the sessionStorage
-    // hash was the only thing written, which these two keys contradict.
+    // The two cross-tab keys hold different values (nonce+timestamp vs
+    // epoch-ms only), stated separately so neither claim is false.
     const web = buildDataSummary(true);
     expect(web).toContain(
       'Two cross-tab coordination keys may be present on web so other tabs learn of a wipe/disconnect: or.credentialCleared.v1 holds a random nonce and a timestamp, and or.credentialWipe.v1 holds an epoch-millisecond timestamp — never the key.'
@@ -180,13 +151,8 @@ describe('buildDataSummary platform branches', () => {
   });
 
   it('breaks the web storage disclosure into separate paragraphs, not one caption block', () => {
-    // Settings renders `split('\n')` lines as separate caption Texts; the
-    // web storage half was a single 687-char paragraph (~15 wrapped lines at
-    // phone width) with profile, preferences, caches and the sessionStorage
-    // hash in one breath. Each sentence is now its own paragraph (wording
-    // unchanged except the final `; it is deleted…` clause, now a sentence,
-    // and the cross-tab sentence, which now separates the two keys' values),
-    // so the panel can be skimmed by topic.
+    // Each web storage sentence is its own paragraph so the panel can be
+    // skimmed by topic; the native branch stays one paragraph.
     const web = buildDataSummary(true);
     expect(web).toContain(
       'your theme and marketplace-visibility choices are stored on this device.\nThe public model catalog and provider logos are kept in memory only on the web — no account data.\nThe only credential-derived item ever written on web is a one-way SHA-256 hash of a copied key'
@@ -194,8 +160,6 @@ describe('buildDataSummary platform branches', () => {
     expect(web).toContain(
       'past its 60-second deadline.\nIt is deleted when the copy is cleared or when all local data is deleted.'
     );
-    // No storage paragraph (the five split lines after the key paragraph,
-    // the cross-tab sentence included) is the old unbroken block any more.
     for (const paragraph of web.split('\n').slice(1, 6)) {
       expect(paragraph.length).toBeLessThan(400);
     }
@@ -216,8 +180,7 @@ describe('buildDataSummary platform branches', () => {
 
 describe('openRouterKeyUrl encoding', () => {
   it('percent-encodes route-breaking characters', () => {
-    // A `#` or `/` in the hash would silently redirect the key-detail deep
-    // link to a different route; `%` and space/unicode must encode too.
+    // Route-breaking characters must percent-encode.
     expect(openRouterKeyUrl('a#b/c%d e')).toBe('https://openrouter.ai/keys/a%23b%2Fc%25d%20e');
     expect(openRouterKeyUrl('ünïcode')).toBe(
       `https://openrouter.ai/keys/${encodeURIComponent('ünïcode')}`
@@ -235,8 +198,7 @@ describe('legalUrls (configured-domain branch)', () => {
   });
 
   it('normalises pasted schemes, trailing slashes and paths to the bare hostname', () => {
-    // The realistic developer mistake: pasting the hosted URL (scheme and
-    // all) into LEGAL_DOMAIN used to yield `https://https://…//privacy`.
+    // Pasting the hosted URL used to yield `https://https://…//privacy`.
     const expected = {
       privacy: 'https://example.com/privacy',
       terms: 'https://example.com/terms',
@@ -261,56 +223,32 @@ describe('legalUrls (configured-domain branch)', () => {
 
   it('returns empty URLs while no domain is configured', () => {
     expect(legalUrls('')).toEqual({ privacy: '', terms: '' });
-    // The shipping configuration: LEGAL_DOMAIN is unset, so Settings shows
-    // the in-app summary rather than these (empty) URLs.
     expect(PRIVACY_POLICY_URL).toBe('');
     expect(TERMS_OF_SERVICE_URL).toBe('');
   });
 });
 
-/**
- * The hosted policy (`app-store/privacy-policy.md`) makes two wire/storage
- * claims the in-app summary cannot cover, and both drift silently: the
- * conditional visibility header rides every client request (account *and*
- * public — `attempt()` in `lib/api/client.ts` attaches it before any auth
- * branch, and the connect probe sends it too), and the §6 complete wipe
- * clears the clipboard copy, the on-disk public catalog, the expo-image
- * logo disk cache and the marketplace-visibility preference, exactly as
- * the in-app delete sheet promises. Pinning the section text keeps a
- * future tidy-up from re-scoping either claim back to "account requests".
- */
+/** Pins for hosted-policy claims the in-app summary cannot cover:
+ * the visibility header on account and public requests, and the §6 wipe. */
 describe('hosted privacy policy (app-store/privacy-policy.md)', () => {
-  // Whitespace-normalized so a prose rewrap cannot break (or silently
-  // weaken) a pin: phrases are matched as sentences, not as line layouts.
+  // Whitespace-normalized so a prose rewrap cannot break a pin.
   const policy = fs
     .readFileSync(nodePath.join(__dirname, '../../../app-store/privacy-policy.md'), 'utf8')
     .replace(/\s+/g, ' ');
-  const section = (heading: string, nextHeading: string): string => {
-    const start = policy.indexOf(heading);
-    expect(start).toBeGreaterThanOrEqual(0);
-    const end = policy.indexOf(nextHeading, start);
-    expect(end).toBeGreaterThan(start);
-    return policy.slice(start, end);
-  };
+  const section = (heading: string, nextHeading: string) => sectionOf(policy, heading, nextHeading);
 
   it('describes the conditional visibility header on account and public API requests', () => {
     const section3 = section('## 3.', '## 4.');
     expect(section3).toContain('account requests and public API requests');
     expect(section3).toContain('`X-OpenRouter-App-Visibility: hidden`');
-    // The probe carries the attribution headers too; the old sentence
-    // claiming it sent neither was false of the shipped probe.
+    // The probe carries the attribution headers too.
     expect(section3).not.toContain('sends neither attribution header');
     expect(section3).toContain('The connect/verify probe sends the same two');
   });
 
   it('discloses provider-list icon URLs proxied like favicons, in step with buildDataSummary(false)', () => {
-    // The hosted policy used to claim the only other recipient was Google's
-    // favicon service, reached only with a homepage URL — while the app also
-    // sends arbitrary public https lab/provider icon URLs from OpenRouter's
-    // provider list through the same image-proxy. Pin the widened disclosure
-    // in the short version and §3/§5/§9 so the four documents (in-app
-    // summary, hosted policy, nutrition label, Data Safety) cannot drift
-    // independently again.
+    // Pin the widened disclosure (short version + §3/§5/§9) so the in-app
+    // summary, hosted policy, nutrition label and Data Safety cannot drift.
     const shortVersion = section('## The short version', '## 1.');
     const section3 = section('## 3.', '## 4.');
     const section5 = section('## 5.', '## 6.');
@@ -341,10 +279,7 @@ describe('hosted privacy policy (app-store/privacy-policy.md)', () => {
     expect(section6).toContain('public catalog files held on disk');
     expect(section6).toContain('lab-logo disk cache (expo-image)');
     expect(section6).toContain('marketplace-visibility preference');
-    // The clipboard promise is scoped to copies this app registered (in
-    // step with the Settings delete sheet and its capture-compare clear):
-    // a copy made some other way, which the app cannot identify, is not
-    // promised away — for the wipe and for Disconnect alike.
+    // Clipboard promise is scoped to copies this app registered.
     expect(section6).toContain('copies of the key on the clipboard that this app registered');
     expect(section6).toContain('where it captured one, a copy of the connected key');
     expect(section6).toContain('which this app cannot identify, may remain');
@@ -352,25 +287,12 @@ describe('hosted privacy policy (app-store/privacy-policy.md)', () => {
   });
 });
 
-/**
- * The hosted Terms (`app-store/terms-of-service.md`) must not overclaim in
- * the two places the privacy policy already qualifies: §2.4/§2.5 storage
- * (there is no secure store on web — the key is memory-only for the browsing
- * session) and §7 clipboard deletion (only copies this app registered are
- * cleared; a copy from elsewhere may remain). Whitespace-normalised like the
- * privacy-policy pins above.
- */
+/** Hosted-terms pins: §2.4/§2.5 storage scope and §7 clipboard scope. */
 describe('hosted terms of service (app-store/terms-of-service.md)', () => {
   const terms = fs
     .readFileSync(nodePath.join(__dirname, '../../../app-store/terms-of-service.md'), 'utf8')
     .replace(/\s+/g, ' ');
-  const section = (heading: string, nextHeading: string): string => {
-    const start = terms.indexOf(heading);
-    expect(start).toBeGreaterThanOrEqual(0);
-    const end = terms.indexOf(nextHeading, start);
-    expect(end).toBeGreaterThan(start);
-    return terms.slice(start, end);
-  };
+  const section = (heading: string, nextHeading: string) => sectionOf(terms, heading, nextHeading);
 
   it('scopes the secure-store claim to iOS/Android and discloses the web build in §2.4/§2.5', () => {
     const section2 = section('## 2.', '## 3.');
@@ -378,9 +300,6 @@ describe('hosted terms of service (app-store/terms-of-service.md)', () => {
       "On iOS and Android, the App stores your key in your device's secure store (iOS Keychain / Android Keystore)"
     );
     expect(section2).not.toContain('2.4 The App stores your key');
-    // Mirrors privacy-policy.md §4's web paragraph: no secure store, the app
-    // refuses to persist, memory for the browsing session only, and any
-    // script on the page could read it there.
     expect(section2).toContain('The web build is different: there is no system secure store');
     expect(section2).toContain(
       'refuses to persist your key at all and holds it in memory for that browsing session only'
@@ -403,11 +322,27 @@ describe('hosted terms of service (app-store/terms-of-service.md)', () => {
     expect(section7).toContain(
       'A copy still on your clipboard from elsewhere, which this app cannot identify, may remain — clear it from your clipboard app'
     );
-    // Disconnect restates the qualifier itself rather than inheriting "does
-    // the same" from the wipe sentence.
+    // Disconnect restates the qualifier itself.
     expect(section7).toContain(
       'clearing copies of the key on the clipboard that this app registered, including, where it captured one, a copy of the connected key (a copy from elsewhere may remain — clear it from your clipboard app)'
     );
     expect(section7).not.toContain('any copies of the key on the clipboard');
+  });
+
+  it('scopes the authenticated-request claim to account requests', () => {
+    const section3 = section('## 3.', '## 4.');
+    expect(section3).toContain(
+      "Every **account request** the App makes is a request **you** make, authenticated with **your** credential, against **OpenRouter's** servers."
+    );
+    expect(section3).not.toContain(
+      'Every request the App makes is a request **you** make, authenticated with **your** credential'
+    );
+  });
+
+  it('carves out logo requests and the unauthenticated public catalog reads, per Privacy Policy §3', () => {
+    const section3 = section('## 3.', '## 4.');
+    expect(section3).toContain(
+      'Two kinds of request carry no key: logo requests, and the public catalog reads (models, model endpoints, providers), which are made unauthenticated.'
+    );
   });
 });

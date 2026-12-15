@@ -1,13 +1,7 @@
 /**
- * Surface contracts.
- *
- * `Surface` is the primitive every card, well and sheet is built from, but
- * since the liquid-glass material was removed (Wave 1) it had no dedicated
- * suite — its level backgrounds and bordered-default logic were asserted
- * nowhere, so a broken `sunken`/`elevated` branch or an inverted border
- * default passed the whole suite while every screen quietly restyled.
- * Screen suites mock at the API boundary, not at primitives, so this is the
- * only place the level → token mapping is pinned.
+ * Surface contracts: level-to-token mapping, border defaults/overrides,
+ * elevation, level context, radius/padding. Screen suites mock above
+ * primitives, so this is the only place the mapping is pinned.
  */
 
 import { render, screen } from '@testing-library/react-native';
@@ -27,8 +21,8 @@ function flatten(node: { props: { style?: unknown } }): Record<string, unknown> 
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
 }
 
-/** The token's value in either theme, so the pin is about the mapping, not the palette. */
-function either(pick: (theme: Theme) => string): string[] {
+/** The picked value in either theme, so pins are about the mapping, not the palette. */
+function either<T>(pick: (theme: Theme) => T): T[] {
   return [pick(themes.light), pick(themes.dark)];
 }
 
@@ -107,11 +101,8 @@ describe('Surface borders', () => {
   });
 
   it('separates a bordered sunken well with borderStrong, not the plain border', async () => {
-    // Sunken vs the page ground is ~1.02:1 (dark) / ~1.07:1 (light), so the
-    // plain border hairline leaves a bordered sunken card reading as loose
-    // text; every other sunken well (States discs, BYOK wells) pairs
-    // borderStrong with its fill. Surface owns that pairing now, so a
-    // `bordered` sunken site needs no per-site override.
+    // Bordered sunken pairs `borderStrong` with its fill (near the page
+    // ground's contrast); Surface owns that pairing.
     const sunken = await surfaceStyle(
       <Surface level="sunken" bordered testID="surface">
         <RNText>Content</RNText>
@@ -142,24 +133,16 @@ describe('Surface borders', () => {
 });
 
 describe('Surface elevation', () => {
-  const eitherElevation = (pick: (theme: Theme) => number): number[] => [
-    pick(themes.light),
-    pick(themes.dark),
-  ];
-
   it('spreads the card elevation on base surfaces', async () => {
-    // Light cards are white on a near-white ground (1.02:1): without the
-    // card shadow a base surface separated by its hairline alone. Dark
-    // elevation is all zeros, so either theme's card values pin the mapping.
+    // Without the card shadow a light base card would separate by its
+    // hairline alone; dark elevation is all zeros, so either theme pins it.
     const style = await surfaceStyle(
       <Surface level="base" testID="surface">
         <RNText>Content</RNText>
       </Surface>
     );
-    expect(eitherElevation((theme) => theme.elevation.card.shadowRadius)).toContain(
-      style.shadowRadius
-    );
-    expect(eitherElevation((theme) => theme.elevation.card.elevation)).toContain(style.elevation);
+    expect(either((theme) => theme.elevation.card.shadowRadius)).toContain(style.shadowRadius);
+    expect(either((theme) => theme.elevation.card.elevation)).toContain(style.elevation);
   });
 
   it('spreads the elevated elevation on elevated surfaces', async () => {
@@ -168,12 +151,8 @@ describe('Surface elevation', () => {
         <RNText>Content</RNText>
       </Surface>
     );
-    expect(eitherElevation((theme) => theme.elevation.elevated.shadowRadius)).toContain(
-      style.shadowRadius
-    );
-    expect(eitherElevation((theme) => theme.elevation.elevated.elevation)).toContain(
-      style.elevation
-    );
+    expect(either((theme) => theme.elevation.elevated.shadowRadius)).toContain(style.shadowRadius);
+    expect(either((theme) => theme.elevation.elevated.elevation)).toContain(style.elevation);
   });
 
   it.each<SurfaceLevel>(['sunken', 'plain'])(

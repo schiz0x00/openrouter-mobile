@@ -1,11 +1,5 @@
-/**
- * The launch path: a stored profile starts the session connected, and the
- * probe's answer lands in the query cache instead of being requested twice.
- *
- * These pin the two startup behaviours the Overview's time-to-data depends on.
- * Before them, every screen waited on the keychain read *and* the `/key`
- * probe before issuing its first request, and the Overview then asked for
- * `/key` a second time.
+/** The launch path: a stored profile starts the session connected, and the probe's
+ * answer lands in the query cache instead of being requested twice.
  */
 
 import * as SecureStore from 'expo-secure-store';
@@ -13,51 +7,10 @@ import * as SecureStore from 'expo-secure-store';
 import { queryKeys } from '../../hooks/queryKeys';
 import { clearCredential, saveCredential } from '../../lib/storage/vault';
 import { setQueryClient, useCredentialStore } from '../credential';
+import { stubKeyRoute } from './credentialStub';
 
 const KEY = 'sk-or-v1-aaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb';
 const PROFILE = { label: 'sk-or-v1-aaaa…bbbb', tier: 'management' as const, userId: 'user_1' };
-
-interface Probe {
-  succeed: (body: unknown) => void;
-  rejectWith401: () => void;
-}
-
-function stubKeyRoute() {
-  const pending: Probe[] = [];
-  (globalThis as { fetch: unknown }).fetch = jest.fn(
-    () =>
-      new Promise((resolve) => {
-        pending.push({
-          succeed: (body) =>
-            resolve({
-              ok: true,
-              status: 200,
-              headers: { get: () => null },
-              body: null,
-              text: async () => JSON.stringify(body),
-              json: async () => body,
-            }),
-          rejectWith401: () =>
-            resolve({
-              ok: false,
-              status: 401,
-              headers: { get: () => null },
-              body: null,
-              text: async () => JSON.stringify({ error: { message: 'No auth' } }),
-              json: async () => ({ error: { message: 'No auth' } }),
-            }),
-        });
-      })
-  );
-  return {
-    async settle() {
-      await new Promise((r) => setTimeout(r, 0));
-    },
-    drain(): Probe[] {
-      return pending.splice(0);
-    },
-  };
-}
 
 beforeEach(async () => {
   useCredentialStore.setState({

@@ -1,15 +1,6 @@
 /**
- * `ScreenTitle` and the `Screen` chrome contracts:
- *
- *   - the title is a heading stop with an optional caption, identical at
- *     the top of every tab that adopts it;
- *   - scroll content is capped at 640pt and centred, pixel-identical at
- *     phone widths;
- *   - the web-only ghost Refresh exists only on web — native keeps its
- *     pull gesture;
- *   - the RefreshLine precedes the scroll content in tree order (the order
- *     a screen reader traverses) while `zIndex` keeps it painted above the
- *     ScrollView it now precedes.
+ * `ScreenTitle`/`Screen` contracts: heading title, 640pt centred column,
+ * web-only Refresh pill, RefreshLine first in traversal order, epoch gate.
  */
 
 import { act, fireEvent } from '@testing-library/react-native';
@@ -28,6 +19,13 @@ function flatStyleOf(node: { props: Record<string, unknown> }): Record<string, u
   return (StyleSheet.flatten(node.props.style as never) ?? {}) as Record<string, unknown>;
 }
 
+/** Props of the ScrollView's RefreshControl element, if rendered. */
+function refreshControlPropsOf(result: Awaited<ReturnType<typeof renderScreen>>) {
+  type ControlProps = { enabled?: boolean; title?: string; tintColor?: string; colors?: string[] };
+  return (
+    result.getByTestId('the-screen').props.refreshControl as { props: ControlProps } | undefined
+  )?.props;
+}
 let capturedTheme: Theme | null = null;
 
 function ThemeProbe() {
@@ -38,13 +36,7 @@ function ThemeProbe() {
   return null;
 }
 
-/**
- * The composite Pressable's props above a host element (the
- * `Display.test.tsx` precedent): RNTL's tree is host-only, and the host
- * never carries the Pressable's raw `style` callback (it arrives
- * pre-resolved at rest) or its `disabled` — both live on the composite, so
- * hover and the disabled wiring are asserted there.
- */
+/** Composite Pressable props above the host element (the style callback / disabled live there). */
 function pressablePropsOf(node: unknown): Record<string, unknown> | null {
   type Fiber = {
     type?: unknown;
@@ -170,13 +162,8 @@ describe('Screen scroll chrome', () => {
 
   it('clears the floating web tab pill before the Refresh row on web-tabs', async () => {
     setPlatformOS('web');
-    // `barClearance` is the fixed pill bar's band (BAR_TOP + BAR_HEIGHT +
-    // spacing.lg in `_layout.web.tsx`). `edgeTop` for web-tabs is only the
-    // safe-area inset, so a Refresh positioned by `edgeTop` sat *inside*
-    // the pill's band — over its last tab trigger on narrow widths —
-    // instead of below it beside the title. The row must spend the full
-    // content clearance: safe-area top (47 in this harness) + barClearance
-    // + the standard breathing step (spacing.sm, 8).
+    // The row must spend the full clearance (safe-area top + barClearance +
+    // spacing.sm), not sit inside the floating pill bar's band.
     const barClearance = 92;
     const result = await renderScreen(
       <ScreenChromeProvider chrome={{ kind: 'web-tabs', barClearance }}>
@@ -280,11 +267,8 @@ describe('Screen scroll chrome', () => {
     const button = result.getByTestId('screen-web-refresh');
     expect(pressablePropsOf(button)?.disabled).toBe(true);
     expect(button.props.accessibilityState).toEqual({ disabled: true, busy: false });
-    // The boolean form knows no duration, so the pill names the wait
-    // without inventing one — a bare "Refresh" accessible name over a
-    // disabled control, with the data age as its only suffix, never said
-    // why the pull would be refused. The visible caption stays "Refresh"
-    // (there is no honest countdown to show for a duration-less hold).
+    // The boolean form knows no duration: name the wait without inventing
+    // one; the visible caption stays "Refresh".
     expect(button.props.accessibilityLabel).toBe('Refresh unavailable, Updated 3m ago');
     expect(result.getByText('Refresh', { exact: true })).toBeTruthy();
     await fireEvent.press(button);
@@ -303,10 +287,7 @@ describe('Screen scroll chrome', () => {
         <ScreenTitle title="Overview" />
       </Screen>
     );
-    const control = (
-      result.getByTestId('the-screen').props.refreshControl as
-        { props: { enabled?: boolean } } | undefined
-    )?.props;
+    const control = refreshControlPropsOf(result);
     expect(control?.enabled).toBe(false);
   });
 
@@ -316,17 +297,12 @@ describe('Screen scroll chrome', () => {
         <ScreenTitle title="Overview" />
       </Screen>
     );
-    const control = (
-      result.getByTestId('the-screen').props.refreshControl as
-        { props: { enabled?: boolean } } | undefined
-    )?.props;
+    const control = refreshControlPropsOf(result);
     expect(control?.enabled).toBe(true);
   });
 
   it('retires refreshDisabledUntil at its deadline without a parent re-render', async () => {
-    // The deadline form exists because a caller-computed boolean stays
-    // `true` until the parent happens to re-render; Screen must hold the
-    // one wake itself and re-enable the pill when the wait ends.
+    // Screen must hold the wake itself and re-enable the pill at the deadline.
     jest.useFakeTimers();
     try {
       setPlatformOS('web');
@@ -371,12 +347,7 @@ describe('Screen scroll chrome', () => {
         <ScreenTitle title="Overview" />
       </Screen>
     );
-    const controlOf = (testID: string) =>
-      (
-        future.getByTestId(testID).props.refreshControl as
-          { props: { enabled?: boolean } } | undefined
-      )?.props;
-    expect(controlOf('the-screen')?.enabled).toBe(false);
+    expect(refreshControlPropsOf(future)?.enabled).toBe(false);
 
     const past = await renderScreen(
       <Screen
@@ -389,17 +360,11 @@ describe('Screen scroll chrome', () => {
         <ScreenTitle title="Overview" />
       </Screen>
     );
-    const pastControl = (
-      past.getByTestId('the-screen').props.refreshControl as
-        { props: { enabled?: boolean } } | undefined
-    )?.props;
-    expect(pastControl?.enabled).toBe(true);
+    expect(refreshControlPropsOf(past)?.enabled).toBe(true);
   });
 
   it('names the wait on the web pill while deadline-disabled (visible and accessible)', async () => {
-    // A disabled pill whose name is still just "Refresh, Updated …" and
-    // whose caption invites a tap it would refuse is a silent dead end:
-    // sighted users see the countdown caption, screen-reader users hear
+    // Sighted users see the countdown caption; screen-reader users hear
     // the spelled wait in the accessible name.
     setPlatformOS('web');
     const result = await renderScreen(
@@ -421,10 +386,8 @@ describe('Screen scroll chrome', () => {
   });
 
   it('keeps the named wait current at minute boundaries, then retires it at the deadline', async () => {
-    // The wake must follow the label's cadence (minute boundaries above a
-    // minute), not sleep straight to the deadline: otherwise the pill
-    // still says "3 minutes" when 2 remain, and "30 seconds" when 3 are
-    // left — and says it until an unrelated render fixes it.
+    // The wake follows the label cadence (minute boundaries, then
+    // per-second), so the named wait stays current until the deadline.
     jest.useFakeTimers();
     try {
       setPlatformOS('web');
@@ -476,10 +439,7 @@ describe('Screen scroll chrome', () => {
         <ScreenTitle title="Overview" />
       </Screen>
     );
-    const control = (
-      result.getByTestId('the-screen').props.refreshControl as
-        { props: { title?: string; enabled?: boolean } } | undefined
-    )?.props;
+    const control = refreshControlPropsOf(result);
     expect(control?.enabled).toBe(false);
     expect(control?.title).toBe('Try again in 2m');
 
@@ -494,18 +454,13 @@ describe('Screen scroll chrome', () => {
         <ScreenTitle title="Overview" />
       </Screen>
     );
-    const booleanControl = (
-      booleanOnly.getByTestId('the-screen').props.refreshControl as
-        { props: { title?: string; enabled?: boolean } } | undefined
-    )?.props;
+    const booleanControl = refreshControlPropsOf(booleanOnly);
     expect(booleanControl?.enabled).toBe(false);
     expect(booleanControl?.title).toBe('Refresh unavailable');
   });
 
   it('colours the pull spinner textTertiary on Android too, never the accent', async () => {
-    // `colors` is Android-only while `tintColor` is iOS-only: pinning only
-    // `tintColor` left the Android spinner brand-bright accent, against the
-    // §6.9 rule the comment above the control states.
+    // `colors` is Android-only, `tintColor` iOS-only: pin both to textTertiary.
     capturedTheme = null;
     const result = await renderScreen(
       <>
@@ -520,10 +475,7 @@ describe('Screen scroll chrome', () => {
         </Screen>
       </>
     );
-    const control = (
-      result.getByTestId('the-screen').props.refreshControl as
-        { props: { tintColor?: string; colors?: string[] } } | undefined
-    )?.props;
+    const control = refreshControlPropsOf(result);
     const theme = () => capturedTheme;
     expect(control?.tintColor).toBe(theme()?.colors.textTertiary);
     expect(control?.colors).toEqual([theme()?.colors.textTertiary]);
@@ -536,10 +488,8 @@ describe('Screen scroll chrome', () => {
   }
 
   it('publishes the deadline-retired disabled state to scroll={false} descendants', async () => {
-    // A list-owning screen renders its own RefreshControl inside Screen;
-    // the hook is how that control learns the wait is still running — and,
-    // critically, that it has retired at the deadline via Screen's own
-    // wake, with no parent re-render to recompute a local boolean.
+    // The hook must report disabled while held and enabled after the
+    // deadline — via Screen's own wake, with no parent re-render.
     jest.useFakeTimers();
     try {
       const result = await renderScreen(
@@ -616,10 +566,8 @@ describe('Screen scroll chrome', () => {
   });
 
   it('ScreenRefreshControl gates and names the wait as a Screen descendant', async () => {
-    // The shared descendant wrapper the list-owning screens adopt: it
-    // reads the wait *inside* Screen (its parent cannot), disables the
-    // native control while held, and titles the pull with the wait
-    // instead of the data age; enabled, it shows the age and is enabled.
+    // The shared descendant wrapper: reads the wait inside Screen, disables
+    // the control while held, and names the wait instead of the data age.
     const propsOfControl = (result: Awaited<ReturnType<typeof renderScreen>>) => {
       type FiberLike = {
         type?: unknown;
@@ -670,10 +618,8 @@ describe('Screen scroll chrome', () => {
     expect(propsOfControl(free)?.title).toBe('Updated 3m ago');
   });
 
-  // react-native-web supplies `hovered` to the style callback at runtime;
-  // the host element's style arrives pre-resolved at rest, so drive the
-  // composite Pressable's own callback directly (the `Display.test`
-  // precedent). Hover takes the pressed wash and a stronger border.
+  // react-native-web supplies `hovered` at runtime; drive the composite
+  // Pressable's style callback directly (the Display.test precedent).
   async function flatPillStyleFor(
     flags: { refreshing: boolean; refreshDisabled?: boolean },
     state: { pressed: boolean; hovered?: boolean; focused?: boolean }
@@ -763,9 +709,8 @@ describe('Screen RefreshLine order', () => {
     expect(line.props.accessibilityRole).toBe('progressbar');
     expect(line.props.accessibilityLabel).toBe('Refreshing');
 
-    // Tree order is traversal order: with the line after the ScrollView a
-    // screen reader heard every line of content first and "Refreshing" only
-    // after the last element, though the rule is pinned to the top edge.
+    // Tree order is traversal order: the line must come before the scroller
+    // and its heading, even though it paints above the scroller.
     const order = instancesInOrder(result.root);
     const scroller = result.getByTestId('the-screen');
     const heading = result.getByRole('header');
@@ -775,12 +720,8 @@ describe('Screen RefreshLine order', () => {
   });
 
   it('paints above the ScrollView ground where its top overlaps it', async () => {
-    // iOS native tabs: the screen adds no top padding (the host scrolls
-    // content under the status bar), so the line's top is the full status-bar
-    // inset (47 in this harness) and the line overlaps the ScrollView's
-    // bounds. As the earlier sibling it would be buried under the
-    // ScrollView's opaque ground without the elevation `zIndex` gives it
-    // (Android elevation, CSS z-index on web) — later siblings paint on top.
+    // iOS native tabs: no top padding, so the line's top is the status-bar
+    // inset and it overlaps the ScrollView — `zIndex` keeps it painted above.
     setPlatformOS('ios');
     const result = await renderScreen(
       <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
@@ -805,9 +746,7 @@ describe('Screen RefreshLine order', () => {
   });
 
   it('sits below the opaque status-bar band on Android native tabs, not under the clock', async () => {
-    // Regression: the line's top was `edgeTop - opaqueTop`, which is 0 on
-    // Android native tabs (both are the status-bar inset) — the accent
-    // rule crossed the clock/icons. It must sit at the band's bottom edge.
+    // The line sits below the opaque band (its bottom edge), not under the clock.
     setPlatformOS('android');
     const result = await renderScreen(
       <ScreenChromeProvider chrome={{ kind: 'native-tabs' }}>
@@ -822,9 +761,8 @@ describe('Screen RefreshLine order', () => {
   });
 
   it('renders the refresh line in the scroll={false} branch, before its content', async () => {
-    // List-owning screens (Members/Models/Keys/…) pass `refreshing` with
-    // `scroll={false}`; without the line they had no progressbar stop and
-    // no busy styling at all while their lists refreshed underneath.
+    // List-owning screens (scroll={false}) still need the progressbar stop
+    // and busy styling while their lists refresh underneath.
     const result = await renderScreen(
       <Screen scroll={false} onRefresh={() => {}} refreshing refreshTitle={undefined}>
         <ScreenTitle title="Overview" />
@@ -861,15 +799,9 @@ describe('Screen RefreshLine order', () => {
 
 describe('Screen blurred-tab epoch gate', () => {
   it('holds a blurred tab on an ordinary update, then releases it on a credential-epoch change', async () => {
-    // The gate's contract, with the epoch bypass: while blurred the held
-    // element tree wins (theme-only freeze), but a wipe/disconnect bumps
-    // the credential epoch and must release pre-wipe account data held in
-    // blurred tabs — the wipe deliberately does not navigate away. After
-    // that single release the freeze must RE-ENGAGE: `epochAtFocus` advances
-    // in an effect after the release commit, so later same-epoch blurred
-    // updates are held again until focus (the bypass previously left
-    // `focused={true}` on the gate forever, and the next theme flip
-    // repainted the blurred tree immediately).
+    // While blurred the held tree wins, but a credential-epoch change must
+    // release it once (stale account data must not outlive a wipe), then the
+    // freeze re-engages for later same-epoch updates until focus.
     const router = jest.requireMock('expo-router') as { useIsFocused: () => boolean };
     const originalUseIsFocused = router.useIsFocused;
     let focusedNow = false;
@@ -931,11 +863,8 @@ describe('Screen blurred-tab epoch gate', () => {
   });
 });
 
-// Type pin (checked by `pnpm typecheck`, not Jest): wiring `onRefresh`
-// without an explicit `refreshTitle` must not compile — that omission is
-// what left most screens with a silently blank §6.9 refresh title. If the
-// discriminated union is ever loosened, the unused `@ts-expect-error`
-// becomes a typecheck error.
+// Type pin (typecheck, not Jest): omitting `refreshTitle` with `onRefresh`
+// must not compile; if the union loosens, `@ts-expect-error` becomes an error.
 const screenWithoutRefreshTitle = (
   // @ts-expect-error refreshTitle is required whenever onRefresh is wired
   <Screen onRefresh={() => {}}>

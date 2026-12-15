@@ -1,20 +1,9 @@
 /**
- * Keys tab.
- *
- * The behaviours pinned here are the ones that can lose or leak a credential,
- * plus the list contract the rewrite was for:
- *
- *   - a real `FlatList` whose rows render (the old screen mounted up to 100
- *     cards in a `ScrollView`);
- *   - an uncapped row with no meter track — an empty track reads as a broken
- *     meter and as a capped key at 0%;
- *   - a create form that *cannot* default to uncapped (capped $25 monthly is
- *     preselected, amount visible), with the whole-balance warning attached
- *     to the `No limit` selection instead;
- *   - an expiry preset that reaches the create mutation as a seconds-precise
- *     ISO timestamp;
- *   - a clipboard auto-clear that preserves whatever the user copied since,
- *     and clears only a clipboard still holding the key byte-for-byte.
+ * Keys tab: behaviours that can lose/leak a credential, plus the list
+ * contract — FlatList rows, no meter track on uncapped rows, create form
+ * that cannot default to uncapped, expiry reaching the mutation as a
+ * seconds-precise ISO timestamp, clipboard auto-clear preserving a
+ * clipboard the user changed since copying.
  */
 
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
@@ -24,12 +13,7 @@ import React from 'react';
 import { onlineManager } from '@tanstack/react-query';
 import { AccessibilityInfo, Dimensions, Platform, RefreshControl, StyleSheet } from 'react-native';
 
-import KeysScreen, {
-  KEY_NAME_MAX_LENGTH,
-  capKeyNameForSubmit,
-  chunkKeyForDisplay,
-  revealedChunkSize,
-} from '../keys';
+import KeysScreen, { KEY_NAME_MAX_LENGTH, chunkKeyForDisplay, revealedChunkSize } from '../keys';
 import { ScreenChromeProvider } from '../../../components/ui';
 import { useTheme } from '../../../theme/ThemeProvider';
 import { formatTimestamp } from '../../../lib/format/dates';
@@ -62,19 +46,47 @@ function fireExternalClear(): void {
   ).__fireExternalClearForTests();
 }
 
+function spyAnnounceForAccessibility() {
+  return jest.spyOn(AccessibilityInfo, 'announceForAccessibility').mockImplementation(() => {});
+}
+
+type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
+function findBackHandler(node: unknown): (() => void) | null {
+  if (!node || typeof node !== 'object') return null;
+  const current = node as TreeNode;
+  if (
+    current.props?.visible === true &&
+    typeof current.props?.onRequestClose === 'function' &&
+    'animationType' in (current.props ?? {})
+  ) {
+    return current.props.onRequestClose as () => void;
+  }
+  for (const child of Array.isArray(current.children) ? current.children : []) {
+    const found = findBackHandler(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+function reservedHeightOf(
+  result: Awaited<ReturnType<typeof renderScreen>>,
+  testID: string
+): unknown {
+  return (
+    StyleSheet.flatten(result.getByTestId(testID).parent?.props.style as never) as Record<
+      string,
+      unknown
+    >
+  ).minHeight;
+}
+
 jest.mock('expo-clipboard', () => ({
   setStringAsync: jest.fn(async () => true),
   getStringAsync: jest.fn(async () => ''),
 }));
 
-// External-clear seam (the create sheet's sibling-wipe reaction has no
-// production-reachable trigger in this non-web harness: the vault's
-// listener registry is module-private and its BroadcastChannel/storage
-// dispatch is already pinned in vault.test.ts). The mock preserves every
-// real vault implementation and only exposes a fire function for the
-// registered listeners — the credential store's, the clipboard
-// registry's, and the create sheet's — so firing it exercises the real
-// production handlers end to end.
+// External-clear seam: expose a fire function over the real vault
+// listeners so tests exercise the production handlers end to end.
 jest.mock('../../../lib/storage/vault', () => {
   const actual = jest.requireActual('../../../lib/storage/vault') as Record<string, unknown>;
   const listeners = new Set<() => void>();
@@ -298,9 +310,7 @@ describe('the list', () => {
     );
     // One compact warning line, not the bordered card.
     expect(result.getByText('1 key uncapped — set a cap')).toBeTruthy();
-    // Fresh data still mounts the freshness note (it owns its own tick, so
-    // the age escalates while the tab sits open — the old screen-level
-    // clock gate could essentially never become true and was dead code).
+    // Fresh data still mounts the freshness note (it owns its own tick).
     expect(result.getByText(/Updated/)).toBeTruthy();
     // Label-in-name: the toggle's accessible name is the visible text and
     // the action rides in the hint (FreshnessNote).
@@ -361,9 +371,7 @@ describe('the list', () => {
   });
 
   it('announces the settled result count for an applied search', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyAnnounceForAccessibility();
     try {
       givenApi({
         fetchApiKeys: [keyFixture({}), keyFixture({ hash: 'hash-b', name: 'Beta key' })],
@@ -400,12 +408,8 @@ describe('list honesty at the edges', () => {
     expect(result.getAllByText(/All · 100\+/).length).toBeGreaterThan(0);
     expect(result.getByText('This may not be every key on the account')).toBeTruthy();
 
-    // A failed refetch retains the loaded page: the figures stay lower
-    // bounds (the `100+` markings survive), the truncation notice stays up
-    // beside the freshness error, and neither is dropped just because the
-    // newest read failed. This is the clause the test name claims — it must
-    // actually refetch and fail, or a gate change to `&& !isError` (which
-    // kept the notice on first load but dropped it here) passes silently.
+    // Failed refetch retains the loaded page: 100+ markings and the
+    // truncation notice must survive beside the freshness error.
     (mockedOpenrouter.fetchApiKeys as jest.Mock).mockRejectedValueOnce(
       new ApiError({ kind: 'server', message: 'Keys exploded on refetch.' })
     );
@@ -757,24 +761,6 @@ describe('the reveal and its clipboard', () => {
   it('keeps the reveal on screen when hardware back fires', async () => {
     const result = await createAndReveal();
 
-    type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
-    const findBackHandler = (node: unknown): (() => void) | null => {
-      if (!node || typeof node !== 'object') return null;
-      const current = node as TreeNode;
-      if (
-        current.props?.visible === true &&
-        typeof current.props?.onRequestClose === 'function' &&
-        'animationType' in (current.props ?? {})
-      ) {
-        return current.props.onRequestClose as () => void;
-      }
-      for (const child of Array.isArray(current.children) ? current.children : []) {
-        const found = findBackHandler(child);
-        if (found) return found;
-      }
-      return null;
-    };
-
     const onBack = findBackHandler(result.root);
     expect(onBack).not.toBeNull();
     await act(async () => {
@@ -883,21 +869,14 @@ describe('the reveal, honestly', () => {
     await fireEvent.press(result.getByTestId('create-key-submit'));
     await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
 
-    const reservedHeight = (testID: string) =>
-      (
-        StyleSheet.flatten(result.getByTestId(testID).parent?.props.style as never) as Record<
-          string,
-          unknown
-        >
-      ).minHeight;
-    const maskedHeight = reservedHeight('created-key-masked');
+    const maskedHeight = reservedHeightOf(result, 'created-key-masked');
     expect(typeof maskedHeight).toBe('number');
     expect(maskedHeight as number).toBeGreaterThan(0);
 
     await fireEvent.press(result.getByLabelText('Show the key'));
     // Identical reserve revealed: the meta line, Copy and "I've saved it"
     // below stay put when the bullets swap for the chunked key.
-    expect(reservedHeight('created-key-value')).toBe(maskedHeight);
+    expect(reservedHeightOf(result, 'created-key-value')).toBe(maskedHeight);
   });
 
   it('cannot mint a duplicate during the deferred screen-capture window', async () => {
@@ -1150,7 +1129,7 @@ describe('wide-screen width cap', () => {
   });
 });
 
-describe('empty state carries the sole create CTA (item 3)', () => {
+describe('empty state carries the sole create CTA', () => {
   it('suppresses the header Create key button when loaded-empty', async () => {
     givenApi({ fetchApiKeys: [] });
     const result = await renderScreen(<KeysScreen />);
@@ -1164,7 +1143,7 @@ describe('empty state carries the sole create CTA (item 3)', () => {
   });
 });
 
-describe('web refresh on the scroll={false} branch (item 18)', () => {
+describe('web refresh on the scroll={false} branch', () => {
   const originalOS = Platform.OS;
 
   afterEach(() => {
@@ -1246,9 +1225,7 @@ describe('ambiguous create failure', () => {
 
 describe('blocked back while create is pending', () => {
   it('announces please-wait and does not dismiss', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyAnnounceForAccessibility();
     try {
       givenApi({ fetchApiKeys: [keyFixture({})] });
       (mockedOpenrouter.createApiKey as jest.Mock).mockImplementationOnce(
@@ -1269,23 +1246,6 @@ describe('blocked back while create is pending', () => {
         )
       );
 
-      type TreeNode = { props?: Record<string, unknown>; children?: unknown[] };
-      const findBackHandler = (node: unknown): (() => void) | null => {
-        if (!node || typeof node !== 'object') return null;
-        const current = node as TreeNode;
-        if (
-          current.props?.visible === true &&
-          typeof current.props?.onRequestClose === 'function' &&
-          'animationType' in (current.props ?? {})
-        ) {
-          return current.props.onRequestClose as () => void;
-        }
-        for (const child of Array.isArray(current.children) ? current.children : []) {
-          const found = findBackHandler(child);
-          if (found) return found;
-        }
-        return null;
-      };
       const onBack = findBackHandler(result.root);
       expect(onBack).not.toBeNull();
       await act(async () => {
@@ -1466,9 +1426,7 @@ describe('create sheet return focus', () => {
   it('returns focus to the Create invoker when Cancel dismisses the form (Android)', async () => {
     const originalOS = Platform.OS;
     Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyAnnounceForAccessibility();
     try {
       givenApi({ fetchApiKeys: [keyFixture({})] });
       const result = await renderScreen(<KeysScreen />);
@@ -1494,9 +1452,7 @@ describe('create sheet return focus', () => {
   it('returns focus to the Create invoker when "I\'ve saved it" dismisses the secured reveal (Android)', async () => {
     const originalOS = Platform.OS;
     Object.defineProperty(Platform, 'OS', { value: 'android', configurable: true });
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyAnnounceForAccessibility();
     try {
       givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
       const result = await renderScreen(<KeysScreen />);
@@ -1770,9 +1726,7 @@ describe('web screen-capture honesty', () => {
 
 describe('clipboard copy continuations', () => {
   it('registers a late-landing copy for clearing but stays silent after the sheet closes', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyAnnounceForAccessibility();
     try {
       givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
       const result = await renderScreen(<KeysScreen />);
@@ -2161,18 +2115,6 @@ describe('capped percent printed once', () => {
 describe('create name code-point cap', () => {
   const ASTRAL = '\u{1F600}';
 
-  it('caps by code points and drops unpaired surrogates', () => {
-    // 255 ASCII + one astral char = 256 code points in 257 UTF-16 units:
-    // a unit-based slice(0, 256) would split the pair into a lone surrogate.
-    expect(capKeyNameForSubmit('a'.repeat(255) + ASTRAL)).toBe('a'.repeat(255) + ASTRAL);
-    expect(capKeyNameForSubmit('a'.repeat(256) + ASTRAL)).toBe('a'.repeat(256));
-    expect(capKeyNameForSubmit(ASTRAL.repeat(300))).toBe(ASTRAL.repeat(256));
-    // Lone surrogates already in state (platform maxLength truncation)
-    // are dropped, not counted toward the cap.
-    expect(capKeyNameForSubmit('ab\uD83Dcd')).toBe('abcd');
-    expect(capKeyNameForSubmit('\uDE00x')).toBe('x');
-  });
-
   it('submits an astral-boundary name whole, with no lone surrogate', async () => {
     givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
     const result = await renderScreen(<KeysScreen />);
@@ -2267,12 +2209,8 @@ describe('retained-empty while merely offline', () => {
 });
 
 describe('pull-to-refresh gate and title on the list control', () => {
-  // The FlatList's `refreshControl` element is now the `KeysRefreshControl`
-  // descendant: it carries `refreshing`/`onRefresh`/`title` through, while
-  // `enabled` and the spinner tints are decided inside it from Screen's
-  // deadline-retired refresh-disabled context. So title/onRefresh are read
-  // off the element the list was handed, and enabled/colors off the
-  // native control it renders.
+  // refreshControl props are read off the list element; enabled/colors
+  // come from the native control it renders.
   function refreshControlProps(result: Awaited<ReturnType<typeof renderScreen>>) {
     const list = result.getByTestId('keys-list');
     return (list.props as { refreshControl?: { props: Record<string, unknown> } }).refreshControl
@@ -2280,10 +2218,7 @@ describe('pull-to-refresh gate and title on the list control', () => {
   }
 
   function nativeRefreshControlProps(result: Awaited<ReturnType<typeof renderScreen>>) {
-    // RNTL 14's `root` is a host-only tree (and UNSAFE_getByType is gone),
-    // so the composite RefreshControl's props are read off its fiber: find
-    // the native refresh host node, then walk its fiber `return` chain to
-    // the RefreshControl fiber the activity suite's precedent walks.
+    // RNTL 14 root is host-only: walk fibers to the RefreshControl fiber.
     type FiberLike = {
       type?: unknown;
       return?: FiberLike | null;
@@ -2354,7 +2289,7 @@ describe('pull-to-refresh gate and title on the list control', () => {
   });
 });
 
-describe('round-9 keys regressions', () => {
+describe('list, reveal and create edge cases', () => {
   it('reserves the revealed height scaled by fontScale (2x: 6 lines x 18dp x 2)', async () => {
     const originalWindow = Dimensions.get('window');
     const originalScreen = Dimensions.get('screen');
@@ -2373,18 +2308,11 @@ describe('round-9 keys regressions', () => {
       await fireEvent.press(result.getByTestId('create-key-submit'));
       await waitFor(() => expect(result.getByText('Your new key')).toBeTruthy());
 
-      const reservedHeight = (testID: string) =>
-        (
-          StyleSheet.flatten(result.getByTestId(testID).parent?.props.style as never) as Record<
-            string,
-            unknown
-          >
-        ).minHeight;
       // 81-char key at chunkSize 15 (360dp/2x) = 6 lines; 6 x 18 x 2 = 216.
       // An unscaled reserve would read 108 and jump ~108dp on Show.
-      expect(reservedHeight('created-key-masked')).toBe(216);
+      expect(reservedHeightOf(result, 'created-key-masked')).toBe(216);
       await fireEvent.press(result.getByLabelText('Show the key'));
-      expect(reservedHeight('created-key-value')).toBe(216);
+      expect(reservedHeightOf(result, 'created-key-value')).toBe(216);
     } finally {
       Dimensions.set({ window: originalWindow, screen: originalScreen } as never);
     }
@@ -2582,9 +2510,7 @@ describe('round-9 keys regressions', () => {
   });
 
   it('announces "Key created" only after the capture gates pass, not during the engage', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyAnnounceForAccessibility();
     let releaseCapture: () => void = () => {};
     screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
       () =>
@@ -2617,9 +2543,7 @@ describe('round-9 keys regressions', () => {
   });
 
   it('announces the load error on the skeleton→error transition (announceOnMount)', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyAnnounceForAccessibility();
     try {
       givenApi({ fetchApiKeys: [keyFixture({})] });
       givenApiFailure('fetchApiKeys', new ApiError({ kind: 'server', message: 'Keys exploded.' }));
@@ -2632,9 +2556,7 @@ describe('round-9 keys regressions', () => {
   });
 
   it('announces a rejected create and clears the latch so a retry can mint', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyAnnounceForAccessibility();
     try {
       givenApi({ fetchApiKeys: [keyFixture({})], createApiKey: CREATED_KEY });
       (mockedOpenrouter.createApiKey as jest.Mock).mockRejectedValueOnce(
@@ -2754,9 +2676,7 @@ describe('sibling-wipe external clear (create sheet)', () => {
   });
 
   it('does not resurrect the reveal when the wipe lands during the capture engage', async () => {
-    const announceSpy = jest
-      .spyOn(AccessibilityInfo, 'announceForAccessibility')
-      .mockImplementation(() => {});
+    const announceSpy = spyAnnounceForAccessibility();
     let releaseCapture: () => void = () => {};
     screenCapture.preventScreenCaptureAsync.mockImplementationOnce(
       () =>

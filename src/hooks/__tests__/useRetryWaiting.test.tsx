@@ -1,18 +1,4 @@
-/**
- * The `{ waiting, remainingMs }` contract every Retry-After consumer spells
- * into its disabled hint.
- *
- * Connect's button explains a server-imposed wait ("Try again in …") from
- * `remainingMs`; the Settings consumers (account-card Re-verify, the
- * data-&-privacy Refresh button) must be able to do the same instead of
- * leaving a screen-reader user on a dimmed button with a static hint that
- * never mentions the wait. That spelling lives in those screens (pinned by
- * their suites); this suite pins the hook underneath them: a live wait
- * reports a positive, ticking `remainingMs`, an elapsed or absent wait
- * reports exactly zero (so the template is only ever reached while
- * `waiting`), and regaining focus snaps to the real deadline instead of
- * resurrecting the stale pre-blur remainder.
- */
+/** Pins the `{ waiting, remainingMs }` contract Retry-After hints are spelled from. */
 
 import { act, renderHook } from '@testing-library/react-native';
 
@@ -20,9 +6,7 @@ import { ApiError } from '../../lib/api/errors';
 import { formatWaitDuration } from '../../lib/format/dates';
 import { useRetryWaiting } from '../useRetryWaiting';
 
-// Focus/activity are mocked behind mutable flags (the
-// `appVisibility.test.ts` pattern): the hook's ticking and snap behaviour
-// are gated on both, and these tests flip them directly.
+// Focus/activity behind mutable flags so tests can flip them directly.
 let mockTabFocused = true;
 let mockAppActive = true;
 jest.mock('../useTabWarm', () => ({
@@ -77,8 +61,7 @@ describe('useRetryWaiting', () => {
     expect(result.current.waiting).toBe(true);
     expect(result.current.remainingMs).toBeGreaterThan(89_000);
     expect(result.current.remainingMs).toBeLessThanOrEqual(90_000);
-    // The exact template the Settings/Connect hints use, fed only by this
-    // pair: while `waiting` is true the spelled wait is never empty or "0".
+    // While `waiting` is true the spelled wait is never empty or "0".
     expect(`Try again in ${formatWaitDuration(result.current.remainingMs)}`).toMatch(
       /^Try again in \S/
     );
@@ -116,8 +99,7 @@ describe('useRetryWaiting', () => {
     const seededRemainingMs = result.current.remainingMs;
     expect(seededRemainingMs).toBeGreaterThan(59_000);
 
-    // No timer runs while blurred: 20s pass and the remainder is stale,
-    // not silently decremented.
+    // No timer runs while blurred: 20s pass and the remainder stays stale.
     await act(async () => {
       await jest.advanceTimersByTimeAsync(20_000);
     });
@@ -126,12 +108,8 @@ describe('useRetryWaiting', () => {
     });
     expect(result.current.remainingMs).toBe(seededRemainingMs);
 
-    // Refocus snaps recomputed-from-the-deadline in the same render,
-    // instead of waiting for the next scheduled wake (up to another
-    // minute away at minute cadence) — a hint spelled from the stale
-    // value would overstate the wait by the whole blur. The 0ms advance
-    // only flushes the render-phase latch update; no timer fires and the
-    // fake clock does not move, so landing on ~40s here cannot be a tick.
+    // Refocus snaps to the deadline in the same render; the 0ms advance
+    // only flushes the render, so landing on ~40s cannot be a tick.
     mockTabFocused = true;
     await act(async () => {
       rerender({});

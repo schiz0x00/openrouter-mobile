@@ -1,14 +1,5 @@
-/**
- * Pins for `ApiError` defaults and the 403 classification in `errors.ts`.
- *
- * The case that matters: a generic 403 must carry no remedy. The default it
- * used to carry was generation-specific copy ("OpenRouter returns a request
- * to the key that made it"), and because `ErrorState` renders `error.remedy`
- * on every screen, that sentence leaked onto the keys list, workspace
- * budgets and BYOK mutations — screens with no request to return. The
- * generation screen writes its own forbidden copy, so the default remedy
- * only ever appeared where it was wrong.
- */
+/** Pins for `ApiError` defaults and the 403 classification: a generic
+ * 403 must carry no remedy. */
 
 import { CREDITS_URL, KEYS_URL, MANAGEMENT_KEYS_URL } from '../capabilities';
 import {
@@ -68,24 +59,14 @@ describe('generic 403 (kind `forbidden`)', () => {
 
 describe('401 from a presented key', () => {
   it('says the key was not accepted — never "missing", never "the stored key"', () => {
-    // A 401 from `errorFromResponse` means a key *was* presented and rejected
-    // (a typo'd paste, an invalid stored key, a connect-probe candidate not
-    // yet saved). "Missing" is false, and "the stored key" is false on the
-    // probe path, so both variants — cookie wording included — read the same.
+    // A presented-key 401 was rejected, never "missing": say so plainly.
     for (const serverMessage of ['Unauthorized', 'Cookie session rejected']) {
       const error = errorFromResponse(401, { error: { code: 401, message: serverMessage } });
       expect(error.kind).toBe('unauthorized');
       expect(error.message).toBe('OpenRouter did not accept this key.');
-      // Tier-blind by default: the classifier does not know which page the
-      // rejected key belongs on, so the remedy names both pages and carries
-      // no link — a tappable inference-keys link under a revoked Management
-      // key silently downgraded its reader out of Management capabilities.
+      // Tier-blind: both pages named, no link (two destinations, one row).
       expect(error.remedy).toBe(UNAUTHORIZED_REMEDY_BOTH_PAGES);
-      // Both full verified paths, not the bare domain: the tier-blind copy
-      // is exactly what a Connect user with a rejected paste sees, and
-      // naming only openrouter.ai sent them homepage-hunting through
-      // Settings. No link row (remedyUrl null) because two destinations
-      // cannot share one.
+      // Both full paths, not the bare domain — a Connect user sees this copy.
       expect(error.remedy).toContain('openrouter.ai/settings/keys');
       expect(error.remedy).toContain('openrouter.ai/settings/management-keys');
       expect(error.remedy).not.toContain('at openrouter.ai —');
@@ -126,10 +107,7 @@ describe('401 from a presented key', () => {
   });
 
   it('passes an unauthenticated 401 through unchanged — no key to re-tier', () => {
-    // A transport that provably sent no credential (client `attempt()` with
-    // no stored key) already carries its own remedy; stamping a tier remedy
-    // would pair 'No key is connected.' with contradictory 'create a new
-    // key at …/management-keys' advice.
+    // No credential sent: a tier remedy would contradict the neutral copy.
     const error = new ApiError({
       kind: 'unauthorized',
       message: 'No key is connected.',
@@ -191,10 +169,7 @@ describe('401/403 from a request that carried no credential', () => {
   });
 
   it('answers a key-less 403 that mentions a Management key with neutral copy', () => {
-    // The management-hint test must not run ahead of the unauthenticated
-    // guard: no credential was sent, so "create a Management key" copy —
-    // with its kind-default tappable link — prescribes a credential that
-    // cannot fix a public route, for a possibly disconnected user.
+    // Retryable, so the button says it; the remedy adds nothing.
     const error = errorFromResponse(
       403,
       { error: { code: 403, message: 'Only management keys can perform this action' } },
@@ -278,19 +253,14 @@ describe('timeout/server carry no remedy duplicating the retry button', () => {
 
 describe('unknown errors', () => {
   it('carries no remedy — the retry button already says "Try again"', () => {
-    // `unknown` is retryable, so `ErrorState` renders a filled "Try again"
-    // button; a literal "Try again." remedy line directly above it printed
-    // the same sentence twice (the secure-store-unavailable stacking was
-    // the same defect via the message). Headline-only, like forbidden.
+    // Retryable, so a "Try again." remedy above the button would repeat it.
     const error = new ApiError({ kind: 'unknown', message: 'This could not be loaded.' });
     expect(error.remedy).toBeUndefined();
     expect(error.retryable).toBe(true);
   });
 
   it('honours remedy: null as explicit suppression of the kind default', () => {
-    // The `remedyUrl: null` pattern applied to the text: without it a
-    // `server` error could never render remedy-free — `??` resurrected
-    // its kind-default remedy.
+    // `remedy: null` suppresses the kind default; `??` would resurrect it.
     const error = new ApiError({
       kind: 'server',
       message: 'OpenRouter returned a server error.',
@@ -341,9 +311,7 @@ describe('400 carrying insufficient-credits server text', () => {
     expect(error.kind).toBe('bad_request');
     expect(error.message).toBe('Your OpenRouter account is out of credits.');
     expect(error.remedy).toBe('Add credits at openrouter.ai/settings/credits.');
-    // Kind `bad_request` is not one of `remedyLinkFor`'s link-deriving
-    // kinds, so the link only renders when the string URL rides along —
-    // without it the credits page was dead prose the user had to transcribe.
+    // `bad_request` derives no link: the string URL must ride along.
     expect(error.remedyUrl).toBe(CREDITS_URL);
     expect(error.retryable).toBe(false);
   });
@@ -450,10 +418,7 @@ describe('Retry-After carried on the error', () => {
     expect(retryAfterWaitRemedy(1_000)).toBe('Wait 1 second before trying again.');
     expect(retryAfterWaitRemedy(1_500)).toBe('Wait 2 seconds before trying again.');
     expect(retryAfterWaitRemedy(59_000)).toBe('Wait 59 seconds before trying again.');
-    // A fractional just-under-a-minute wait (59_001–59_999ms: an HTTP-date
-    // Retry-After delta is a whole-second target minus a fractional now)
-    // ceils to 60 seconds, so the minute dialect takes over there too —
-    // "60 seconds" beside a spoken "1 minute" was two dialects for one wait.
+    // Just-under-a-minute ceils to 60s, so the minute dialect takes over.
     expect(formatRetryAfterDuration(59_001)).toBe('1m');
     expect(formatRetryAfterDuration(59_500)).toBe('1m');
     expect(formatRetryAfterDuration(59_999)).toBe('1m');
@@ -479,9 +444,7 @@ describe('envelope code validation (non-2xx path)', () => {
   });
 
   it('drops every other wire code instead of casting it into ApiError.code', () => {
-    // An object/array/boolean/NaN/Infinity/empty-string `code` is not a
-    // `number | string`: smuggling it through lied about classification
-    // downstream exactly as the 2xx-envelope path in `client.ts` once did.
+    // Non-number/string codes must never be cast into `ApiError.code`.
     for (const code of [{}, [], true, null, Number.NaN, Infinity, ''] as const) {
       const nested = errorFromResponse(400, { error: { code, message: 'Bad shape' } });
       expect(nested.code).toBeUndefined();
@@ -493,9 +456,7 @@ describe('envelope code validation (non-2xx path)', () => {
 
 describe('displayRemedy (the prose beside its link row)', () => {
   it('strips the trailing path when a remedyUrl link row will render it', () => {
-    // The stored remedy keeps the full destination (plain-text surfaces
-    // render it with no link row); the display form beside the tappable
-    // row must not state the same URL twice.
+    // Stored remedy keeps the destination; the display form beside the link must not repeat it.
     const credits = errorFromResponse(402, {
       error: { code: 402, message: 'Insufficient credits' },
     });

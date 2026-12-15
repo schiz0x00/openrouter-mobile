@@ -1,15 +1,6 @@
 /**
- * `extractGenerationId` wrapped-paste joining must never glue a
- * credential onto a `gen-…` fragment: the glued candidate would retain
- * the secret in the lookup field and send it as the `?id=` query, and it
- * would not trip the anchored `looksLikeCredential` shape afterwards
- * because joining destroys the non-id boundary before `sk-`. The segment
- * test alone is bypassable — hyphen-led continuations defeat its boundary
- * and a credential wrapped inside its first 8 tail characters defeats its
- * tail bound — so the guard is wrap-aware (buffer + segment, any tail
- * length), the whitespace-strip path is truncated at the credential tail,
- * and a single glued token is truncated on return. `looksLikeCredential`
- * also flags the glued forms, so the field's store path refuses them.
+ * Wrapped-paste joining must never glue a credential onto a `gen-…`
+ * fragment (it would retain the secret in the field / `?id=` query).
  */
 
 import { extractGenerationId, looksLikeCredential } from '../activity-generation-id';
@@ -64,8 +55,7 @@ describe('extractGenerationId: hyphen-led and split credential continuations', (
   });
 
   it('stops before a credential wrapped inside its first 8 tail characters', () => {
-    // `sk-` alone has no 8-char tail, so the old {8,} segment test glued
-    // it — and the `or-v1-…` line after it — onto the fragment.
+    // `sk-` alone has no 8-char tail; the guard must still stop there.
     expect(extractGenerationId(`gen-ab\nsk-\nor-v1-${'a'.repeat(64)}`)).toBe('gen-ab');
     expect(extractGenerationId(`gen-ab\nsk-or-v1-aaaa\n${'a'.repeat(60)}`)).toBe('gen-ab');
   });
@@ -85,9 +75,8 @@ describe('extractGenerationId: hyphen-led and split credential continuations', (
 
 describe('extractGenerationId: whitespace-strip path', () => {
   it('does not glue a credential rejoined by stripping all whitespace', () => {
-    // No anchored raw match (`g` split from `en-…`), so extraction strips
-    // every newline: the secret rejoins the fragment unless the stripped
-    // candidate is truncated at the credential tail.
+    // No anchored raw match, so extraction strips newlines; the stripped
+    // candidate must still truncate at the credential tail.
     const extracted = extractGenerationId(`g\nen-ab\n${SECRET}`);
 
     expect(extracted).toBe('gen-ab');
@@ -135,11 +124,8 @@ describe('looksLikeCredential (segment-anchored)', () => {
   });
 
   it('flags glued candidates (the belt-and-braces store/submit refuse)', () => {
-    // Joining destroys the non-id boundary the anchored shape needs, so
-    // the glued forms are matched boundary-free: separator-glued, the
-    // /[-_]sk-or-v1-…{8,}/ form, and no-separator joins alike. This is
-    // what makes the field's store path clear a glued paste instead of
-    // retaining it verbatim via the extracted===text fallthrough.
+    // Glued forms are matched boundary-free, so the store path refuses
+    // them instead of retaining via the extracted===text fallthrough.
     expect(looksLikeCredential(`gen-ab-${SECRET}`)).toBe(true);
     expect(looksLikeCredential(`gen-ab${SECRET}`)).toBe(true);
     expect(looksLikeCredential(`-${SECRET}`)).toBe(true);

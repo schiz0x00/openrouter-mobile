@@ -1,22 +1,8 @@
 /**
- * Button contracts (W1-5):
- *   - minHeight (36/44/52), never fixed height — the box grows with Dynamic
- *     Type; sm keeps hitSlop to an effective 44pt target.
- *   - Disabled renders like secondary (surfacePressed/textDisabled), never
- *     the accent fill at 45% opacity.
- *   - `filledDanger` is a solid danger fill for destructive sheet
- *     confirms, stepped to `dangerPressed` on press/hover so the fill
- *     changes even under Reduce Motion / web hover. Ordinary buttons
- *     expose no selected state (the prop had no production caller; only
- *     `expanded` is forwarded, and only when set).
- *   - Pressed reads scale press.scale (0.97); hover reads the pressed wash.
- *   - One stable host tree in every state: disabled/loading/Reduce-Motion
- *     flips never remount the Pressable, so keyboard/AT focus survives.
- *   - Secondary rests on `surfacePressed`, so its press/hover wash steps
- *     to `track` instead of painting the resting fill over itself.
- *   - An IconButton on a sunken surface (the TextField eye/clear toggles)
- *     presses to `surfacePressedSunken`, not the invisible-on-sunken
- *     `surfacePressed` — the enclosing `Surface` level, not a prop.
+ * Button contracts: minHeight sizing (never fixed height), disabled paint,
+ * filledDanger step, press scale/wash, one stable host tree across
+ * disabled/loading/Reduce-Motion flips, leading-icon re-toning, and the
+ * surface-dependent IconButton wash.
  */
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
@@ -35,6 +21,15 @@ function renderInTheme(element: React.ReactElement) {
   return render(<ThemeProvider>{element}</ThemeProvider>);
 }
 
+function themed(element: React.ReactElement) {
+  return <ThemeProvider>{element}</ThemeProvider>;
+}
+
+/** Flattened style of the animated wrapper around the `btn` Pressable. */
+function wrapperStyle() {
+  return flatten(screen.getByTestId('btn').parent as unknown as { props: { style?: unknown } });
+}
+
 function flatten(
   node: { props: { style?: unknown } },
   state: Record<string, unknown> = { pressed: false }
@@ -45,14 +40,9 @@ function flatten(
   return (StyleSheet.flatten(resolved as never) ?? {}) as Record<string, unknown>;
 }
 
-/**
- * Flatten the composite `Pressable`'s style callback for `host` at a given
- * press/hover state (the `Display.test.tsx` pattern): RNTL's tree is
- * host-only and the host's style arrives pre-resolved at idle, so walk the
- * fiber chain to the nearest `Pressable` fiber carrying the function style
- * and invoke it directly. `hovered`/`focused` are web-runtime supplies —
- * invoking the callback with them is the contract under test on native.
- */
+// RNTL's host tree has the Pressable style pre-resolved at idle, so walk
+// the fiber chain to the composite Pressable and invoke its style callback
+// directly (including web-only `hovered`/`focused`).
 function flatPressableStyle(
   host: unknown,
   state: { pressed: boolean; hovered?: boolean; focused?: boolean }
@@ -77,11 +67,7 @@ function flatPressableStyle(
   throw new Error('no Pressable style callback found above host');
 }
 
-/**
- * Counts Reanimated hook calls (the `Display.test.tsx` pattern): spies
- * delegate to the mock implementations, so behaviour is unchanged — only
- * the calls are counted. Restored by assignment in each test's `finally`.
- */
+// Counts Reanimated hook calls; spies delegate to the mocks. Restore in `finally`.
 function countReanimatedHooks() {
   const reanimated = jest.requireMock('react-native-reanimated') as Record<string, unknown>;
   const mock = reanimated as {
@@ -106,26 +92,51 @@ function countReanimatedHooks() {
   };
 }
 
-const eitherPressed = [themes.light.colors.surfacePressed, themes.dark.colors.surfacePressed];
-const eitherDisabledInk = [themes.light.colors.textDisabled, themes.dark.colors.textDisabled];
-const eitherDanger = [themes.light.colors.danger, themes.dark.colors.danger];
-const eitherOnAccent = [themes.light.colors.onAccent, themes.dark.colors.onAccent];
-const eitherAccent = [themes.light.colors.accent, themes.dark.colors.accent];
-const eitherSurface = [themes.light.colors.surface, themes.dark.colors.surface];
-const eitherText = [themes.light.colors.text, themes.dark.colors.text];
-const eitherTertiary = [themes.light.colors.textTertiary, themes.dark.colors.textTertiary];
-const eitherTrack = [themes.light.colors.track, themes.dark.colors.track];
-const eitherDangerPressed = [themes.light.colors.dangerPressed, themes.dark.colors.dangerPressed];
-const eitherSurfacePressedSunken = [
-  themes.light.colors.surfacePressedSunken,
-  themes.dark.colors.surfacePressedSunken,
+const either = (pick: (c: (typeof themes)['light']['colors']) => string) => [
+  pick(themes.light.colors),
+  pick(themes.dark.colors),
 ];
-const eitherBorderStrong = [themes.light.colors.borderStrong, themes.dark.colors.borderStrong];
-/** The elevated-ground press step (dark borderStrong / light sunkenPressed). */
+const eitherPressed = either((c) => c.surfacePressed);
+const eitherDisabledInk = either((c) => c.textDisabled);
+const eitherDanger = either((c) => c.danger);
+const eitherOnAccent = either((c) => c.onAccent);
+const eitherAccent = either((c) => c.accent);
+const eitherSurface = either((c) => c.surface);
+const eitherText = either((c) => c.text);
+const eitherTertiary = either((c) => c.textTertiary);
+const eitherTrack = either((c) => c.track);
+const eitherDangerPressed = either((c) => c.dangerPressed);
+const eitherSurfacePressedSunken = either((c) => c.surfacePressedSunken);
+const eitherBorderStrong = either((c) => c.borderStrong);
+// The elevated-ground press step (dark borderStrong / light sunken pressed).
 const eitherElevatedPressed = [
   themes.dark.colors.borderStrong,
   themes.light.colors.surfacePressedSunken,
 ];
+
+/** Let the provider's async Reduce Motion read settle. */
+async function settle() {
+  for (let i = 0; i < 5; i++) await act(async () => {});
+}
+
+/** Capture `reduceMotionChanged` handlers so a test can flip Reduce Motion. */
+function captureReduceMotionHandlers() {
+  const originalAddEventListener = AccessibilityInfo.addEventListener;
+  const handlers: ((enabled: boolean) => void)[] = [];
+  jest.spyOn(AccessibilityInfo, 'addEventListener').mockImplementation(((
+    type: string,
+    handler: (enabled: boolean) => void
+  ) => {
+    if (type === 'reduceMotionChanged') handlers.push(handler);
+    return { remove: jest.fn() };
+  }) as never);
+  return {
+    handlers,
+    restore() {
+      AccessibilityInfo.addEventListener = originalAddEventListener;
+    },
+  };
+}
 
 /** True when the tree holds a node hidden from AT subtree-wide. */
 function treeHasAtHiddenWrapper(node: unknown): boolean {
@@ -195,8 +206,7 @@ function treeHasActivityIndicator(node: unknown): boolean {
 describe('Button loading state', () => {
   it('retains the label alongside the spinner instead of a spinner-only box (#11)', async () => {
     const { root } = await renderInTheme(<Button label="Re-verify key" loading testID="btn" />);
-    // The label — and with it, its reserved width — survives the loading
-    // flip, so a shrink-wrapped button cannot collapse to spinner width.
+    // The retained label reserves its width across the loading flip.
     expect(screen.getByText('Re-verify key')).toBeTruthy();
     expect(screen.getByTestId('btn').props.accessibilityState).toEqual(
       expect.objectContaining({ busy: true, disabled: true })
@@ -205,15 +215,10 @@ describe('Button loading state', () => {
   });
 
   it('hides the spinner from assistive tech — no unnamed web progressbar stop', async () => {
-    // On web RNW's ActivityIndicator is `role="progressbar"` with no
-    // accessible name: a stray nameless stop nested inside the button, on
-    // top of the busy state the Pressable already exposes. The leading
-    // slot wrapper must hide its subtree (native props + the web
-    // aria-hidden mirror via the spinner slot).
+    // The spinner slot hides its subtree; busy is on the Pressable itself.
     const { root } = await renderInTheme(<Button label="Re-verify key" loading testID="btn" />);
     expect(treeHasActivityIndicator(root)).toBe(true);
     expect(treeHasAtHiddenWrapper(root)).toBe(true);
-    // Busy is still conveyed by the button itself, not the spinner.
     expect(screen.getByTestId('btn').props.accessibilityState).toEqual(
       expect.objectContaining({ busy: true })
     );
@@ -222,11 +227,7 @@ describe('Button loading state', () => {
   it('keeps the label when loading flips on', async () => {
     const { rerender } = await renderInTheme(<Button label="Try again" testID="btn" />);
     expect(screen.getByText('Try again')).toBeTruthy();
-    await rerender(
-      <ThemeProvider>
-        <Button label="Try again" loading testID="btn" />
-      </ThemeProvider>
-    );
+    await rerender(themed(<Button label="Try again" loading testID="btn" />));
     expect(screen.getByText('Try again')).toBeTruthy();
   });
 });
@@ -288,9 +289,7 @@ describe('Button states', () => {
     await renderInTheme(<Button label="Cap it" testID="btn" onPress={jest.fn()} />);
     const state = screen.getByRole('button').props.accessibilityState as Record<string, unknown>;
     expect(state).toEqual(expect.objectContaining({ disabled: false }));
-    // Omitted, not false: the renderer materializes unset keys as
-    // `undefined`, so this distinguishes omit-when-unset from the old
-    // unconditional `selected: false` default.
+    // Omitted, not false: unset keys materialize as `undefined`.
     expect(state.selected).toBeUndefined();
     expect(state.expanded).toBeUndefined();
   });
@@ -319,15 +318,11 @@ describe('Button states', () => {
 });
 
 describe('Button stable host tree (focus preservation)', () => {
-  const wrapperStyle = () =>
-    flatten(screen.getByTestId('btn').parent as unknown as { props: { style?: unknown } });
-
   it('allocates the press-scale shared value for an enabled button', async () => {
     const hooks = countReanimatedHooks();
     try {
       await renderInTheme(<Button label="Go" testID="btn" onPress={jest.fn()} />);
-      // Let the provider's async Reduce Motion read settle (enabled).
-      for (let i = 0; i < 5; i++) await act(async () => {});
+      await settle();
       expect(hooks.sharedSpy).toHaveBeenCalled();
       expect(hooks.animatedStyleSpy).toHaveBeenCalled();
       expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
@@ -343,8 +338,7 @@ describe('Button stable host tree (focus preservation)', () => {
       await renderInTheme(
         <Button ref={ref} label="Save" disabled testID="btn" onPress={jest.fn()} />
       );
-      // One shared value per mounted Button, retained for host identity —
-      // but gated off: the wrapper sits at rest scale and never animates.
+      // Shared value retained for host identity, but gated off at rest.
       expect(hooks.sharedSpy).toHaveBeenCalled();
       expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
       expect(screen.getByText('Save')).toBeTruthy();
@@ -360,7 +354,6 @@ describe('Button stable host tree (focus preservation)', () => {
       await renderInTheme(<Button label="Re-verify key" loading testID="btn" />);
       expect(hooks.sharedSpy).toHaveBeenCalled();
       expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
-      // …and the retained label survives the loading flip.
       expect(screen.getByText('Re-verify key')).toBeTruthy();
       expect(screen.getByTestId('btn').props.accessibilityState).toEqual(
         expect.objectContaining({ busy: true, disabled: true })
@@ -371,73 +364,46 @@ describe('Button stable host tree (focus preservation)', () => {
   });
 
   it('preserves Pressable host identity across loading/disabled flips (focus survives)', async () => {
-    // The forwarded ref lands on the host Pressable: if any flip remounted
-    // it (the old Animated.View <-> View branch swap), `ref.current` would
-    // be a new host object — and on web/native the focused DOM/a11y node
-    // would have been destroyed with the old one. Identity here is the
-    // test-double proxy for "the focused node was never unmounted".
+    // Host identity is the proxy for focus survival: a remount would
+    // replace `ref.current`.
     const ref = React.createRef<View>();
     const onPress = jest.fn();
     const { rerender } = await renderInTheme(
       <Button ref={ref} label="Try again" testID="btn" onPress={onPress} />
     );
-    // Let the provider's async Reduce Motion read settle (enabled) — this
-    // startup flip alone used to remount every button under the branch.
-    for (let i = 0; i < 5; i++) await act(async () => {});
+    await settle();
     const before = ref.current;
     expect(before).not.toBeNull();
     expect((before as unknown as { props: Record<string, unknown> }).props.testID).toBe('btn');
 
-    // Press -> parent sets loading (every ErrorState retry / Save path).
+    // Press -> parent sets loading.
     await rerender(
-      <ThemeProvider>
-        <Button ref={ref} label="Try again" loading testID="btn" onPress={onPress} />
-      </ThemeProvider>
+      themed(<Button ref={ref} label="Try again" loading testID="btn" onPress={onPress} />)
     );
     expect(ref.current).toBe(before);
     expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
 
-    // Failure flips busy back off — the second old remount.
-    await rerender(
-      <ThemeProvider>
-        <Button ref={ref} label="Try again" testID="btn" onPress={onPress} />
-      </ThemeProvider>
-    );
+    // Failure flips busy back off.
+    await rerender(themed(<Button ref={ref} label="Try again" testID="btn" onPress={onPress} />));
     expect(ref.current).toBe(before);
 
-    // A caller-side disabled flip (e.g. a form becoming invalid) too.
+    // A caller-side disabled flip too.
     await rerender(
-      <ThemeProvider>
-        <Button ref={ref} label="Try again" disabled testID="btn" onPress={onPress} />
-      </ThemeProvider>
+      themed(<Button ref={ref} label="Try again" disabled testID="btn" onPress={onPress} />)
     );
     expect(ref.current).toBe(before);
     expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
 
-    await rerender(
-      <ThemeProvider>
-        <Button ref={ref} label="Try again" testID="btn" onPress={onPress} />
-      </ThemeProvider>
-    );
+    await rerender(themed(<Button ref={ref} label="Try again" testID="btn" onPress={onPress} />));
     expect(ref.current).toBe(before);
   });
 
   it('keeps the same Pressable at scale 1 under Reduce Motion and restores animation after', async () => {
-    // Capture the provider's `reduceMotionChanged` listener (the
-    // ThemeGate-suite pattern) so the OS flip can be driven directly.
-    const originalAddEventListener = AccessibilityInfo.addEventListener;
-    const handlers: ((enabled: boolean) => void)[] = [];
-    jest.spyOn(AccessibilityInfo, 'addEventListener').mockImplementation(((
-      type: string,
-      handler: (enabled: boolean) => void
-    ) => {
-      if (type === 'reduceMotionChanged') handlers.push(handler);
-      return { remove: jest.fn() };
-    }) as never);
+    const { handlers, restore } = captureReduceMotionHandlers();
     try {
       const ref = React.createRef<View>();
       await renderInTheme(<Button ref={ref} label="Go" testID="btn" onPress={jest.fn()} />);
-      for (let i = 0; i < 5; i++) await act(async () => {});
+      await settle();
       expect(handlers.length).toBeGreaterThan(0);
       expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
       const before = ref.current;
@@ -446,7 +412,7 @@ describe('Button stable host tree (focus preservation)', () => {
       await act(async () => {
         for (const handler of handlers) handler(true);
       });
-      // Reduce Motion on: same host node (no branch swap), resting scale.
+      // Same host node, resting scale.
       expect(ref.current).toBe(before);
       expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
       expect(screen.getByText('Go')).toBeTruthy();
@@ -454,11 +420,11 @@ describe('Button stable host tree (focus preservation)', () => {
       await act(async () => {
         for (const handler of handlers) handler(false);
       });
-      // Motion restored: still the same node, press animation available.
+      // Motion restored: still the same node.
       expect(ref.current).toBe(before);
       expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
     } finally {
-      AccessibilityInfo.addEventListener = originalAddEventListener;
+      restore();
     }
   });
 
@@ -468,23 +434,17 @@ describe('Button stable host tree (focus preservation)', () => {
     const { rerender } = await renderInTheme(
       <Button ref={ref} label="Save changes" testID="btn" onPress={onPress} />
     );
-    for (let i = 0; i < 5; i++) await act(async () => {});
+    await settle();
     const before = ref.current;
-    // Drive the press in (scale down), then the parent flips loading on.
+    // Drive the press in, then flip loading on.
     await fireEvent(screen.getByTestId('btn'), 'pressIn');
     await rerender(
-      <ThemeProvider>
-        <Button ref={ref} label="Save changes" loading testID="btn" onPress={onPress} />
-      </ThemeProvider>
+      themed(<Button ref={ref} label="Save changes" loading testID="btn" onPress={onPress} />)
     );
     expect(ref.current).toBe(before);
-    // The settle effect ran after that commit; the mock animated style is a
-    // render-time snapshot, so re-render once to observe the settled value
-    // (the real runtime updates the wrapper on the UI thread).
+    // The mock animated style is a render-time snapshot; re-render to observe it.
     await rerender(
-      <ThemeProvider>
-        <Button ref={ref} label="Save changes" loading testID="btn" onPress={onPress} />
-      </ThemeProvider>
+      themed(<Button ref={ref} label="Save changes" loading testID="btn" onPress={onPress} />)
     );
     expect(ref.current).toBe(before);
     expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
@@ -492,8 +452,7 @@ describe('Button stable host tree (focus preservation)', () => {
 });
 
 describe('Button press feedback', () => {
-  // The responder events a real touch drives through Pressability, which
-  // flips the Pressable into its pressed state (and fires onPressIn/Out).
+  // A real touch drives Pressability into its pressed state.
   const touchEvent = {
     persist: () => {},
     stopPropagation: () => {},
@@ -514,20 +473,12 @@ describe('Button press feedback', () => {
     const onPress = jest.fn();
     const { rerender } = await renderInTheme(<Button label="Go" testID="btn" onPress={onPress} />);
     await fireEvent(screen.getByTestId('btn'), 'responderGrant', touchEvent);
-    // The animated scale lives on the wrapper Animated.View (the Pressable's
-    // parent), driven by a shared value. The Reanimated test double is a
-    // render-time snapshot whereas the real runtime updates on the UI
-    // thread, so re-render once to observe the settled shared value.
-    await rerender(
-      <ThemeProvider>
-        <Button label="Go" testID="btn" onPress={onPress} />
-      </ThemeProvider>
-    );
+    // The mock animated style is a render-time snapshot; re-render to observe it.
+    await rerender(themed(<Button label="Go" testID="btn" onPress={onPress} />));
     const wrapper = screen.getByTestId('btn').parent as unknown as {
       props: { style?: unknown };
     };
     expect(flatten(wrapper).transform).toEqual([{ scale: themes.light.press.scale }]);
-    // The wash stays on the Pressable itself, with no style-swap transform.
     const style = flatten(screen.getByTestId('btn'));
     expect(style.transform).toBeUndefined();
     expect(style.backgroundColor).toBe(themes.light.colors.accentPressed);
@@ -535,22 +486,17 @@ describe('Button press feedback', () => {
 
   it('releases the press scale back to 1 on press-out', async () => {
     const onPress = jest.fn();
-    // Fresh element per render: reusing one element object lets React bail
-    // out of the re-render, and the mock animated style would never refresh.
+    // Fresh element per render so React does not bail out of the re-render.
     const makeButton = () => <Button label="Go" testID="btn" onPress={onPress} />;
     const { rerender } = await renderInTheme(makeButton());
-    const wrapperStyle = () =>
-      flatten(screen.getByTestId('btn').parent as unknown as { props: { style?: unknown } })
-        .transform;
-    expect(wrapperStyle()).toEqual([{ scale: 1 }]);
+    expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
     await fireEvent(screen.getByTestId('btn'), 'responderGrant', touchEvent);
-    await rerender(<ThemeProvider>{makeButton()}</ThemeProvider>);
-    expect(wrapperStyle()).toEqual([{ scale: themes.light.press.scale }]);
-    // Drive `onPressOut` directly (a responder release after a manual
-    // re-render no longer reaches Pressability here).
+    await rerender(themed(makeButton()));
+    expect(wrapperStyle().transform).toEqual([{ scale: themes.light.press.scale }]);
+    // Drive `onPressOut` directly after the manual re-render.
     await fireEvent(screen.getByTestId('btn'), 'pressOut', touchEvent);
-    await rerender(<ThemeProvider>{makeButton()}</ThemeProvider>);
-    expect(wrapperStyle()).toEqual([{ scale: 1 }]);
+    await rerender(themed(makeButton()));
+    expect(wrapperStyle().transform).toEqual([{ scale: 1 }]);
   });
 
   it('fires onPress', async () => {
@@ -563,9 +509,7 @@ describe('Button press feedback', () => {
 
 describe('Button pressed fills step beyond their resting fill', () => {
   it('steps one token beyond its resting fill in both themes (track premise)', () => {
-    // The fix rests on `track` differing from `surfacePressed` in each
-    // theme; pin the tokens themselves so a future palette edit that
-    // merges them fails here instead of silently reviving the no-wash bug.
+    // Pin the tokens: merging them would revive the no-wash bug.
     for (const theme of [themes.light, themes.dark]) {
       expect(theme.colors.track).not.toBe(theme.colors.surfacePressed);
     }
@@ -592,26 +536,18 @@ describe('Button pressed fills step beyond their resting fill', () => {
   });
 
   it('keeps the wash under Reduce Motion (the only feedback that cohort gets)', async () => {
-    const originalAddEventListener = AccessibilityInfo.addEventListener;
-    const handlers: ((enabled: boolean) => void)[] = [];
-    jest.spyOn(AccessibilityInfo, 'addEventListener').mockImplementation(((
-      type: string,
-      handler: (enabled: boolean) => void
-    ) => {
-      if (type === 'reduceMotionChanged') handlers.push(handler);
-      return { remove: jest.fn() };
-    }) as never);
+    const { handlers, restore } = captureReduceMotionHandlers();
     try {
       const ref = React.createRef<View>();
       await renderInTheme(
         <Button ref={ref} label="Cancel" variant="secondary" testID="btn" onPress={jest.fn()} />
       );
-      for (let i = 0; i < 5; i++) await act(async () => {});
+      await settle();
       const before = ref.current;
       await act(async () => {
         for (const handler of handlers) handler(true);
       });
-      // Same node, and the fill wash (which needs no motion) still applies.
+      // Same node; the fill wash needs no motion.
       expect(ref.current).toBe(before);
       const host = screen.getByTestId('btn');
       const resting = flatPressableStyle(host, { pressed: false }).backgroundColor;
@@ -619,16 +555,12 @@ describe('Button pressed fills step beyond their resting fill', () => {
       expect(eitherTrack).toContain(pressed);
       expect(pressed).not.toBe(resting);
     } finally {
-      AccessibilityInfo.addEventListener = originalAddEventListener;
+      restore();
     }
   });
 
   it('filledDanger presses and hovers to dangerPressed, not its resting danger', async () => {
-    // The resting fill is `danger` itself, so washing the press with
-    // `danger` (the old branch) painted the fill over itself: under
-    // Reduce Motion (no scale) and on web hover (no press at all) a
-    // destructive confirm gave zero fill feedback. The press/hover step
-    // is `dangerPressed`, one token deeper in both themes.
+    // A `danger` wash would paint the resting fill over itself.
     await renderInTheme(
       <Button
         label="Delete key"
@@ -672,8 +604,7 @@ describe('Button / IconButton forwarded ref', () => {
   it('forwards the Button ref to the host Pressable (enabled)', async () => {
     const ref = React.createRef<View>();
     await renderInTheme(<Button ref={ref} label="Create key" testID="btn" onPress={jest.fn()} />);
-    // Let the provider's async Reduce Motion read settle (enabled).
-    for (let i = 0; i < 5; i++) await act(async () => {});
+    await settle();
     expect(ref.current).not.toBeNull();
     const host = ref.current as unknown as { props: Record<string, unknown> };
     expect(host.props.testID).toBe('btn');
@@ -735,7 +666,6 @@ describe('Button leading icon tone', () => {
   });
 
   it('re-tones the glyph to each palette foreground', async () => {
-    // filledDanger ink is `surface` (contrast on the danger fill).
     expect(eitherSurface).toContain(
       (
         await renderLeading(
@@ -749,7 +679,6 @@ describe('Button leading icon tone', () => {
         )
       )[0]
     );
-    // Outline destructive ink is danger.
     expect(eitherDanger).toContain(
       (
         await renderLeading(
@@ -762,7 +691,6 @@ describe('Button leading icon tone', () => {
         )
       )[0]
     );
-    // Ghost ink is accent; secondary ink is text.
     expect(eitherAccent).toContain(
       (
         await renderLeading(
@@ -840,9 +768,7 @@ describe('IconButton disabled', () => {
     expect(button.props.hitSlop).toBe(4);
   });
 
-  // The tint pins below use `search` (a SymbolView glyph): unlabelled
-  // `close`/`check` now dispatch to static SVG strokes with no tintColor
-  // host for `collectTints` to observe.
+  // Tint pins use `search`: `close`/`check` have no tintColor host.
   it('re-tones the glyph to textDisabled with no blanket opacity dim', async () => {
     const { root } = await renderInTheme(
       <IconButton label="Close" disabled testID="icon-btn" onPress={jest.fn()}>
@@ -851,21 +777,11 @@ describe('IconButton disabled', () => {
     );
     const button = screen.getByTestId('icon-btn');
     expect(button.props.accessibilityState).toEqual(expect.objectContaining({ disabled: true }));
-    // No opacity anywhere on the button host style (the old 0.4 dim blended
-    // the glyph under the non-text contrast floor).
+    // No blanket opacity dim on the host style.
     const hostStyle = flatten(button);
     expect(hostStyle.opacity).toBeUndefined();
 
-    // The glyph itself carries the disabled tint.
-    const tints: unknown[] = [];
-    const walk = (node: unknown): void => {
-      if (!node || typeof node !== 'object') return;
-      const current = node as { props?: Record<string, unknown>; children?: unknown[] };
-      if (current.props?.tintColor !== undefined) tints.push(current.props.tintColor);
-      (Array.isArray(current.children) ? current.children : []).forEach(walk);
-    };
-    walk(root);
-    expect(eitherDisabledInk).toContain(tints[0]);
+    expect(eitherDisabledInk).toContain(collectTints(root)[0]);
   });
 
   it('enabled IconButton keeps the glyph secondary tint', async () => {
@@ -874,16 +790,8 @@ describe('IconButton disabled', () => {
         <Icon name="search" size={18} />
       </IconButton>
     );
-    const tints: unknown[] = [];
-    const walk = (node: unknown): void => {
-      if (!node || typeof node !== 'object') return;
-      const current = node as { props?: Record<string, unknown>; children?: unknown[] };
-      if (current.props?.tintColor !== undefined) tints.push(current.props.tintColor);
-      (Array.isArray(current.children) ? current.children : []).forEach(walk);
-    };
-    walk(root);
-    const eitherSecondary = [themes.light.colors.textSecondary, themes.dark.colors.textSecondary];
-    expect(eitherSecondary).toContain(tints[0]);
+    const eitherSecondary = either((c) => c.textSecondary);
+    expect(eitherSecondary).toContain(collectTints(root)[0]);
     expect(screen.getByTestId('icon-btn')).toBeTruthy();
   });
 });
@@ -896,10 +804,7 @@ describe('IconButton pressed wash follows the enclosing surface level', () => {
   );
 
   it('inside a sunken surface presses and hovers to surfacePressedSunken', async () => {
-    // The TextField eye/clear case: the button rests on `surfaceSunken`,
-    // where `surfacePressed` is ~1.04:1 in light — a press painted in it
-    // read as no press at all. The enclosing Surface level steps the
-    // wash one token further (`ListRow` precedent).
+    // On sunken ground the wash steps one token further out.
     await renderInTheme(<Surface level="sunken">{eyeButton}</Surface>);
     const host = screen.getByTestId('icon-btn');
     const pressed = flatPressableStyle(host, { pressed: true }).backgroundColor;
@@ -926,10 +831,7 @@ describe('IconButton pressed wash follows the enclosing surface level', () => {
   });
 
   it('inside an elevated surface presses to the elevated step, not surfacePressed', async () => {
-    // The sheet Close case: `surfacePressed` is 1.02:1 (dark) against the
-    // `surfaceElevated` panel, so the wash vanished. Elevated steps out
-    // (dark borderStrong / light surfacePressedSunken), like elevated
-    // secondary Buttons.
+    // On elevated ground the wash steps out, like secondary Buttons.
     await renderInTheme(<Surface level="elevated">{eyeButton}</Surface>);
     const host = screen.getByTestId('icon-btn');
     const pressed = flatPressableStyle(host, { pressed: true }).backgroundColor;
@@ -942,11 +844,7 @@ describe('IconButton pressed wash follows the enclosing surface level', () => {
 
 describe('Button on an elevated surface (sheet panel)', () => {
   it('secondary rests on track with a borderStrong boundary and presses past it', async () => {
-    // The sheet Cancel case: resting `surfacePressed` measured 1.02:1
-    // (dark) / 1.15:1 (light) against `surfaceElevated` and secondary has
-    // no border — the block was fill-identical to the panel. Elevated
-    // secondary rests on `track`, gains the `borderStrong` hairline, and
-    // presses one further step out.
+    // Elevated secondary rests on `track` with a border and presses further out.
     await renderInTheme(
       <Surface level="elevated">
         <Button label="Cancel" variant="secondary" testID="btn" onPress={jest.fn()} />
@@ -974,10 +872,8 @@ describe('Button on an elevated surface (sheet panel)', () => {
   });
 
   it('disabled on elevated keeps the surfacePressed fill (textDisabled clears 3:1 there) plus the border', async () => {
-    // The lighter elevated step drops `textDisabled` to 2.57:1 (dark), so
-    // disabled must not take it — it keeps `surfacePressed`, where the
-    // tokens pin 3.32:1 (dark) / 3.28:1 (light), and gets the border for
-    // its boundary instead.
+    // Disabled keeps `surfacePressed` (where `textDisabled` clears 3:1)
+    // and gets the border for its boundary instead.
     await renderInTheme(
       <Surface level="elevated">
         <Button label="Cancel" variant="secondary" disabled testID="btn" onPress={jest.fn()} />

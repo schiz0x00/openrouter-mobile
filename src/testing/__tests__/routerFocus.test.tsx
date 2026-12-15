@@ -1,20 +1,6 @@
-/**
- * Pins for the expo-router stub's focus hooks in `jest.setup.ts`.
- *
- * Two behaviours are pinned because other suites depend on both:
- *
- *   1. `useFocusEffect` exists (ManagementGate calls it on every render;
- *      without the stub every gate-rendering suite crashed with
- *      "useFocusEffect is not a function") and runs its callback while
- *      focused, with cleanup on blur/unmount.
- *   2. Focus is flippable through `setIsFocused` (from `../screen`, the
- *      same export tests use for `setSearchParams`) so a suite can model
- *      blur-during-flight and refocus delivery without spying on
- *      `jest.requireMock('expo-router')`. The callback is passed with a
- *      stable identity (`useCallback`, as ManagementGate does), so a
- *      plain identity-keyed `useEffect` would never re-run on refocus —
- *      re-running on refocus is what these pins exist for.
- */
+/** Pins for the expo-router stub's focus hooks: `useFocusEffect` runs while
+ * focused (cleanup on blur/unmount), and `setIsFocused` flips focus so a
+ * suite can model blur-during-flight and refocus delivery. */
 
 import { useFocusEffect, useIsFocused } from 'expo-router';
 import React, { useCallback } from 'react';
@@ -86,9 +72,7 @@ describe('expo-router stub focus', () => {
   });
 
   it('is flippable through the setter screen.tsx re-exports', async () => {
-    // The screen harness export and the store setter are one function:
-    // a test flips focus through `../screen` and the stub — which reads
-    // the store — sees it, with no spy on the mock module.
+    // The harness re-export and the store setter are one function.
     expect(setScreenIsFocused).toBe(setIsFocused);
 
     const log: string[] = [];

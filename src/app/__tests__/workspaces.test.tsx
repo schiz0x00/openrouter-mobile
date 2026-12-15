@@ -1,41 +1,21 @@
 /**
  * Workspaces screen — the spend caps.
  *
- * The behaviour defended here is the cap *editor*, because it is the one place
- * this app writes a containment control and every failure mode here is silent:
+ * The behaviours defended here centre on the cap editor, the one place this
+ * app writes a containment control:
  *
- *   - "Remove cap" must call `DELETE /budgets/{interval}`. It used to call
- *     `PUT limit_usd: 0`, which the route documents as invalid ("must be
- *     greater than 0") — so the button labelled "Remove cap" left the cap
- *     exactly where it was.
- *   - Setting a cap must call the `PUT`, and must not be able to send 0: `$0`
- *     is the value the route refuses, so the field rejects it and points at
- *     Remove cap instead.
- *   - A *lifetime* budget (`reset_interval: null`) is real and read-only. Its
- *     row must not offer an editor, because the `PUT` cannot address it — and
- *     it counts as a cap everywhere: a lifetime-only workspace is never
- *     described as having no cap.
- *   - `limit_usd: 0` on the way back must read as "no cap", not as "$0.00",
- *     which reads as a cap that has been hit.
- *   - Cards rest collapsed and fetch budgets only on first expand; before
- *     that read the header says "Caps not read" rather than guessing, and
- *     while it is in flight or failed it must not answer "No caps" either.
- *   - The editor lives in a `Sheet`: its errors render inside the sheet,
- *     Cancel/Keep-cap are disabled while a write is pending, a dirty amount
- *     asks before it is discarded, and Remove cap does not exist at all
- *     when there is no cap to remove.
- *   - When the server-reported total runs past the page held, a shortfall
- *     notice says so and the counts are labelled "of those shown"; a null
- *     total is unproven, so the counts are labelled "loaded" and Load more
- *     stays offered as the discovery path.
- *   - a field that cannot be parsed as an amount must say so, because the Save
- *     button beside it is disabled and a disabled button explains nothing.
- *   - a failed removal must not be rendered above the *next* interval's editor;
- *     the mutation objects outlive the editor that shows their errors.
- *
- * The list itself is rendered from the per-workspace budgets query, so these
- * tests also cover the envelope that query parses — a route that answers
- * `{ data: [...] }` and a schema that once expected a bare array.
+ *   - "Remove cap" must call DELETE; setting a cap must PUT a positive amount
+ *     (the route refuses 0, and a server-reported 0 reads as "no cap").
+ *   - A lifetime budget is real, read-only (the PUT cannot address it), and
+ *     counts as a cap everywhere.
+ *   - Cards fetch budgets only on first expand; before that read (or on its
+ *     failure) the header must not claim "No caps".
+ *   - Editor errors render inside the sheet; pending writes disable
+ *     Cancel/Keep-cap; a dirty amount asks before discard; a failed removal
+ *     never renders above the next interval's editor.
+ *   - A reported total past the held page yields a "shown" shortfall notice;
+ *     a null total is unproven, so counts say "loaded" and Load more remains.
+ *   - An unparseable amount says why beside the disabled Save button.
  */
 
 import { act, fireEvent, userEvent } from '@testing-library/react-native';
@@ -61,25 +41,14 @@ import {
 } from '../../testing/screen';
 
 /**
- * Render-count probe for the w2 card, used by the hoisted-editor isolation
- * test below. `RowGroup` is the outermost element of every `WorkspaceCard`
- * (`testID={`workspace-${id}`}`), so wrapping that one instance in a
- * `React.Profiler` scopes `onRender` to the w2 subtree: the callback fires
- * iff the card actually re-renders and commits. Unlike the previous
- * onPress-identity pin — the toggle is a `useCallback` in the card, stable
- * across re-renders by construction — this fails if `memo()` is removed
- * from `WorkspaceCard`. The wrapper is transparent for every other
- * `RowGroup` in every other test in this file.
+ * Render-count probe for the w2 card: counts actual commits, so it fails if
+ * memo() is removed from WorkspaceCard.
  */
 const mockW2CardRenders = { count: 0 };
 
 /**
- * Every Sheet render's display props, recorded by the mock below. Pins the
- * visible=false commit that starts the dismiss animation: on iOS/web the
- * sheet's children stay mounted through slide-out, so that commit's
- * title/subtitle/testID are what the user sees (and SR users hear) while the
- * sheet leaves — a retained-target regression flipped them to the null
- * fallbacks ('Daily cap', blank subtitle) in exactly that commit.
+ * Every Sheet render's display props; pins the visible=false dismissal
+ * commit's title/subtitle while the sheet slides out.
  */
 const mockSheetRenders: {
   title?: string;
@@ -89,11 +58,7 @@ const mockSheetRenders: {
 }[] = [];
 
 /**
- * Every Sheet `onDismiss` invocation (by sheet testID), recorded by the mock
- * below as it calls through. Pins that the Sheet's dismissal-completion
- * chain actually reached the caller's cleanup (`clearEditorReturnFocus`)
- * — the real-path editor-focus tests assert on this instead of firing the
- * Modal's `onDismiss` prop by hand.
+ * Every Sheet onDismiss invocation; pins the dismissal cleanup chain.
  */
 const mockSheetDismissals: string[] = [];
 
@@ -173,10 +138,8 @@ async function expandCard(result: Awaited<ReturnType<typeof renderScreen>>, work
 }
 
 /**
- * Refetches one workspace's budgets directly. Pull-to-refresh now invalidates
- * only the exact list key (a prefix invalidate burst-refetched every opened
- * card's budgets), so tests that need a budgets refetch drive that query
- * itself — the tab-return/expand path it now relies on.
+ * Refetches one workspace's budgets directly (refresh invalidates only the
+ * exact list key, so budgets refetches are driven here).
  */
 async function invalidateBudgets(workspaceId = 'w1') {
   const client = harnessQueryClients[harnessQueryClients.length - 1];
@@ -215,9 +178,8 @@ function subtreeText(node: unknown): string[] {
 }
 
 /**
- * The deepest host node carrying the given exact text together with an
- * accessibilityState (a button/row host) — for pins on host-observable state
- * (disabled/busy) rather than composite props the host tree does not keep.
+ * Deepest host node with exact text + accessibilityState, for pins on
+ * host-observable state (disabled/busy).
  */
 function hostWithTextAndState(
   root: unknown,
@@ -299,12 +261,9 @@ async function openEditor(rowLabel: string) {
   const result = await renderScreen(<WorkspacesScreen />);
   await expandCard(result);
   const row = await waitFor(() => result.getByTestId(`budget-${rowLabel.toLowerCase()}`));
-  // The row, not the title text: `ListRow` puts its press handler and its
-  // accessibility label on the container.
+  // The row, not the title text: ListRow puts press + label on the container.
   await fireEvent.press(row);
-  // The Sheet replaces the row in the same commit, so this is a render
-  // boundary rather than a network one — but it is still a render, and
-  // asserting before it lands is a race the test would lose intermittently.
+  // Wait for the sheet commit rather than asserting into a race.
   await waitFor(() =>
     expect(result.getByTestId(`budget-input-${rowLabel.toLowerCase()}`)).toBeTruthy()
   );
@@ -415,11 +374,7 @@ describe('clearing a cap', () => {
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result);
     const row = await waitFor(() => result.getByTestId('budget-lifetime'));
-    // Read-only row: `disabled` announces the state and blocks presses, while
-    // `readOnly` keeps the ink on the enabled tones — a plain disabled row's
-    // textDisabled ink (~3.3:1) greyed the capped amount to the same tone as
-    // 'No spend cap'. No press opens an editor the route cannot honour, and
-    // the label still ends in ', disabled'.
+    // Read-only row: `disabled` blocks presses; `readOnly` keeps the ink tones.
     expect(row.props.accessibilityState).toEqual({ disabled: true });
     expect(row.props.accessibilityLabel).toBe(
       'Lifetime, One total. It never refills. Set on the account; this app cannot edit it, $5K, Spend not shown, disabled'
@@ -466,9 +421,8 @@ describe('setting a cap', () => {
   });
 
   it('shows a failed save inside the sheet and rolls the row back', async () => {
-    // The error used to vanish with the editor that rendered it. Now the
-    // sheet stays open on failure, the error is in it, and the optimistic
-    // patch is rolled back so the row behind still shows the old cap.
+    // The sheet stays open on failure, the error renders inside it, and
+    // the optimistic patch rolls back so the row still shows the old cap.
     givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
     givenApiFailure(
       'upsertWorkspaceBudget',
@@ -492,8 +446,8 @@ describe('setting a cap', () => {
   });
 
   it('disables Cancel while the save is in flight', async () => {
-    // Cancelling mid-flight used to unmount the only place the mutation
-    // error rendered, so a failed save the user tried to abandon vanished.
+    // Cancel is disabled mid-flight, so a failed save cannot vanish with
+    // the editor that rendered it.
     const deferred: { resolve?: (value: unknown) => void } = {};
     (mockedOpenrouter.upsertWorkspaceBudget as jest.Mock).mockImplementation(
       () =>
@@ -563,14 +517,9 @@ describe('setting a cap', () => {
 
 describe('a wipe landing while a budget save is in flight', () => {
   it('does not roll the pre-wipe rows back into the cache when the save then fails', async () => {
-    // The optimistic patch/rollback here is screen-level, outside the
-    // mutation hooks' wipe guard — so it captures the generation itself. A
-    // save still in flight when `clearAllLocalData` bumps the generation
-    // (the harness owns the client, so the wipe is called without one: the
-    // generation bump is synchronous either way, and is the guard under
-    // test) must not write the pre-wipe rows back on failure — that is the
-    // resurrection the wipe exists to prevent, through the one write path
-    // the hook guard does not cover.
+    // The optimistic patch/rollback is screen-level, outside the mutation
+    // hooks' wipe guard, so it captures the generation itself: a save still
+    // in flight at wipe time must not write pre-wipe rows back on failure.
     givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
     let rejectSave: ((error: unknown) => void) | undefined;
     (mockedOpenrouter.upsertWorkspaceBudget as jest.Mock).mockImplementation(
@@ -606,10 +555,8 @@ describe('a wipe landing while a budget save is in flight', () => {
     await fireEvent.press(result.getByTestId('budget-discard-monthly'));
     await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
 
-    // The rollback was superseded by the wipe, so the cache was NOT restored
-    // to the pre-wipe $500.00 rows: the optimistic $250.00 patch is what
-    // remains (in the real flow the wipe's own cache clear has emptied it —
-    // either way, nothing pre-wipe was written back).
+    // Rollback was superseded by the wipe: the cache was NOT restored to the
+    // pre-wipe rows — the optimistic patch remains, nothing written back.
     await waitFor(() => expect(result.getByText('$250.00')).toBeTruthy());
     expect(result.queryByText('$500.00')).toBeNull();
   });
@@ -631,12 +578,9 @@ describe('a zero cap reported by the server', () => {
 });
 
 /**
- * "No caps" is the strongest claim this card can make: it says nothing here
- * constrains the workspace's spend. It is only true once a read has said so,
- * and the card used to make it while the budgets request was still in flight —
- * and permanently after that request failed. The caps read is per workspace and
- * separate from the list read, so both states are reachable on a normal cold
- * start, which is exactly when a reader is deciding whether to trust the screen.
+ * "No caps" says nothing here constrains this workspace's spend, so it is
+ * only true once a read has said so — never while the read is in flight or
+ * has failed. Both states are reachable on a normal cold start.
  */
 describe('a workspace whose caps have not been read', () => {
   it('says the read has not happened, then that it is in flight, instead of answering "No caps"', async () => {
@@ -733,11 +677,9 @@ describe('a cap field that cannot be read as an amount', () => {
 
 describe('a failed removal', () => {
   it('says the removal failed instead of going silent, and does not leak into the next interval', async () => {
-    // Two defects in one flow. The `DELETE` is fired from the confirmation
-    // panel, and that panel used to render no error at all — a refused removal
-    // looked exactly like a press that did nothing. And the editor renders
-    // `upsert.error ?? remove.error` from mutation objects that outlive it, so
-    // the same failure then came back above a different, untouched interval.
+    // The DELETE fires from the confirmation panel, so its error renders there;
+    // and the failure must not leak above the next interval's editor (the
+    // mutation objects outlive the editor that shows their errors).
     givenApi({ fetchWorkspaceBudgets: [MONTHLY_CAP] });
     givenApiFailure(
       'deleteWorkspaceBudget',
@@ -752,10 +694,7 @@ describe('a failed removal', () => {
       expect(result.getByText('OpenRouter returned a server error.')).toBeTruthy()
     );
 
-    // Leave the failure where it happened — "Keep cap" is the way back to the
-    // untouched form, which stays up because the cap is still there — close
-    // the sheet, then open another interval and check the stale failure has
-    // not followed it.
+    // Leave the failure where it happened; Keep cap returns to the form.
     await fireEvent.press(result.getByTestId('budget-keep-monthly'));
     await waitFor(() => expect(result.getByTestId('budget-input-monthly')).toBeTruthy());
     await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
@@ -780,8 +719,8 @@ describe('a regular key', () => {
 describe('an unknown future reset cadence', () => {
   it('renders it read-only, humanised, and counts it as a cap', async () => {
     // The schema parses `reset_interval` as an open enum, so a cadence this
-    // app does not know ('yearly') arrives intact. It used to render no row
-    // at all and the card reported "No caps" about a set containment control.
+    // app does not know ('yearly') arrives intact and must render read-only
+    // and count as a cap, never as "No caps".
     givenApi({
       fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, reset_interval: 'yearly', limit_usd: 900 }],
     });
@@ -833,7 +772,7 @@ describe('a failing budgets read', () => {
   });
 });
 
-describe('retained empty list on failed refetch (item 24)', () => {
+describe('retained empty list on failed refetch', () => {
   it('keeps No workspaces instead of a full ErrorState', async () => {
     givenApi({ fetchWorkspaces: { data: [], totalCount: 0 } });
     const result = await renderScreen(<WorkspacesScreen />);
@@ -869,9 +808,8 @@ describe('the no-account state', () => {
 
 describe('the screen-level budget editor', () => {
   it('opens the one editor for the workspace whose row was tapped, and writes to that workspace', async () => {
-    // The editor used to be mounted inside every card. Hoisted to the screen
-    // it is driven by the selected workspace id, so opening Staging's editor
-    // must seed from — and PUT to — Staging, never the first card.
+    // The editor is screen-level, driven by the selected workspace id, so
+    // opening Staging's editor seeds from — and PUTs to — Staging.
     const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
     givenApi({
       fetchWorkspaces: { data: [WORKSPACE, second], totalCount: 2 },
@@ -921,11 +859,8 @@ describe('load more paging', () => {
   });
 
   it('drops the extra page on a credential epoch change instead of leaking account A rows into account B', async () => {
-    // The extra-page state (`extraWorkspaces` and friends) is screen-local and
-    // was only reset by a manual refresh, so a credential swap merged the
-    // previous account's page-2 rows into the new account's list. The epoch-
-    // keyed remount drops it all; this pins that the leaked "Staging" row
-    // cannot survive the swap.
+    // Page-2 state is screen-local; the epoch-keyed remount drops it on a
+    // credential swap, so the previous account's rows cannot leak across.
     const second = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
     const otherAccount = { ...WORKSPACE, id: 'w9', name: 'Other Account Workspace', slug: 'other' };
     (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
@@ -955,11 +890,8 @@ describe('load more paging', () => {
   });
 
   it('binds the paged read to a credential guard signal and aborts it on epoch change', async () => {
-    // Mirrors the members load-more guard: the client's retry loop pins the
-    // credential and replays it across 429/5xx backoff sleeps, so without a
-    // signal a wipe/disconnect mid-backoff still fired the next attempt
-    // presenting the wiped credential. The settle-time epoch check alone
-    // cannot stop that replay — the signal must abort the sleep itself.
+    // The client's retry loop pins the credential across backoff sleeps, so
+    // the fetch binds to a guard signal a wipe can abort mid-sleep.
     let capturedSignal: AbortSignal | undefined;
     const epochAtStart = useCredentialStore.getState().epoch;
     (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockImplementation(
@@ -998,7 +930,7 @@ describe('load more paging', () => {
   });
 });
 
-describe('web refresh on the scroll={false} branch (item 18)', () => {
+describe('web refresh on the scroll={false} branch', () => {
   const originalOS = Platform.OS;
 
   afterEach(() => {
@@ -1022,10 +954,8 @@ describe('the hoisted budget editor', () => {
   const STAGING = { ...WORKSPACE, id: 'w2', name: 'Staging', slug: 'staging' };
 
   it('keeps the workspace name it was opened with if the workspace leaves the list', async () => {
-    // The sheet derives its subtitle and body copy from the editing target.
-    // Deriving the name live from the refetchable list blanked it ("The most
-    //  can spend…") when a background refetch removed the workspace while
-    // the sheet was open, even though Save still targeted that workspace id.
+    // The sheet freezes its name at open; a refetch removing w1 mid-edit
+    // must not blank it.
     givenApi({ fetchWorkspaces: [WORKSPACE, STAGING] });
     const result = await renderScreen(<WorkspacesScreen />);
     await expandCard(result, 'w1');
@@ -1049,15 +979,8 @@ describe('the hoisted budget editor', () => {
   });
 
   it('does not re-render other cards when the editor opens or its budgets settle', async () => {
-    // Opening the editor flips screen state (editingTarget) and subscribes
-    // the screen to the edited workspace's budgets; neither may re-render
-    // the other visible cards. The probe is a React Profiler scoped to the
-    // w2 card subtree (see the RowGroup mock at the top of this file): it
-    // counts actual w2 commits, so removing `memo()` from WorkspaceCard —
-    // or destabilising renderItem — fails here. (The previous pin compared
-    // the expand Pressable's onPress identity, which is a useCallback in
-    // the card and therefore stable across re-renders even unmemoized: it
-    // could only ever detect a remount.)
+    // The Profiler counts actual w2 commits: removing memo() from
+    // WorkspaceCard — or destabilising renderItem — fails here.
     givenApi({ fetchWorkspaces: [WORKSPACE, STAGING] });
     const result = await renderScreen(<WorkspacesScreen />);
     await waitFor(() => expect(result.getByTestId('workspace-expand-w2')).toBeTruthy());
@@ -1081,7 +1004,7 @@ describe('the hoisted budget editor', () => {
   });
 });
 
-describe('round-5 corrections', () => {
+describe('editor copy, focus, and stale-cap states', () => {
   it('states the amount hint per period, not "per refills day"', async () => {
     const result = await openEditor('Monthly');
     expect(
@@ -1245,11 +1168,8 @@ describe('round-5 corrections', () => {
       const result = await openEditor('Monthly');
       const field = result.getByTestId('budget-input-monthly');
       await userEvent.type(field, '250');
-      // The Sheet itself calls setAccessibilityFocus on presentation
-      // (focusTitle onShow), so an uncleared spy would pass on that call
-      // alone even if the panel-swap effect were deleted. Clear it once the
-      // sheet has presented and pin both halves: no call before Cancel, and
-      // after Cancel exactly the discard heading node.
+      // The Sheet moves focus on presentation, so clear the spy first; then
+      // pin no call before Cancel and exactly the discard heading after.
       spy.mockClear();
       expect(spy).not.toHaveBeenCalled();
       await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
@@ -1259,11 +1179,8 @@ describe('round-5 corrections', () => {
         )
       );
       await waitFor(() => expect(spy.mock.calls.length).toBe(1));
-      // The one post-clear call must target the discard heading itself. The
-      // effect passes `findNodeHandle(ref) ?? ref`; in this environment
-      // findNodeHandle yields null, so the spy receives the heading ref's
-      // own instance — asserting that instance's props (label + header
-      // role) pins the target without deep-comparing a cyclic instance.
+      // findNodeHandle yields null here, so the spy receives the heading ref;
+      // asserting its label + header role pins the target.
       const discardFocused = spy.mock.calls.at(-1)?.[0] as
         { props?: Record<string, unknown> } | undefined;
       expect(discardFocused?.props?.accessibilityLabel).toBe(
@@ -1312,12 +1229,8 @@ describe('round-5 corrections', () => {
     Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
     try {
       const result = await openEditor('Monthly');
-      // iOS variant: capture the Modal's onDismiss while presented (the
-      // harness prunes a hidden Modal from the tree, and its mock never
-      // fires onDismiss itself). RN's real iOS order is: the Sheet's
-      // `visible` flips false on the stable-key instance (real Save close
-      // below), the slide-out plays, and only then does the Modal fire
-      // this prop — so fire it strictly after the flip, never before.
+      // iOS dismissal order: visible flips false, the slide-out plays, then
+      // the Modal fires onDismiss — fire it strictly after the flip.
       const fireDismiss = captureModalOnDismiss(result);
       const dismissalsBefore = mockSheetDismissals.length;
 
@@ -1393,7 +1306,7 @@ describe('round-5 corrections', () => {
   });
 });
 
-/* --------------------------- spillover: parsed echo, a11y, gates (#3/#5/#6/#11/#14) -- */
+/* --------------------------- parsed echo, a11y labels, and gates ---------------- */
 
 describe('the parsed cap amount echo', () => {
   it('echoes a decimal-comma entry at its true value before save', async () => {
@@ -1434,14 +1347,12 @@ describe('flag and row accessibility labels', () => {
   });
 });
 
-describe('credential checking states (#11)', () => {
+describe('credential checking states', () => {
   it('shows a retryable error for a settled checking failure, and the skeleton while checking without one', async () => {
     const result = await renderScreen(<WorkspacesScreen />, { tier: null });
 
-    // Settled `checking` + retained error: the selector includes this as
-    // pending, so the raw checking+error branch must run before the
-    // pending/status skeleton branch — this must render the retryable
-    // error, never a perpetual skeleton or the no-account copy.
+    // Settled checking + error must render the retryable error, never the
+    // perpetual skeleton or the no-account copy.
     const failure = new ApiError({ kind: 'offline', message: 'You are offline.' });
     await act(async () => {
       useCredentialStore.setState({
@@ -1470,7 +1381,7 @@ describe('credential checking states (#11)', () => {
   });
 });
 
-describe('the no-account Connect press (#3)', () => {
+describe('the no-account Connect press', () => {
   it('pushes Connect only once on a double press', async () => {
     const result = await renderScreen(<WorkspacesScreen />, { tier: null });
     await waitFor(() => expect(result.getByText('No account connected')).toBeTruthy());
@@ -1509,7 +1420,7 @@ describe('the no-account Connect press (#3)', () => {
   });
 });
 
-describe('load-more credential and wipe guards (#14)', () => {
+describe('load-more credential and wipe guards', () => {
   it('forces a credential verify when load-more is rejected as unauthorized', async () => {
     const originalVerify = useCredentialStore.getState().verify;
     const verifyMock = jest.fn(async () => 'failed' as const);
@@ -1563,7 +1474,7 @@ describe('load-more credential and wipe guards (#14)', () => {
   });
 });
 
-describe('round-6 pinned branches (credential invalid, logging/BYOK matrix)', () => {
+describe('credential invalid and logging/BYOK copy', () => {
   it('shows the rejected-key headline for an invalid credential', async () => {
     const result = await renderScreen(<WorkspacesScreen />);
     await act(async () => {
@@ -1668,10 +1579,7 @@ describe('round-6 pinned branches (credential invalid, logging/BYOK matrix)', ()
     const row = await waitFor(() => result.getByTestId('budget-monthly'));
     await fireEvent.press(row);
     await waitFor(() => expect(result.getByTestId('budget-input-monthly')).toBeTruthy());
-    // The refusal is scoped to non-BYOK requests first (mirroring the 'off'
-    // branch); only BYOK inclusion is hedged. Scoping the whole refusal on
-    // the BYOK condition implied the cap refuses nothing when BYOK is
-    // excluded — backwards.
+    // The refusal scopes to non-BYOK requests first; only BYOK inclusion hedges.
     expect(
       result.getByText(
         'What Production can spend per month before OpenRouter starts refusing requests that do not use your own provider keys, and possibly requests that do use them if your own provider keys count against this cap',
@@ -1696,7 +1604,7 @@ describe('round-6 pinned branches (credential invalid, logging/BYOK matrix)', ()
   });
 });
 
-describe('round-6 editor seeding and dirty state', () => {
+describe('editor seeding and dirty state', () => {
   it('seeds an exponent-form cap as plain decimal text with no phantom error', async () => {
     givenApi({ fetchWorkspaceBudgets: [{ ...MONTHLY_CAP, limit_usd: 1e21 }] });
     const result = await openEditor('Monthly');
@@ -1738,7 +1646,7 @@ describe('round-6 editor seeding and dirty state', () => {
   });
 });
 
-describe('round-6 list integrity', () => {
+describe('list integrity', () => {
   it('does not assert zero workspaces when the first load fails', async () => {
     givenApiFailure(
       'fetchWorkspaces',
@@ -1829,9 +1737,9 @@ describe('round-6 list integrity', () => {
   });
 });
 
-/* ------------- spillover: blank names, unknown totals, load-more announce (#3/#9) -- */
+/* ------------- blank names, unknown totals, load-more announce ------------- */
 
-describe('a blank workspace name (spillover #2)', () => {
+describe('a blank workspace name', () => {
   it('falls back to the slug in the card header and the budget editor copy', async () => {
     givenApi({
       fetchWorkspaces: [{ ...WORKSPACE, name: '   ' }],
@@ -1861,7 +1769,7 @@ describe('a blank workspace name (spillover #2)', () => {
   });
 });
 
-describe('load-more announcement (spillover #9)', () => {
+describe('load-more announcement', () => {
   it('announces Showing N of M when the total is known', async () => {
     const spy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
@@ -2399,16 +2307,11 @@ describe('editor dismissal return focus', () => {
     try {
       const result = await openEditor('Monthly');
       const dismissalsBefore = mockSheetDismissals.length;
-      // Real timers throughout: the Android completion is synthesised from
-      // the Sheet's `visible` falling edge after the ~300ms slide settle,
-      // so this test must wait real time for it — and must not fire the
-      // captured Modal `onDismiss` prop by hand (RN never dispatches it
-      // on Android; production rescues the chain inside Sheet.tsx).
+      // Real timers: the Android completion is synthesised from the Sheet's
+      // visible falling edge, so this test waits real time for it.
       announceSpy.mockClear();
-      // Close through the real Cancel path (untouched amount closes
-      // directly): the frozen label must survive the close commit — it used
-      // to live on the editing target nullified by that very close, so the
-      // Android announcement read `undefined` and stayed silent.
+      // Close via the real Cancel path; the frozen label must survive the
+      // close commit that nulls the editing target.
       await fireEvent.press(result.getByTestId('budget-cancel-monthly'));
       await waitFor(() => expect(result.queryByTestId('budget-input-monthly')).toBeNull());
       await waitFor(() =>
@@ -2686,8 +2589,8 @@ describe('budget rollback restore (stored-token guard)', () => {
     await userEvent.clear(field);
     await userEvent.type(field, '250');
     // The post-error refetch fails too, so only a real rollback can put the
-    // pre-patch $500 back — the old reference guard never fired (structural
-    // sharing minted a new array) and the phantom $250 stayed as truth.
+    // pre-patch $500 back (the stored-reference token, not the handed-in
+    // array structural sharing replaced).
     (mockedOpenrouter.fetchWorkspaceBudgets as jest.Mock).mockRejectedValue(
       new ApiError({ kind: 'server', message: 'OpenRouter returned a server error.' })
     );
@@ -2805,9 +2708,8 @@ describe('load-more stall remedy and stale error clearing', () => {
     await fireEvent.press(result.getByText('Load more workspaces'));
     await waitFor(() => expect(result.getByText('Load more failed badly.')).toBeTruthy());
 
-    // A successful refresh with a genuinely new page 1: the failed first
-    // load-more left extras empty and the cursor null, which used to keep
-    // the stale footer error anchored forever.
+    // A successful refresh with a genuinely new page 1 clears the stale
+    // footer error left by the failed first load-more.
     (mockedOpenrouter.fetchWorkspaces as jest.Mock).mockResolvedValue({
       data: [{ ...WORKSPACE, name: 'Production v2' }],
       totalCount: 3,
@@ -2989,11 +2891,8 @@ describe('workspace card header focus ring and identifier rows', () => {
     const result = await renderScreen(<WorkspacesScreen />);
     await waitFor(() => expect(result.getByTestId('workspace-expand-w1')).toBeTruthy());
     const header = result.getByTestId('workspace-expand-w1');
-    // The host's style prop is already resolved by RN with focused=false
-    // (and a test-env focus event does not flip Pressable's internal state),
-    // so walk the fiber chain to the header's own Pressable element and
-    // invoke the very style function RN calls with its focus state — the
-    // activity.test fiber-walk precedent for RNTL 14's host-only root.
+    // Walk to the header's Pressable element and invoke its style function
+    // with focused=true (RN resolves the host style with focused=false).
     type FiberLike = {
       type?: unknown;
       return?: FiberLike | null;
@@ -3047,10 +2946,7 @@ describe('workspace skeleton shape', () => {
       });
     });
     await waitFor(() => expect(checking.getAllByLabelText('Loading a workspace')).toHaveLength(2));
-    // Token line heights at the harness scale (fontScale 2): bodyStrong/
-    // callout 22×2=44, mono 18×2=36 — never the old glyph-size stand-ins
-    // (16/13/14 ×2 = 32/26/28). Host View styles carry the block heights
-    // (Skeleton renders a plain View with the height in its style).
+    // Token line heights at harness fontScale 2.
     const heights = findAllByType(checking.root, 'View').flatMap((node) => {
       const styleList = (
         Array.isArray(node.props.style) ? node.props.style : [node.props.style]

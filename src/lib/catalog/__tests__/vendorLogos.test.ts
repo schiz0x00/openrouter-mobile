@@ -21,13 +21,9 @@ function vendorLogoUrl(
 }
 
 /**
- * React Native's Blob `URL` simulated: `hostname` is a raw regex capture
- * over the input string (`/^https?:\/\/(?:[^@]+@)?([^:\/?#]+)/`), with no
- * WHATWG IPv4 normalisation or percent-decoding. Node's URL hides the
- * whole class of non-canonical IP spellings by normalising them to a
- * dotted quad up front, so pins for those spellings need this stub to mean
- * anything: under it, `https://127.1/` really does present hostname
- * `127.1`, exactly as on device.
+ * React Native's Blob `URL` simulated: `hostname` is a raw regex capture,
+ * with no WHATWG IPv4 normalisation — so `https://127.1/` presents hostname
+ * `127.1`, as on device (Node's URL would normalise it away first).
  */
 const RealURLForTest = URL;
 class RnLikeURL extends RealURLForTest {
@@ -57,9 +53,6 @@ class RnLikeURL extends RealURLForTest {
         let authority = rest.slice(0, authorityEnd);
         const at = authority.lastIndexOf('@');
         if (at !== -1) authority = authority.slice(at + 1);
-        // A port colon after an IPv6 bracket is consumed by the same
-        // separator scan above only when it precedes any `/`; brackets keep
-        // their colons in practice for the spellings exercised here.
         return authority.toLowerCase();
       },
     });
@@ -75,6 +68,20 @@ function withRnLikeUrl(run: () => void): void {
   }
 }
 
+/** Runs `run` with an `encodeURIComponent` that throws `URIError` on `marker`. */
+function withThrowingEncode(marker: string, run: () => void): void {
+  const realEncode = globalThis.encodeURIComponent;
+  globalThis.encodeURIComponent = ((value: string) => {
+    if (value.includes(marker)) throw new URIError('URI malformed');
+    return realEncode(value);
+  }) as typeof encodeURIComponent;
+  try {
+    run();
+  } finally {
+    globalThis.encodeURIComponent = realEncode;
+  }
+}
+
 describe('normalizeVendor', () => {
   it('folds the author slug, the provider name and the variant prefix together', () => {
     expect(normalizeVendor('aion-labs')).toBe('aionlabs');
@@ -84,8 +91,6 @@ describe('normalizeVendor', () => {
   });
 
   it('keeps fully non-ASCII names instead of collapsing them to an empty key', () => {
-    // CJK/Arabic/Cyrillic provider names stripped to '' on both the build
-    // and lookup side under the old [^a-z0-9] class, so no spelling resolved.
     expect(normalizeVendor('中文实验室')).toBe('中文实验室');
     expect(normalizeVendor('مختبر النماذج')).toBe('مختبرالنماذج');
     expect(normalizeVendor('Лаборатория')).toBe('лаборатория');
@@ -97,8 +102,6 @@ describe('normalizeVendor', () => {
   });
 
   it('coerces a non-string name to no key instead of throwing', () => {
-    // A malformed provider record must never throw `name.trim is not a
-    // function` in every VendorLogo reading the map.
     for (const bad of [42, null, undefined, {}, [], true]) {
       expect(() => normalizeVendor(bad as unknown as string)).not.toThrow();
       expect(normalizeVendor(bad as unknown as string)).toBe('');
@@ -173,8 +176,7 @@ describe('initialsForVendor segmenter caching', () => {
     expect(mod.initialsForVendor('openai')).toBe('O');
     expect(constructions).toBe(0);
 
-    // Non-ASCII names share the single lazily-built segmenter; repeats hit
-    // the initials memo instead of segmenting again.
+    // Non-ASCII names share the single lazily-built segmenter.
     expect(mod.initialsForVendor('中文实验室')).toBe('中');
     expect(mod.initialsForVendor('中文实验室')).toBe('中');
     expect(mod.initialsForVendor('Лаборатория ИИ')).toBe('ЛИ');
@@ -195,7 +197,7 @@ describe('initialsForVendor segmenter caching', () => {
     expect(mod.initialsForVendor('中文实验室')).toBe('中');
     expect(mod.initialsForVendor('🚀')).toBe('🚀');
     expect(mod.initialsForVendor('مختبر النماذج')).toBe('ما');
-    // The failure is memoized: later non-ASCII calls do not retry construction.
+    // The failure is memoized: later calls do not retry construction.
     expect(attempts).toBe(1);
   });
 
@@ -289,28 +291,22 @@ describe('buildProviderIconMap', () => {
   it('lets a lab the table does not know resolve from the live list', () => {
     expect(vendorLogoUrl('new-lab', icons)).toBe('https://openrouter.ai/images/icons/NewLab.svg');
     const candidates = vendorLogoCandidates('remote-lab', icons);
-    // External icon URLs are proxied-only now (item 51): the raw third-party
-    // URL is never fetched directly, so no device IP leaks to that host.
+    // External URLs are proxied only: never fetched directly.
     expect(candidates).toHaveLength(1);
     expect(candidates[0]).toContain('/image-proxy?url=');
     expect(candidates[0]).not.toMatch(/^https:\/\/t0\.gstatic\.com/);
   });
 
   it('memoizes the build behind the providers array identity', () => {
-    // The `select` that calls this re-runs per render; the same array
-    // reference (structural sharing) must return the same map object so
-    // subscribers do not re-render on a rebuild that changed nothing.
     expect(buildProviderIconMap(providers)).toBe(icons);
     const rebuilt = buildProviderIconMap([...providers]);
     expect(rebuilt).not.toBe(icons);
     expect(rebuilt).toEqual(icons);
-    // …and the single-entry cache now keys on the new reference.
+    // The single-entry cache now keys on the new reference.
     expect(buildProviderIconMap(providers)).not.toBe(icons);
   });
 
   it('resolves a fully non-ASCII provider name from the live list', () => {
-    // Build and lookup share `normalizeVendor`; with the ASCII-only class
-    // both keyed '' and the provider's icon was recorded under no key.
     const map = buildProviderIconMap([
       { slug: 'unknown-slug', displayName: '中文实验室', icon: { url: '/images/icons/CJK.svg' } },
     ]);
@@ -320,8 +316,6 @@ describe('buildProviderIconMap', () => {
   });
 
   it('skips rows whose slug/displayName/name is not a string instead of throwing', () => {
-    // One malformed record must not blank every logo: the bad spellings are
-    // skipped (no '' key, no throw) and a well-formed sibling still records.
     const bad = [
       { slug: 42, displayName: 'Numeric Slug', name: 'NumericSlug', icon: { url: '/i/N.svg' } },
       {
@@ -337,9 +331,7 @@ describe('buildProviderIconMap', () => {
       map = buildProviderIconMap(bad);
     }).not.toThrow();
     expect(Object.hasOwn(map ?? {}, '')).toBe(false);
-    // Only the non-string spellings are skipped: the numeric-slug row's
-    // string displayName/name still record, and the object/array spellings
-    // of the second row add no keys while its string slug does.
+    // Only the non-string spellings are skipped; string spellings still record.
     expect(map?.['numericslug']).toBe('/i/N.svg');
     expect(map?.['objectname']).toBe('/i/O.svg');
     expect(map?.['goodlab']).toBe('/images/icons/Good.svg');
@@ -408,13 +400,8 @@ describe('icon URL hardening', () => {
   });
 
   it('rejects non-canonical IP spellings that a WHATWG fetcher normalises to private addresses', () => {
-    // Each of these is read by a WHATWG parser (the image-proxy's server
-    // fetcher) as 127.0.0.1 or 169.254.169.254. On native, RN's Blob URL
-    // never normalises them, so a denylist matching only canonical
-    // dotted-quads / single integers / single hex tokens lets them through
-    // to the proxy. The predicate must reject the spellings themselves:
-    // short forms, single-short last labels, hex-first-label, octal, and
-    // percent-encoded digits.
+    // Each reads as 127.0.0.1 / 169.254.169.254 to a WHATWG parser; native's
+    // URL never normalises them, so the spellings themselves must be denied.
     const spellings = [
       'https://127.1/icon.png',
       'https://127.0.1/icon.png',
@@ -430,11 +417,7 @@ describe('icon URL hardening', () => {
     for (const bad of spellings) {
       expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
     }
-    // The same spellings under RN's raw-hostname URL (Jest's WHATWG parser
-    // would otherwise normalise them before the predicate ever sees them),
-    // direct and nested: as an image-proxy `url=` target and as a
-    // faviconV2 inner target the layer the proxy actually fetches must be
-    // the layer that was rejected.
+    // Same spellings under RN's raw-hostname URL, direct and nested.
     withRnLikeUrl(() => {
       for (const bad of spellings) {
         expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
@@ -469,18 +452,13 @@ describe('icon URL hardening', () => {
     expect(vendorLogoCandidates('new-lab', { newlab: ' ' }, 'provider')).toEqual([]);
     expect(vendorLogoCandidates('new-lab', { newlab: '' }, 'provider')).toEqual([]);
     expect(vendorLogoCandidates('new-lab', { newlab: '  \n\t ' }, 'provider')).toEqual([]);
-    // Not recorded by the map build either: a truthy ' ' must not become a
-    // provider's recorded icon.
+    // Not recorded by the map build either.
     const map = buildProviderIconMap([{ slug: 'blank-lab', icon: { url: ' ' } }]);
     expect(Object.hasOwn(map, 'blanklab')).toBe(false);
     expect(vendorLogoCandidates('blank-lab', map, 'provider')).toEqual([]);
   });
 
   it('rejects a double-nested proxy whose innermost target is private', () => {
-    // The unwrap-one-layer hole: the outer layer is first-party, the middle
-    // layer is another proxy, and only the innermost target is the
-    // link-local metadata address. Validating one layer and short-circuiting
-    // first-party inners accepted this live.
     const innermost = encodeURIComponent('http://169.254.169.254/latest/meta-data');
     const middle = encodeURIComponent(
       `https://openrouter.ai/api/frontend/v1/image-proxy?url=${innermost}`
@@ -506,9 +484,6 @@ describe('icon URL hardening', () => {
   });
 
   it('validates the faviconV2 inner url= target, not just its size', () => {
-    // The gstatic `url=` parameter is the actual fetch target. A private or
-    // plaintext inner must reject whether the favicon URL arrives bare,
-    // proxied, or nested inside a first-party proxy URL.
     for (const bad of [
       'https://t0.gstatic.com/faviconV2?url=http://169.254.169.254/latest/meta-data&size=256',
       'https://t0.gstatic.com/faviconV2?url=https://127.0.0.1/icon.png&size=256',
@@ -551,9 +526,6 @@ describe('icon URL hardening', () => {
   });
 
   it('rejects empty-label respellings of denied hosts', () => {
-    // A resolver treating stray dots as root-relative FQDN markers reads
-    // each of these as the denied host in the existing single-label /
-    // metadata test, even though every label check misses the respelling.
     for (const bad of [
       'https://.metadata.google/icon.png',
       'https://metadata..google/icon.png',
@@ -591,15 +563,9 @@ describe('icon URL hardening', () => {
 });
 
 describe('malformed icon URLs under RN URL semantics', () => {
-  // Node's URL tolerates malformed %-escapes in search params and replaces
-  // lone surrogates with U+FFFD, so neither throw below can happen in Jest
-  // unaided. On native both throw `URIError`: RN's `URLSearchParams`
-  // decodeURIComponent's every pair up front, and its `encodeURIComponent`
-  // rejects a lone surrogate the record sanitiser let through. The stubs
-  // reintroduce each throw at the same boundary production touches, and
-  // the contract asserted is the module's own: a malformed record yields
-  // no candidate (falling back to the other source / initials), never a
-  // throw out of the render-path `vendorLogoCandidates` call.
+  // Node's URL never throws on malformed %-escapes / lone surrogates; native
+  // does. The stubs reintroduce each throw; the contract is fallback, never
+  // a throw out of the render-path `vendorLogoCandidates` call.
   it('falls back when searchParams decoding throws URIError on a lone-% proxy URL', () => {
     const badProxy =
       'https://openrouter.ai/api/frontend/v1/image-proxy?url=https://example.com/icon.png%';
@@ -620,33 +586,19 @@ describe('malformed icon URLs under RN URL semantics', () => {
 
   it('falls back when encodeURIComponent throws URIError on a lone-surrogate icon URL', () => {
     const bad = `https://cdn.example.com/${String.fromCharCode(0xd800)}.png`;
-    const realEncode = globalThis.encodeURIComponent;
-    globalThis.encodeURIComponent = ((value: string) => {
-      if (value.includes('cdn.example.com')) throw new URIError('URI malformed');
-      return realEncode(value);
-    }) as typeof encodeURIComponent;
-    try {
+    withThrowingEncode('cdn.example.com', () => {
       expect(() => vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).not.toThrow();
       expect(vendorLogoCandidates('new-lab', { newlab: bad }, 'provider')).toEqual([]);
       expect(vendorLogoCandidates('anthropic', { anthropic: bad }, 'provider')).toEqual([
         'https://openrouter.ai/images/icons/Anthropic.svg',
       ]);
-    } finally {
-      globalThis.encodeURIComponent = realEncode;
-    }
+    });
   });
 
   it('falls back to the live list when the static source itself throws', () => {
-    // `voyageai` resolves through the static table's site source, whose
-    // proxied-favicon encoding throws under this stub; the live-list
-    // candidate (whose encoding does not touch the stubbed marker) must
-    // still be offered.
-    const realEncode = globalThis.encodeURIComponent;
-    globalThis.encodeURIComponent = ((value: string) => {
-      if (value.includes('faviconV2')) throw new URIError('URI malformed');
-      return realEncode(value);
-    }) as typeof encodeURIComponent;
-    try {
+    // `voyageai`'s static source encodes a favicon URL (throws under the
+    // stub); the live-list candidate must still be offered.
+    withThrowingEncode('faviconV2', () => {
       const candidates = vendorLogoCandidates(
         'voyageai',
         { voyageai: 'https://cdn.example.com/icon.png' },
@@ -654,9 +606,7 @@ describe('malformed icon URLs under RN URL semantics', () => {
       );
       expect(candidates).toHaveLength(1);
       expect(candidates[0]).toContain('/image-proxy?url=');
-    } finally {
-      globalThis.encodeURIComponent = realEncode;
-    }
+    });
   });
 });
 
@@ -718,13 +668,10 @@ describe('loaded-mark cache and clearVendorLogoCaches', () => {
 
     expect(LOADED_URIS.size).toBe(0);
     expect(loadedEpoch()).toBe(epochBefore + 1);
-    // The provider-icon memo is dropped: the same array identity rebuilds a
-    // fresh (equal) map instead of handing back the pre-clear one.
+    // Both memos are dropped: same identities rebuild fresh (equal) results.
     const rebuilt = buildProviderIconMap(providers);
     expect(rebuilt).not.toBe(icons);
     expect(rebuilt).toEqual(icons);
-    // The candidate memo is dropped with it: even the *same* icons identity
-    // recomputes a fresh candidate list instead of returning the cached one.
     const freshCandidates = vendorLogoCandidates('clear-lab', icons);
     expect(freshCandidates).not.toBe(candidates);
     expect(freshCandidates).toEqual(candidates);

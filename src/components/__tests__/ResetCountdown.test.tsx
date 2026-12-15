@@ -1,9 +1,5 @@
-/**
- * `ResetCountdown` pauses its minute tick while its tab is blurred and
- * snaps to the wall clock on refocus — the same contract as
- * `FreshnessNote`, for the same reason: NativeTabs keeps blurred tabs
- * mounted, and a countdown nobody can see should not wake the JS thread.
- */
+/** `ResetCountdown` pauses its tick while blurred/backgrounded and snaps
+ * to the wall clock on refocus/foreground. */
 
 import { act, render, screen } from '@testing-library/react-native';
 import React from 'react';
@@ -71,10 +67,8 @@ describe('ResetCountdown focus pausing', () => {
   });
 
   it('does not tick while the app is backgrounded, even when focused, and snaps on foreground', async () => {
-    // Navigation focus is unchanged by backgrounding, so the app-active gate
-    // is the half of the pause contract this pins: a focused countdown must
-    // still go quiet when the app itself is not on screen. Kept last in the
-    // suite because it replaces `AppState.addEventListener` wholesale.
+    // Pins the app-active gate (focus unchanged by backgrounding). Last in
+    // the suite: it replaces `AppState.addEventListener` wholesale.
     const listeners: ((state: string) => void)[] = [];
     const spy = jest.spyOn(AppState, 'addEventListener').mockImplementation(((
       _type: string,

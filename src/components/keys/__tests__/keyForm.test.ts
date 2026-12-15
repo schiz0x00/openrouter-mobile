@@ -1,13 +1,6 @@
 /**
- * Shared key-form copy pins.
- *
- * `resetCaption` is the one refill explanation both key screens render (the
- * Keys tab's create sheet and the detail screen's edit form): two inline
- * copies of it had already drifted once, so the
- * wording is pinned here in the module that owns it. The uncapped-label pin
- * guards the consolidation the same way — `UNCAPPED_TERM` must stay the
- * canonical `NO_SPEND_CAP_LABEL` from `lib/format/numbers`, never a second
- * literal that can drift from the meter's statement.
+ * Shared key-form copy pins: `resetCaption` wording and the canonical
+ * uncapped label, so the two key screens cannot drift apart.
  */
 
 import { NO_SPEND_CAP_LABEL } from '../../../lib/format/numbers';
@@ -48,16 +41,12 @@ describe('uncapped wording', () => {
   });
 
   it('dashes a capped key whose spend was never reported instead of fabricating $0', () => {
-    // Compact `formatMoney`: a capped key with `usage` and `limit_remaining`
-    // both unreported has no numerator — `formatMoney(null)` is the em dash,
-    // where a coerced usage of 0 would read "$0.00 of $50.00".
+    // No spend reported: dash, never fabricate $0.
     expect(capMeterCaption({ usage: null, limit: 50, limit_remaining: null })).toBe('— of $50.00');
   });
 
   it('returns the caption half, "Spend cap", for the defensive uncapped branch', () => {
-    // Both callers gate on capped, so this is unreachable in the app; the
-    // caption paired with a no-limit meter value must not repeat the
-    // "No spend cap" statement the value line already makes.
+    // Unreachable in the app (callers gate on capped); must not repeat the label.
     expect(capMeterCaption({ usage: 10, limit: null })).toBe('Spend cap');
   });
 });
@@ -106,10 +95,8 @@ describe('capKeyNameForSubmit', () => {
   });
 
   it('drops unpaired surrogates instead of preserving them like the display cap', () => {
-    // `for…of` yields a lone surrogate as its own "code point" in
-    // D800–DFFF; a valid pair never does. Lone surrogates already in
-    // state (platform maxLength truncation) must not reach the server,
-    // where JSON escaping would store them as U+FFFD.
+    // Lone surrogates (e.g. from platform maxLength) must not reach the
+    // server, where JSON escaping would store them as U+FFFD.
     expect(capKeyNameForSubmit('ab\uD83Dcd')).toBe('abcd');
     expect(capKeyNameForSubmit('\uDE00x')).toBe('x');
     // A dropped surrogate does not count toward the cap.

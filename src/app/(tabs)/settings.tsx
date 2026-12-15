@@ -1,28 +1,10 @@
 /**
  * Settings — account, appearance, data, security, disconnect, about.
  *
- * Two things this screen is for.
- *
- * The first is the account card: the app's central fact is *which kind of key
- * is connected*, and that fact is not a detail — a regular key and a Management
- * key unlock different halves of the product. So the tier is stated plainly,
- * and the exact capability set that follows from it is listed, rather than
- * leaving the user to discover it as a locked screen three tabs away. That
- * card opens the ACCOUNT group, because it is the screen's reason to exist;
- * the Organization admin links used to sit above it, so the first thing most
- * users saw was four greyed-out rows belonging to the other key type.
- *
- * The second is security, and the rule there is honesty over reassurance. The
- * platform keychain raises the bar against casual extraction; it does not draw
- * a boundary. Uninstalling does not reliably revoke an iOS key. A Management
- * key is full account-admin access. This screen says all of that — visibly in
- * a line or two, and in full behind a disclosure — because a settings screen
- * that only reassures is worse than one that does not exist.
- *
- * Prose budget: every explainer here is at most two visible lines. Clarity
- * that needs more than that goes behind `Disclosure`, so the controls a user
- * came to act on (Re-verify, Theme, the unlisted-apps toggle) outrank the
- * essays around them instead of blending into one grey wall.
+ * The account card leads: which kind of key is connected determines what
+ * the app can do. Security copy states limits plainly (the keychain is not
+ * a boundary; uninstall is not a revoke; a Management key is account-admin),
+ * with detail behind disclosures so controls stay above the essays.
  */
 
 import { useOpenExternal } from '../../lib/external';
@@ -116,7 +98,7 @@ import {
 
 const APP_VERSION = Constants.expoConfig?.version ?? 'unknown';
 
-/** Hoisted: recomputing these on every root render was pure waste. */
+/** Computed once: the header list never changes. */
 const ATTRIBUTION_ENTRIES = Object.entries(ATTRIBUTION_HEADERS);
 
 const THEME_OPTIONS: readonly { value: ThemePreference; label: string }[] = [
@@ -127,9 +109,7 @@ const THEME_OPTIONS: readonly { value: ThemePreference; label: string }[] = [
 
 interface TierCopy {
   title: string;
-  /** Visible unlocks line — two lines at most. */
   unlocks: string;
-  /** Visible cannot line — two lines at most, secondary tone (see below). */
   cannot: string;
 }
 
@@ -149,22 +129,9 @@ const TIER_COPY: Record<CredentialTier, TierCopy> = {
 };
 
 /**
- * What the connected **key** can do on OpenRouter's API — not what this app
- * does with it.
- *
- * The distinction is load-bearing for one row. `completions.send` is a real
- * capability of a regular inference key and a real impossibility for a
- * Management key, but this app has no completions surface at all, so "Run
- * completions" under a heading about what the API can tell *this app* reads as
- * a promise the app cannot keep. The summary below therefore lists only what
- * this app surfaces for the connected tier, and the About disclosure repeats
- * the distinction so the table cannot be skimmed into a claim about the
- * product.
- *
- * One summary card, check glyphs in the tertiary tone, labels in secondary:
- * the previous eight rows spent bright success green and undifferentiated
- * "Unlocked" labels on a binary fact the user checks once, and a plus glyph
- * read as "add" rather than "granted".
+ * Capabilities this app surfaces for the connected tier. `completions.send`
+ * is excluded from the granted list (the app has no completions screen);
+ * for a Management key it appears in the not-available line instead.
  */
 const CAPABILITY_ROWS: readonly { capability: Capability; label: string }[] = [
   { capability: 'key.introspect', label: 'Your key usage and limits' },
@@ -195,18 +162,15 @@ const CAPABILITY_SHORT: Partial<Record<Capability, string>> = {
 };
 
 /**
- * Public, credential-free cache entries the account refresh must spare:
- * the models catalog, provider icons and public model records. Exact
- * prefixes, so the credential-scoped `['models','user',…]` entry (which the
- * app does not currently read) is NOT spared by a blanket `models` prefix.
+ * Public cache entries the account refresh spares. Exact prefixes, so the
+ * credential-scoped `['models','user',…]` entry is not spared by accident.
  */
 
 export default function SettingsScreen() {
   const theme = useTheme();
   const [preference, setPreference, themePersistFailed] = useThemePreference();
-  // The preference genuinely applies: ThemeProvider persists it and resolves
-  // every palette from it, so the Segmented stays a real control — with a
-  // caption that says it applies now, instead of undercutting itself.
+  // The choice applies immediately: ThemeProvider persists it and resolves
+  // every palette from it.
   const setHiddenFromMarketplace = useAppVisibilityStore((s) => s.setHidden);
   const queryClient = useQueryClient();
 
@@ -216,32 +180,22 @@ export default function SettingsScreen() {
   const verify = useCredentialStore((s) => s.verify);
   const disconnect = useCredentialStore((s) => s.disconnect);
 
-  // Retry-After gate (#5/#6): while the store error's server-named wait is
-  // still running, Re-verify, the DATA & PRIVACY refresh button and
-  // pull-to-refresh must all disarm. The tick lives in those leaf
-  // consumers only (`useRetryWaiting` from AccountSectionContent,
-  // DataPrivacyRefresh and SettingsScreenShell), never in this root — a
-  // root tick re-rendered the whole ten-section tree every second of the
-  // final minute. The root's refresh handler still refuses early retries
-  // outright (see `refresh`), so no path bypasses the wait either way.
+  // Retry-After ticks live only in leaf consumers (useRetryWaiting), never
+  // the root, so a wait does not re-render the whole tree each second. The
+  // root refresh handler still refuses early retries outright.
 
   const [dataNote, setDataNote] = useState<{ text: string; tone: TextTone } | null>(null);
   const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
   const [disconnectError, setDisconnectError] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  // Sheet return-focus targets: Button forwards its ref to the host
-  // Pressable (Button.tsx), so the refs attach directly to the Buttons.
-  // Sheet moves accessibility focus back to that host (and announces its
-  // label) when the sheet dismisses; a plain View wrapper is not an
-  // accessibility element on iOS and is unfocusable on web, so it would
-  // silently break restoration.
+  // Button forwards its ref to its host Pressable, so refs attach directly:
+  // Sheet restores accessibility focus to that host on dismiss.
   const disconnectInvokerRef = React.useRef<View | null>(null);
   const deleteInvokerRef = React.useRef<View | null>(null);
 
-  // Per-capability gating (`useCan` x4) lives in OrganizationSection, which
-  // subscribes locally so tier flips do not re-execute the whole root (#7).
-  // Epoch subscription drives the stale-note clearing below (#22).
+  // Capability gating lives in OrganizationSection (local useCan) so tier
+  // flips do not re-execute the root.
   const epoch = useCredentialStore((s) => s.epoch);
   const [deleting, setDeleting] = useState(false);
   const [deleteResult, setDeleteResult] = useState<ClearAllResult | null>(null);
@@ -249,12 +203,9 @@ export default function SettingsScreen() {
   const prevProfileRef = React.useRef<typeof profile>(null);
   const prevEpochRef = React.useRef(epoch);
   React.useEffect(() => {
-    // #22: clear stale wipe/refresh notes on credential-episode change, not
-    // only on null->non-null. connect() bumps the epoch while retaining the
-    // old profile during its check, then swaps in the new one — so a note
-    // from account A survived under account B. A wipe's disconnect bumps
-    // the epoch too, but with profile null, so the just-set delete result
-    // survives until reconnect (the null->non-null clear below).
+    // Clear stale notes when the episode changes (epoch bump), not only on
+    // null->non-null: connect() bumps the epoch while retaining the old
+    // profile, so account A's note would survive under account B.
     const episodeChanged = prevEpochRef.current !== epoch;
     prevEpochRef.current = epoch;
     if (profile !== null && (prevProfileRef.current === null || episodeChanged)) {
@@ -262,24 +213,16 @@ export default function SettingsScreen() {
       setDeleteResult(null);
       setWipeHadKey(false);
     } else if (episodeChanged && prevProfileRef.current !== null && profile === null) {
-      // Episode *end* (#7 residual): a foreground verify that rejects the
-      // stored key bumps the epoch and nulls the profile, so the branch
-      // above never runs and a prior session's success note survived into
-      // the invalid episode under "That key was rejected". Clear only the
-      // refresh note here — never `deleteResult`/`wipeHadKey`: a wipe's own
-      // disconnect also lands profile→null on an epoch bump, and its
-      // just-set result (written after that bump) must survive.
+      // Episode *end*: clear only the refresh note. Never deleteResult/
+      // wipeHadKey — a wipe's own disconnect also lands here, and its
+      // just-set result must survive.
       setDataNote(null);
     }
     prevProfileRef.current = profile;
   }, [profile, epoch]);
 
-  // Single-entry latch for every push on this screen (#5): Button/ListRow do
-  // not debounce, so a double-tap during a slow transition stacked duplicate
-  // screens — worst on /connect, whose buried copy carries independent
-  // pasted-secret state. One ref guards every site below and resets only on
-  // a focus *regain* (the ManagementGate/Overview precedent), so a fast
-  // legitimate round-trip is never blocked.
+  // Single-entry latch: one push per focus, so a double-tap cannot stack
+  // duplicate screens. Resets only on focus regain.
   const pushedRef = React.useRef(false);
   useFocusEffect(
     useCallback(() => {
@@ -301,41 +244,19 @@ export default function SettingsScreen() {
     [pushOnce]
   );
 
-  // External-link failures stay *visible* (#8 residual of #239): the spoken
-  // announcement alone left a sighted user staring at a dead row. The failed
-  // destination renders as a warning caption under the tapped row/button
-  // (the ErrorState precedent) and clears on the next attempt or success.
-  // The shared `useOpenExternal` hook owns the settlement token: its token
-  // gates the *spoken* announcement as well as the visible note, and bumps
-  // once more on unmount — the hand-rolled token this replaced gated only
-  // the note, so a slow first failure spoke its destination over a later
-  // press's successful open. `clearOnStart` keeps the Settings shape (the
-  // stale note dismisses at the next attempt, not its success). The
-  // hook's `noteKey` (destination by default) keys the note by tapped row:
-  // several rows share one destination, and a failure note under every one
-  // of them would read as three errors, not one. `announce` is a module
-  // function (stable identity), so `open` stays stable for the memoized
-  // account section below.
+  // Failed external opens show a visible note under the tapped row (not
+  // speech alone) and clear on the next attempt. The hook owns the
+  // settlement token gating both the note and the announcement; `noteKey`
+  // keys the note by row, since several rows share one destination.
   const { open: openExternalVisible, failedDest: failedExternalDest } = useOpenExternal({
     say: announce,
     clearOnStart: true,
   });
 
-  // Theme persistence failure announces on its false→true edge (#0), the
-  // appVisibility sibling's contract: the caption flip is otherwise silent
-  // to a screen-reader user. Two gates the sibling already has, adopted
-  // here: (1) focused + app-active — NativeTabs keeps Settings mounted, so
-  // an ungated effect spoke over the focused tab (or a backgrounded app)
-  // during the retry window, and advanced the ref so it stayed silent on
-  // return; while inactive the ref is NOT advanced, so the edge speaks
-  // once, on screen. `useTabFocused`/`useIsAppActive` bail via
-  // `useSyncExternalStore` snapshots, so subscribing at the root costs no
-  // re-render churn after they settle. (2) Only a genuine device write
-  // failure is *spoken*: post-wipe write suppression is wipe-caused, not a
-  // device failure, and announcing it as one spoke over the wipe's own
-  // "Deleted…" result. The caption below still shows the suppressed state
-  // while Settings is on screen, and flush-on-lift saves the choice on
-  // reconnect, so there is no failure left to announce.
+  // Announce a theme save failure on its false->true edge, only while this
+  // tab is focused and the app is active (the ref is not advanced while
+  // inactive, so it speaks once on return). Post-wipe suppression is not a
+  // device failure and is never announced as one.
   const themeTabFocused = useTabFocused();
   const themeAppActive = useIsAppActive();
   const themeWritesSuppressed = isAppStorageWriteSuppressed();
@@ -354,76 +275,42 @@ export default function SettingsScreen() {
   const checking = status === 'checking';
   const [bulkRefreshing, setBulkRefreshing] = useState(false);
 
-  // Blurred-tab gate, following the `useTabWarm` pattern the other tabs use
-  // to hold their first fetches: `NativeTabs` mounts every tab at launch, so
-  // without it this screen's heavy tree — ten sections, disclosures and both
-  // destructive sheets — rendered on cold start even if Settings was never
-  // opened. Settings has no queries of its own to enable-gate (it reads the
-  // credential store and theme), so deferring the tree until warm — first
-  // focus, or `useTabWarm`'s settled latch — is the whole gate; the light
-  // placeholder below is all that renders before then. Warmth latches and
-  // never un-renders the tree.
+  // NativeTabs mounts every tab at launch; defer the heavy tree until warm
+  // (first focus). Warmth latches and never un-renders.
   const warm = useTabWarm();
 
   /**
-   * The one refresh behaviour, shared by pull-to-refresh and the DATA & PRIVACY
-   * button: re-verify the credential first, then — only when the probe did not
-   * fail — invalidate the matching account queries (public catalog and key-info
-   * spared) and refetch them. A failed probe skips invalidation entirely. The
-   * identity card's Re-verify is a different, narrower action (check the stored
-   * key only) and says so in its hint and caption.
+   * Shared refresh (pull-to-refresh and the DATA & PRIVACY button): re-verify,
+   * then — only if the probe did not fail — invalidate account queries
+   * (public catalog and key-info spared) and refetch. A failed probe skips
+   * invalidation. Re-verify on the account card only checks the key.
    */
   const refreshInFlightRef = React.useRef(false);
   const refresh = useCallback(async () => {
-    // Retry-After gate (#5): the handler itself refuses while the store
-    // error's server-named wait is still running — pull-to-refresh and the
-    // DATA & PRIVACY button both land here, so neither can bypass the
-    // account card's ErrorState countdown from the same screen. The
-    // disabled controls above are the visible half; this is the
-    // correctness layer for any path that still reaches the handler.
+    // Refuse while the store error's server-named wait runs: neither
+    // pull-to-refresh nor the button may bypass the card's countdown.
     const currentError = useCredentialStore.getState().error;
     if (currentError && retryAfterRemainingMs(currentError) > 0) return;
-    // A disconnect already in flight at entry claimed its supersession
-    // token before this refresh captures the counter below, so the
-    // claim-delta check cannot see it; same-screen initiation is blocked
-    // by disabling the openers while bulkRefreshing, but another screen
-    // can start one — bail on the exported in-flight probe instead of
-    // probing/invalidating under a dying session.
+    // A disconnect started on another screen claimed its token before the
+    // counter below is captured, so the claim-delta check cannot see it.
     if (isCredentialDisconnectInFlight()) return;
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
     setDataNote(null);
     setBulkRefreshing(true);
-    // Epoch guard (#9): capture the credential epoch (not verify()'s
-    // supersession token, which verify itself claims). If a reconnect or
-    // disconnect supersedes this refresh while its probe is in flight, the
-    // epoch moves and the late settle must neither invalidate nor announce
-    // a result computed for the previous account.
+    // Epoch guard: if a reconnect/disconnect supersedes this refresh while
+    // its probe is in flight, the late settle must not invalidate or
+    // announce for the previous account.
     const refreshEpoch = useCredentialStore.getState().epoch;
     const epochChanged = () => useCredentialStore.getState().epoch !== refreshEpoch;
-    // Claim-time supersession guard: the epoch only moves when a superseding
-    // credential operation *settles*, but supersession is claimed at
-    // operation *start* (disconnect claims its token before its first
-    // await; the wipe claims one synchronously). A disconnect/wipe started
-    // while this refresh's probe is in flight therefore leaves the epoch
-    // untouched for the whole probe, and the epoch check alone let the
-    // refresh invalidate account queries mid-wipe/mid-disconnect. Capture
-    // the claim counter at entry: `verify()` itself claims exactly one
-    // token when it probes, so a *skipped* probe is superseded-by-claim
-    // only when the counter advanced by more than verify's own claim (a
-    // second claim landed during the probe) — a skipped outcome with a
-    // single advance is verify's claim followed by its internal superseded
-    // check or the no-secret path, both handled by the status branches
-    // below. (A disconnect already in flight at entry is refused by the
-    // `isCredentialDisconnectInFlight` bail above; the Disconnect/
-    // Delete-all openers are also disabled while `bulkRefreshing`, so
-    // this screen cannot start one mid-refresh either.)
+    // Claim-time guard: supersession is claimed at operation start, but the
+    // epoch moves only at settle. verify() claims exactly one token, so a
+    // skipped probe is superseded-by-claim only when the counter advanced
+    // by more than one (a second claim landed during the probe).
     const refreshSupersession = currentCredentialSupersession();
     const preRefreshErrorMessage = currentError?.message ?? null;
-    // #24: Settings' own refresh retries the gated visibility read, instead
-    // of leaving recovery to an undiscoverable foreground sweep. The
-    // store's own `readFailed` now drives the attribution detail for both
-    // the launch read and this retry — no screen-local retry flag.
+    // Retry the gated visibility read here too, so recovery does not depend
+    // on an undiscoverable foreground sweep.
     void useAppVisibilityStore.getState().hydrate();
     let outcome: string = 'skipped';
     let matchedRefreshKeys: readonly (readonly unknown[])[] = [];
@@ -431,17 +318,10 @@ export default function SettingsScreen() {
       outcome === 'skipped' && currentCredentialSupersession() > refreshSupersession + 1;
     try {
       outcome = await verify();
-      // Only refetch account data when the probe did not fail; invalidating
-      // after a rejected key is wasted work. A skipped probe (already
-      // checking, same epoch) still refreshes the data it can. A probe
-      // superseded by a credential change returns 'skipped' too — with a
-      // moved epoch if the superseding operation already settled, or with
-      // a doubly-advanced claim counter if it is still in flight — and
-      // neither path must invalidate under (or against) the new account.
+      // Only refetch when the probe did not fail. A skipped probe still
+      // refreshes, unless it was superseded (epoch moved, or claim delta).
       if (!epochChanged() && !supersededByClaim() && outcome !== 'failed') {
-        // #8: precompute the matched keys (invalidateQueries does not return
-        // them) so the verdict below can be scoped to this refresh instead
-        // of flagging any stale inactive error anywhere in the cache.
+        // Precompute matched keys so the verdict is scoped to this refresh.
         const refreshPredicate = (q: { queryKey: readonly unknown[] }) =>
           !isPublicQueryKey(q.queryKey) && !(q.queryKey[0] === 'key' && q.queryKey[1] === 'info');
         matchedRefreshKeys = queryClient
@@ -456,25 +336,13 @@ export default function SettingsScreen() {
     } finally {
       refreshInFlightRef.current = false;
       setBulkRefreshing(false);
-      // Superseded mid-refresh: the epoch-change effect already cleared
-      // stale notes for the new account; writing this refresh's verdict
-      // now would leave a wrong note under it with nothing to clear it.
-      // The claim-counter half catches a superseding operation that
-      // claimed at start but has not settled (epoch unmoved) by now.
+      // Superseded mid-refresh: writing this verdict would leave a wrong
+      // note under the new account.
       if (epochChanged() || supersededByClaim()) return;
       const after = useCredentialStore.getState();
-      // The partial scan runs for *every* verdict branch that claims data
-      // was refreshed — the verified branch and the skipped branch alike.
-      // Gating it to `verified` let a skipped probe announce unqualified
-      // success after `settleOrPaused` resolved early with refetches
-      // paused offline (nothing landed, yet "account data refreshed").
-      // Only an *active* query this refresh refetched counts: an inactive
-      // errored query retained until gcTime must not report partial
-      // failure on every refresh for 5-30 minutes (#8). A query whose
-      // refetch *paused* offline (or is still fetching when
-      // settleOrPaused's paused race resolved) never lands an error —
-      // it keeps its previous status — so it must count as not refreshed
-      // too (#6 residual), not read as fresh success.
+      // Partial = an active query this refresh refetched is errored, paused
+      // or still fetching. Inactive errors retained until gcTime do not
+      // count, and a paused refetch never lands an error, so it counts too.
       const partial = matchedRefreshKeys.some((key) => {
         const q = queryClient.getQueryCache().find({ queryKey: key, exact: true });
         return Boolean(
@@ -517,14 +385,8 @@ export default function SettingsScreen() {
             };
       }
       setDataNote(note);
-      // Exactly one speaker for a store-error note: when the error message
-      // *changed* during this probe and an error was already on screen at
-      // entry, the account card's ErrorState was mounted and announces the
-      // change itself — repeating it here spoke the same sentence twice.
-      // When there was no prior error (the card's ErrorState mounts fresh
-      // and stays silent by design) or the message is unchanged (the card
-      // has no busy edge to re-announce on), this handler is the only
-      // announcement, so it still speaks.
+      // Speak only when the account card will not: it announces a changed
+      // error message itself when it was already mounted with an error.
       const cardAnnouncesError =
         noteFromStoreError &&
         preRefreshErrorMessage !== null &&
@@ -533,27 +395,15 @@ export default function SettingsScreen() {
     }
   }, [queryClient, verify]);
 
-  // One stable handler identity for both refresh call sites: `refresh` is
-  // already a stable `useCallback`, so the inline `() => void refresh()`
-  // wrappers each call site used to allocate defeated the `React.memo` on
-  // `DataPrivacyRefresh`/`SettingsScreenShell` at the first prop compare —
-  // every root render (sheet toggles, probe writes) re-executed both leaves
-  // despite the round-8 extraction meant to stop exactly that.
+  // Stable identity for both refresh call sites, so memoized leaves keep
+  // bailing out.
   const handleRefresh = useCallback(() => {
     void refresh();
   }, [refresh]);
 
-  // Synchronous single-flight guards for the two destructive handlers, the
-  // `refreshInFlightRef` shape: the `disconnecting`/`deleting` states are
-  // render-prop based, so a second tap landing before the disabled state
-  // commits (the spinner has not painted on a slow phone — the user taps
-  // again) re-entered the handler. A second disconnect claims the newest
-  // supersession token and turns the first caller's settle into a spurious
-  // failure (its `finally` also cleared `disconnecting` mid-flight,
-  // re-enabling the sheet under the still-running operation); a second
-  // wipe ran a second unconditional keychain clear + follow-up disconnect
-  // that could land after a reconnect and delete the just-saved credential.
-  // Only the owning call clears its ref, in its own `finally`.
+  // Synchronous single-flight guards: the disconnecting/deleting states are
+  // render-based, so a second tap before they commit could re-enter. Only
+  // the owning call clears its ref, in its own finally.
   const disconnectInFlightRef = React.useRef(false);
   const deleteInFlightRef = React.useRef(false);
 
@@ -563,11 +413,9 @@ export default function SettingsScreen() {
     setDisconnecting(true);
     setDisconnectError(null);
     try {
-      // Gate on disconnect()'s documented boolean, not the store error (#1):
-      // ok:true with an error is the clipboard-failure partial success
-      // (already disconnected — /connect is built to show that seeded error),
-      // while ok:false with no error is a superseded disconnect that must
-      // NOT reset the new account's visibility choice or navigate away.
+      // Gate on disconnect()'s boolean: ok:true with an error is the
+      // clipboard-failure partial success; ok:false with no error is a
+      // superseded disconnect that must not reset or navigate.
       const ok = await disconnect();
       if (!ok) {
         const message =
@@ -595,13 +443,9 @@ export default function SettingsScreen() {
   }, [disconnect, setHiddenFromMarketplace]);
 
   /**
-   * The compliance wipe. Three surfaces, one action, and no silent partial
-   * failure: `clearAllLocalData` reports what it could not remove, and that
-   * report is shown rather than smoothed over.
-   *
-   * Deliberately does not navigate. Disconnecting flips the account card at
-   * the top of this same screen to the shared no-key state, which is clearer
-   * feedback than a redirect, and it leaves the result note readable.
+   * The compliance wipe. `clearAllLocalData` reports what it could not
+   * remove; that report is shown, not smoothed over. Does not navigate:
+   * the account card flips to the no-key state in place.
    */
   const onDeleteAll = useCallback(async () => {
     if (deleteInFlightRef.current) return;
@@ -612,42 +456,24 @@ export default function SettingsScreen() {
     try {
       const result = await clearAllLocalData(queryClient);
       setDeleteResult(result);
-      // Reconcile on the *keychain* result, not the aggregate one.
-      // `clearAllLocalData` always calls `clearCredential()` and reports
-      // whether the keychain delete threw; gating the store update on
-      // `result.ok` meant a failure in some unrelated step (AsyncStorage, the
-      // query cache) left Settings asserting a connected key that had just
-      // been deleted from the device — with the account card, the unlocked
-      // capability rows and the Disconnect button all still live for it.
+      // Reconcile on the keychain result, not the aggregate: an unrelated
+      // step failing must not leave Settings asserting a deleted key.
       if (result.keychainCleared) {
-        // Idempotent second delete; it cannot throw, the keychain catch is
-        // internal, so this adds no failure path.
+        // Idempotent second delete; the keychain catch is internal.
         await useCredentialStore.getState().disconnect();
-        // That follow-up runs after the wipe sweep, so its writes land
-        // after the sweep reported them removed (#11): clearCredential
-        // rewrites the cross-tab tombstone and the store's disconnected
-        // transition republishes the wipe sentinel. The tombstone is
-        // removed again now (best-effort, web-gated) so a successful
-        // Delete-all leaves neither coordination key behind despite the
-        // follow-up disconnect rewriting both. The sentinel deliberately
-        // persists for frozen siblings (see the crossTabWipe.ts module
-        // header): clearing it here would strand a frozen tab whose thaw
-        // sweep reads "no wipe", re-verifies and resurrects the wiped
-        // account. Baseline/handled checks keep the persisting sentinel
-        // stale-proof for newer sessions.
+        // The follow-up disconnect rewrites the tombstone/sentinel after
+        // the sweep reported them removed. Clear the tombstone again
+        // (best-effort, web-gated); the sentinel deliberately persists for
+        // frozen sibling tabs (see crossTabWipe.ts).
         clearCredentialClearedTombstone();
       }
       // Theme is the app's own default, not account data. Reset either way.
       setPreference('system');
-      // Same for the marketplace-visibility preference: it is this app's own
-      // setting, it just went from storage, and leaving it applied in memory
-      // would keep sending a header derived from a value the user was told had
-      // been deleted.
+      // Same for marketplace visibility: it just went from storage, so it
+      // must not keep applying from memory.
       setHiddenFromMarketplace(false, { origin: 'reset' });
-      // Close on *both* outcomes: on a partial failure the explanation is
-      // the inline result note in the PRIVACY section, and a still-open
-      // confirmation sheet would cover exactly the text that says what
-      // failed, leaving only a re-enabled retry button with no reason.
+      // Close on both outcomes: on partial failure the explanation is the
+      // inline result note, which an open sheet would cover.
       setConfirmingDelete(false);
       if (result.ok) {
         void haptics.success();
@@ -673,10 +499,8 @@ export default function SettingsScreen() {
 
   const showOrganization = profile !== null;
 
-  // Capability summary for the connected tier: what this app surfaces, as
-  // quiet check rows, and what this key cannot do in one line. `completions`
-  // is excluded from the granted list on purpose (see CAPABILITY_ROWS above);
-  // for a Management key it appears in the not-available line instead.
+  // Granted = what this app surfaces for the tier (completions excluded,
+  // see CAPABILITY_ROWS); lockedShort names the rest in one line.
   const grantedCapabilities = useMemo(
     () =>
       tier
@@ -696,13 +520,9 @@ export default function SettingsScreen() {
     [tier]
   );
 
-  // The legal fallback summary is ~1.5KB of template strings; rebuilding it
-  // (join + split) on every root render — including each Retry-After tick —
-  // for a panel closed >99% of the time was pure waste (#4). Memoised on the
-  // one input that can change it.
+  // Memoized: the fallback summary is static unless ephemeral storage flips.
   const ephemeralStorage = isEphemeralStorage();
-  // Font-scale-aware caption reserve (#6): the hook sanitizes finite/>0
-  // else 1, so the theme caption's minHeight below can scale with it.
+  // Scales the theme caption's reserved height (see minHeight below).
   const fontScale = useDisplayFontScale();
   const legalSummaryLines = useMemo(
     () => buildDataSummary(ephemeralStorage).split('\n'),
@@ -715,24 +535,7 @@ export default function SettingsScreen() {
         <ScreenTitle title="Settings" />
         <Section gap={theme.spacing.md}>
           <SectionHeader title="ACCOUNT" />
-          <Surface padding={theme.spacing.lg}>
-            <SkeletonPulse accessibilityLabel="Loading account" style={{ gap: theme.spacing.md }}>
-              <Skeleton width="70%" height={18} />
-              <Skeleton width="40%" height={13} />
-              <Skeleton width="60%" height={18} style={{ marginTop: theme.spacing.md }} />
-              <Skeleton width="85%" height={13} />
-              <Skeleton width="65%" height={13} />
-              <Skeleton width={148} height={44} style={{ marginTop: theme.spacing.lg }} />
-            </SkeletonPulse>
-          </Surface>
-          <Surface padding={theme.spacing.lg}>
-            <SkeletonPulse accessibilityLabel={null} style={{ gap: theme.spacing.md }}>
-              <Skeleton width="60%" height={13} />
-              <Skeleton width="45%" height={13} />
-              <Skeleton width="70%" height={13} />
-              <Skeleton width="50%" height={13} />
-            </SkeletonPulse>
-          </Surface>
+          <AccountSkeleton />
         </Section>
       </Screen>
     );
@@ -778,16 +581,8 @@ export default function SettingsScreen() {
             style={{ marginTop: theme.spacing.md }}
             accessibilityLabel="Theme preference"
           />
-          {/* Save failures wear the warning tone like the visibility toggle's
-              (#0) — quiet tertiary made a lost choice read as success — and
-              the suppressed branch states the flush-on-lift truth: the
-              choice is recorded as pending and replayed when a reconnect
-              lifts suppression (ThemeProvider's restore callback), so it
-              *is* saved on reconnect; only a relaunch first loses it to
-              System. minHeight reserves the tallest (System) branch's lines
-              scaled by fontScale (four lines at 1x — it already wraps ~4
-              lines at 360dp/1x and ~8 at 2x, so an unscaled 3 under-reserved)
-              so switching never grows/shrinks the card. */}
+          {/* minHeight reserves the tallest (System) caption branch, scaled
+              by fontScale, so switching preference never resizes the card. */}
           <Text
             variant="caption"
             tone={themeSaveProblem ? 'warning' : 'tertiary'}
@@ -809,41 +604,14 @@ export default function SettingsScreen() {
       </Section>
 
       {/* ---------------------------------------------------- attribution -- */}
-      {/*
-        Spec §7.2: "App attribution status (HTTP-Referer / X-OpenRouter-Title)
-        and the X-OpenRouter-App-Visibility: hidden toggle."
-
-        The toggle's copy is the whole point of the section, because the name
-        overstates the control. `hidden` is read by OpenRouter *only when the
-        request creates a brand-new app* `[auth-keys-oauth §9.4]`, so it can
-        create an app unlisted and can never un-hide one that is already
-        listed. Saying "hide my app" and leaving it at that would be a promise
-        the API does not make: a user who toggles it after connecting an
-        account has almost certainly already created the app with the first
-        request, and would believe they had disappeared from the rankings.
-
-        The two header values are printed verbatim from the client's own
-        constants rather than restated here, so the disclosure cannot drift
-        from the wire. They render as definition rows — secondary label left,
-        mono value right — so the pairs scan as data, not prose; the essay
-        sits below them, trimmed to two lines, with the full caveat behind a
-        disclosure beside the toggle it qualifies.
-      */}
+      {/* `hidden` is read only when a request creates a new app, so it can
+          create an app unlisted but never un-hide a listed one. Header
+          values render verbatim from client constants so they cannot drift. */}
       <AttributionSection />
 
       {/* ----------------------------------------------------------- data -- */}
-      {/*
-        §7.2 (Settings): "Data & privacy: retention posture, the
-        prompt/response disclosure, deep links to
-        openrouter.ai/settings/privacy, /settings/notifications,
-        /settings/credits."
-
-        The three URLs already lived in `capabilities.ts` as "§7.2's Settings
-        deep links" and nothing imported them, so the section was mandated copy
-        that had never been written. The disclosure is §4.4's sixth warning —
-        agreed to at first run, and repeated here because it is a standing fact
-        about every request, not a one-time consent.
-      */}
+      {/* Deep links are managed on the web; the disclosure repeats the
+          standing prompt/response retention fact. */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="DATA & PRIVACY" />
         <Surface padding={theme.spacing.lg}>
@@ -875,13 +643,7 @@ export default function SettingsScreen() {
             </Text>
           </Disclosure>
 
-          <View
-            style={{
-              height: theme.hairline,
-              backgroundColor: theme.colors.separator,
-              marginVertical: theme.spacing.md,
-            }}
-          />
+          <Hairline />
 
           <Text variant="captionStrong" tone="tertiary">
             Managed on the web, not by this app
@@ -890,45 +652,30 @@ export default function SettingsScreen() {
             This app can&apos;t read or change these. Each opens openrouter.ai in your browser.
           </Text>
           <View style={{ marginTop: theme.spacing.sm }}>
-            <ListRow
+            <ExternalLinkRow
               title="Prompt logging and privacy"
-              external
-              inset
-              onPress={() => {
-                void openExternalVisible(PRIVACY_SETTINGS_URL, 'openrouter.ai/settings/privacy');
-              }}
-              accessibilityHint="Opens openrouter.ai in your browser, where logging and privacy are managed"
-            />
-            <ExternalFailureNote
+              url={PRIVACY_SETTINGS_URL}
               destination="openrouter.ai/settings/privacy"
+              hint="Opens openrouter.ai in your browser, where logging and privacy are managed"
+              divider
+              onOpen={openExternalVisible}
               failedDest={failedExternalDest}
             />
-            <RowDivider inset={0} />
-            <ListRow
+            <ExternalLinkRow
               title="Notifications"
-              external
-              inset
-              onPress={() => {
-                void openExternalVisible(NOTIFICATIONS_URL, 'openrouter.ai/settings/notifications');
-              }}
-              accessibilityHint="Opens openrouter.ai in your browser, where credit and key alerts are configured"
-            />
-            <ExternalFailureNote
+              url={NOTIFICATIONS_URL}
               destination="openrouter.ai/settings/notifications"
+              hint="Opens openrouter.ai in your browser, where credit and key alerts are configured"
+              divider
+              onOpen={openExternalVisible}
               failedDest={failedExternalDest}
             />
-            <RowDivider inset={0} />
-            <ListRow
+            <ExternalLinkRow
               title="Credits and billing"
-              external
-              inset
-              onPress={() => {
-                void openExternalVisible(CREDITS_URL, 'openrouter.ai/settings/credits');
-              }}
-              accessibilityHint="Opens openrouter.ai in your browser; this app has no purchase flow"
-            />
-            <ExternalFailureNote
+              url={CREDITS_URL}
               destination="openrouter.ai/settings/credits"
+              hint="Opens openrouter.ai in your browser; this app has no purchase flow"
+              onOpen={openExternalVisible}
               failedDest={failedExternalDest}
             />
           </View>
@@ -936,10 +683,8 @@ export default function SettingsScreen() {
       </Section>
 
       {/* ------------------------------------------------------- history -- */}
-      {/* The Activity screen is a root-stack route, not a tab, so nothing in
-          the tab bar leads to it. Without an entry point here the whole screen
-          — the request lookup and the 30-day rollup — is unreachable except by
-          typing the route, which is a dead end in the other direction. */}
+      {/* Activity is a root-stack route, not a tab, so this row is its only
+          entry point. */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="HISTORY" />
         <RowGroup>
@@ -974,13 +719,7 @@ export default function SettingsScreen() {
             <>
               <StorageFacts />
 
-              <View
-                style={{
-                  height: theme.hairline,
-                  backgroundColor: theme.colors.separator,
-                  marginVertical: theme.spacing.md,
-                }}
-              />
+              <Hairline />
 
               <SecurityFact
                 noTopMargin
@@ -1053,34 +792,21 @@ export default function SettingsScreen() {
             key&apos;s damage.
           </Text>
           <View style={{ marginTop: theme.spacing.md }}>
-            <ListRow
+            <ExternalLinkRow
               title="Set a spend limit on your keys"
-              external
-              inset
-              onPress={() => {
-                void openExternalVisible(KEYS_URL, 'openrouter.ai/settings/keys');
-              }}
-              accessibilityHint="Opens openrouter.ai in your browser"
-            />
-            <ExternalFailureNote
+              url={KEYS_URL}
               destination="openrouter.ai/settings/keys"
+              hint="Opens openrouter.ai in your browser"
+              divider
+              onOpen={openExternalVisible}
               failedDest={failedExternalDest}
             />
-            <RowDivider inset={0} />
-            <ListRow
+            <ExternalLinkRow
               title="Review your Management keys"
-              external
-              inset
-              onPress={() => {
-                void openExternalVisible(
-                  MANAGEMENT_KEYS_URL,
-                  'openrouter.ai/settings/management-keys'
-                );
-              }}
-              accessibilityHint="Opens openrouter.ai in your browser"
-            />
-            <ExternalFailureNote
+              url={MANAGEMENT_KEYS_URL}
               destination="openrouter.ai/settings/management-keys"
+              hint="Opens openrouter.ai in your browser"
+              onOpen={openExternalVisible}
               failedDest={failedExternalDest}
             />
           </View>
@@ -1102,12 +828,9 @@ export default function SettingsScreen() {
               label="Disconnect"
               variant="destructive"
               onPress={() => {
-                // No manual haptic here: the Button primitive already fires
-                // the warning haptic for the destructive variant before
-                // invoking this handler — adding one queued a double buzz.
-                // Disabled while a bulk refresh runs so this screen cannot
-                // start a disconnect whose claim-time supersession would
-                // race the refresh's probe (see `refresh`).
+                // No manual haptic: Button fires the warning haptic for the
+                // destructive variant. Disabled during a bulk refresh so
+                // this screen cannot race the refresh's probe (see refresh).
                 setDisconnectError(null);
                 setConfirmingDisconnect(true);
               }}
@@ -1121,20 +844,8 @@ export default function SettingsScreen() {
       ) : null}
 
       {/* ------------------------------------------------------- privacy -- */}
-      {/*
-        App Store Review Guideline 5.1.1(v) obliges an app to provide "a
-        mechanism to revoke social network credentials and disable data access
-        between the app and social network from within the app". This app never
-        creates an OpenRouter account, so the "supports account creation →
-        must offer account deletion" clause is not what binds it; the
-        credential clause is, and it is unconditional. Hence a real wipe —
-        and hence copy that states outright what it cannot do.
-
-        The caveat is deliberately *visible before* the confirmation, not only
-        inside it. The confirmation is dismissed after one tap, and "revoke the
-        key at openrouter.ai" is a standing fact the user needs to read after
-        the wipe, not before it.
-      */}
+      {/* The caveat is visible before confirmation, not only inside it:
+          revoking the key at openrouter.ai is a standing fact. */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="PRIVACY" />
         <Surface padding={theme.spacing.lg}>
@@ -1145,13 +856,7 @@ export default function SettingsScreen() {
               : 'Removes saved settings and cached data from this device. Once you connect a key, it will be removed too.'}
           </Text>
 
-          <View
-            style={{
-              height: theme.hairline,
-              backgroundColor: theme.colors.separator,
-              marginVertical: theme.spacing.md,
-            }}
-          />
+          <Hairline />
 
           <Text variant="captionStrong" tone="danger">
             What this cannot delete
@@ -1169,28 +874,17 @@ export default function SettingsScreen() {
             </Text>
           </Disclosure>
           <View style={{ marginTop: theme.spacing.sm }}>
-            <ListRow
+            <ExternalLinkRow
               title="Revoke the key at openrouter.ai"
-              external
-              inset
-              onPress={() => {
-                void openExternalVisible(
-                  profile?.tier === 'management' ? MANAGEMENT_KEYS_URL : KEYS_URL,
-                  profile?.tier === 'management'
-                    ? 'openrouter.ai/settings/management-keys'
-                    : 'openrouter.ai/settings/keys',
-                  'revoke-key'
-                );
-              }}
-              accessibilityHint="Opens openrouter.ai in your browser so you can delete the key"
-            />
-            <ExternalFailureNote
+              url={profile?.tier === 'management' ? MANAGEMENT_KEYS_URL : KEYS_URL}
               destination={
                 profile?.tier === 'management'
                   ? 'openrouter.ai/settings/management-keys'
                   : 'openrouter.ai/settings/keys'
               }
               noteKey="revoke-key"
+              hint="Opens openrouter.ai in your browser so you can delete the key"
+              onOpen={openExternalVisible}
               failedDest={failedExternalDest}
             />
           </View>
@@ -1247,10 +941,8 @@ export default function SettingsScreen() {
             label="Delete all local data"
             variant="destructive"
             onPress={() => {
-              // No manual haptic (see the Disconnect opener): the primitive
-              // owns the destructive-variant buzz. Disabled while a bulk
-              // refresh runs so a wipe cannot claim supersession against
-              // the refresh's in-flight probe from this same screen.
+              // No manual haptic (see Disconnect opener); disabled during a
+              // bulk refresh so a wipe cannot race the refresh's probe.
               setConfirmingDelete(true);
             }}
             disabled={bulkRefreshing}
@@ -1262,24 +954,8 @@ export default function SettingsScreen() {
       </Section>
 
       {/* --------------------------------------------------------- legal -- */}
-      {/*
-        App Store Review Guideline 5.1.1(i) requires the privacy policy to be
-        available *in the app*, not only on a website. So the policy is a row
-        here rather than a URL buried in a listing.
-
-        When no policy host is configured the row does not open a 404: it
-        expands to the policy's substance in-app, which satisfies the spirit of
-        the guideline and is honest about the gap. A link that 404s on review
-        day is a rejection; a stated policy is not.
-
-        The fallback is ONE row ("Privacy & terms — shown in app") for both
-        documents. The previous two rows toggled the same panel, so tapping
-        "Terms of service" revealed privacy content under a terms label and
-        tapping the second row collapsed the first row's panel — and inventing
-        separate in-app terms substance to go under the second row is exactly
-        the fabricated-legal-text risk `legal.ts` warns against. When a host
-        is configured the two rows return as separate external destinations.
-      */}
+      {/* The policy must be available in-app. With no host configured, one
+          combined row expands to the substance in-app instead of 404ing. */}
       <Section gap={theme.spacing.md}>
         <SectionHeader title="LEGAL" />
         <Surface padding={theme.spacing.lg}>
@@ -1292,47 +968,23 @@ export default function SettingsScreen() {
             </Text>
           </Disclosure>
 
-          <View
-            style={{
-              height: theme.hairline,
-              backgroundColor: theme.colors.separator,
-              marginVertical: theme.spacing.md,
-            }}
-          />
+          <Hairline />
 
           {isLegalConfigured ? (
             <>
-              <ListRow
+              <ExternalLinkRow
                 title="Privacy policy"
-                external
-                inset
-                onPress={() => {
-                  void openExternalVisible(
-                    PRIVACY_POLICY_URL,
-                    PRIVACY_POLICY_URL.replace('https://', '')
-                  );
-                }}
-                accessibilityHint="Opens the full privacy policy in your browser"
-              />
-              <ExternalFailureNote
-                destination={PRIVACY_POLICY_URL.replace('https://', '')}
+                url={PRIVACY_POLICY_URL}
+                hint="Opens the full privacy policy in your browser"
+                divider
+                onOpen={openExternalVisible}
                 failedDest={failedExternalDest}
               />
-              <RowDivider inset={0} />
-              <ListRow
+              <ExternalLinkRow
                 title="Terms of service"
-                external
-                inset
-                onPress={() => {
-                  void openExternalVisible(
-                    TERMS_OF_SERVICE_URL,
-                    TERMS_OF_SERVICE_URL.replace('https://', '')
-                  );
-                }}
-                accessibilityHint="Opens the full terms of service in your browser"
-              />
-              <ExternalFailureNote
-                destination={TERMS_OF_SERVICE_URL.replace('https://', '')}
+                url={TERMS_OF_SERVICE_URL}
+                hint="Opens the full terms of service in your browser"
+                onOpen={openExternalVisible}
                 failedDest={failedExternalDest}
               />
             </>
@@ -1380,13 +1032,7 @@ export default function SettingsScreen() {
             accessibilityLabel={`Version ${APP_VERSION}`}
           />
 
-          <View
-            style={{
-              height: theme.hairline,
-              backgroundColor: theme.colors.separator,
-              marginVertical: theme.spacing.md,
-            }}
-          />
+          <Hairline />
 
           <Text variant="caption" tone="secondary">
             This describes your connected key, not the screens in this app.
@@ -1440,15 +1086,8 @@ export default function SettingsScreen() {
       </Section>
 
       {/* ------------------------------------------- destructive sheets -- */}
-      {/*
-        Both destructive confirmations live in the shared Sheet, not in inline
-        panels below the fold: an inline panel deep in a ten-section scroll
-        frequently appeared off-screen, with the quieter outline button beside
-        it. In a sheet the consequence copy, the filled-danger action and the
-        stacked Cancel are guaranteed visible, and the destructive action
-        reads stronger than the safe one. While a mutation is in flight the
-        sheet is not dismissible — scrim, X and hardware back all hold.
-      */}
+      {/* Both confirmations use the shared Sheet; while a mutation is in
+          flight the sheet is not dismissible. */}
       <Sheet
         visible={confirmingDisconnect}
         onRequestClose={() => setConfirmingDisconnect(false)}
@@ -1508,15 +1147,8 @@ export default function SettingsScreen() {
             ? 'This cannot be undone. You will need to paste a key again to reconnect.'
             : 'This cannot be undone. Saved settings and cached data will be removed from this device.'}
         </Text>
-        {/* The inventory sits behind a disclosure, not above the actions:
-            at ~570dp of bullets the stacked list pushed Cancel/Delete below
-            the visible body on a 360x640 phone (the Sheet caps at 92% and
-            scrolls its body), leaving the opener staring at bullets with
-            no safe exit but the header X. Collapsed, intro + both actions
-            fit above the fold at 1x and at 1.3x type; the full inventory
-            is one tap away. The first bullet carries `noTopMargin`: inside
-            the disclosure content there is no gap-parent supplying the
-            sheet's 16dp, and the bullet rhythm is the uniform 12dp. */}
+        {/* Inventory behind a disclosure so Cancel/Delete stay above the
+            fold; the first bullet carries noTopMargin inside it. */}
         <Disclosure title="This removes">
           <FactList
             ok
@@ -1590,16 +1222,11 @@ export default function SettingsScreen() {
 /* ------------------------------------------------------------ fragments -- */
 
 /**
- * Reports what the wipe actually removed, in the user's terms rather than in
- * storage-key names. Counts are real, so "3 cached responses" means three
- * queries were dropped — a wipe that quietly removed nothing must not be able
- * to say the same sentence.
+ * Reports what the wipe removed, in the user's terms with real counts, so a
+ * wipe that removed nothing cannot claim otherwise.
  */
 function describeWipe(result: ClearAllResult, hadKey: boolean): string {
-  // Deliberately says "the key", not "the keychain entry": on the web build
-  // there is no keychain and never was, and a message that named one would be
-  // false there. Branches on reality (#18): a wipe from the no-key state
-  // removed no key, and storage counts are items, not "data".
+  // Says "the key", not "keychain entry": there is no keychain on web.
   const stored = result.storageKeysRemoved.length;
   const parts: string[] = [];
   if (!hadKey && stored === 0) {
@@ -1627,18 +1254,12 @@ function describeWipe(result: ClearAllResult, hadKey: boolean): string {
       `${result.mutationsDiscarded} cached change${result.mutationsDiscarded === 1 ? '' : 's'} discarded`
     );
   }
-  // Clipboard-clearing is capture-compare: it can only remove a copy this
-  // app registered for the connected key, never a manual copy of some
-  // other (or a since-replaced) key — so the success note must claim the
-  // registered copies only, and point at the clipboard app for the rest.
+  // Capture-compare can only clear copies this app registered; claim only those.
   parts.push(
     'Copies of the key this app registered were cleared; a copy still on your clipboard from elsewhere may remain — clear it from your clipboard app'
   );
-  // On web the logo cache is memory-only since the VendorLogo fix, but
-  // browser HTTP-cache entries stored before the upgrade can persist
-  // until they expire — so only the in-app clearing is claimed there.
-  // On native `clearDiskCache` really clears the tier, and the
-  // unconditional wording is true.
+  // On web, browser HTTP-cache copies may persist until expiry; claim only
+  // the in-app clearing there.
   parts.push(
     Platform.OS === 'web'
       ? 'The cached public catalog and cached logos were cleared from the app (your browser may keep copies until they expire)'
@@ -1647,12 +1268,53 @@ function describeWipe(result: ClearAllResult, hadKey: boolean): string {
   return `${parts.join('. ')}.`;
 }
 
-/**
- * Where the key actually is, read from the vault rather than asserted. On web
- * `expo-secure-store` has no backend and the vault refuses to persist, so the
- * honest answer there is "memory only". One visible line; the full posture
- * sits behind the disclosure under it.
- */
+/** Full-width separator with the vertical rhythm every section divider uses. */
+const Hairline = React.memo(function Hairline() {
+  const theme = useTheme();
+  return (
+    <View
+      style={{
+        height: theme.hairline,
+        backgroundColor: theme.colors.separator,
+        marginVertical: theme.spacing.md,
+      }}
+    />
+  );
+});
+
+/** The two skeleton cards shown before the account loads; `extraLine` matches the checking state. */
+const AccountSkeleton = React.memo(function AccountSkeleton({
+  extraLine = false,
+}: {
+  extraLine?: boolean;
+}) {
+  const theme = useTheme();
+  return (
+    <>
+      <Surface padding={theme.spacing.lg}>
+        <SkeletonPulse accessibilityLabel="Loading account" style={{ gap: theme.spacing.md }}>
+          <Skeleton width="70%" height={18} />
+          <Skeleton width="40%" height={13} />
+          <Skeleton width="60%" height={18} style={{ marginTop: theme.spacing.md }} />
+          <Skeleton width="85%" height={13} />
+          <Skeleton width="65%" height={13} />
+          {extraLine ? <Skeleton width="100%" height={13} /> : null}
+          <Skeleton width={148} height={44} style={{ marginTop: theme.spacing.lg }} />
+        </SkeletonPulse>
+      </Surface>
+      <Surface padding={theme.spacing.lg}>
+        <SkeletonPulse accessibilityLabel={null} style={{ gap: theme.spacing.md }}>
+          <Skeleton width="60%" height={13} />
+          <Skeleton width="45%" height={13} />
+          <Skeleton width="70%" height={13} />
+          <Skeleton width="50%" height={13} />
+        </SkeletonPulse>
+      </Surface>
+    </>
+  );
+});
+
+/** One capability row: check glyph plus label, one accessibility stop. */
 const CapabilityRow = React.memo(function CapabilityRow({ label }: { label: string }) {
   const theme = useTheme();
   return (
@@ -1724,8 +1386,7 @@ const SecurityFact = React.memo(function SecurityFact({
 }: {
   title: string;
   body: string;
-  /** First fact after a hairline divider: the divider's marginVertical already
-   * supplies the 12pt above the rule, so adding lg below it made 28pt (#16). */
+  /** First fact after a divider: the divider already supplies the space above. */
   noTopMargin?: boolean;
 }) {
   const theme = useTheme();
@@ -1739,13 +1400,7 @@ const SecurityFact = React.memo(function SecurityFact({
   );
 });
 
-/**
- * A bulleted yes/no line. `ok` reads as a check ("this happens"), so the
- * privacy list and the about list can share one implementation — the about
- * list passes `ok={false}` for the capabilities this app does *not* have, and
- * the privacy list passes `ok={false}` for the one thing the wipe cannot do.
- * A check glyph, never a plus: a plus reads as "add", not "granted".
- */
+/** A bulleted yes/no line: check for "this happens", close for "not available". */
 const FactList = React.memo(function FactList({
   ok,
   text,
@@ -1753,10 +1408,7 @@ const FactList = React.memo(function FactList({
 }: {
   ok: boolean;
   text: string;
-  /** First bullet of a list whose container already supplies the space
-   * above it (the `SecurityFact` precedent): without this, a gap-parent's
-   * spacing plus this unconditional `md` detached the first row from its
-   * heading by their sum. */
+  /** First bullet of a list whose container already supplies the space above. */
   noTopMargin?: boolean;
 }) {
   const theme = useTheme();
@@ -1781,9 +1433,7 @@ const FactList = React.memo(function FactList({
 });
 
 /**
- * The visible half of an external-link failure (#8): `openExternalOrSay`
- * announces it, but speech-only left a sighted user with a dead row. Renders
- * the same sentence under the tapped row/button, keyed by that row's
+ * Visible half of an external-open failure, under the tapped row, keyed by
  * `noteKey` (destination by default). Warning tone — it needs action.
  */
 const ExternalFailureNote = React.memo(function ExternalFailureNote({
@@ -1804,12 +1454,53 @@ const ExternalFailureNote = React.memo(function ExternalFailureNote({
   );
 });
 
+/**
+ * An external `ListRow` plus its failure note (and optional divider): the
+ * shape every web-managed link on this screen takes. `destination` defaults
+ * to the URL without its scheme, matching the failure-note copy.
+ */
+const ExternalLinkRow = React.memo(function ExternalLinkRow({
+  title,
+  url,
+  destination,
+  noteKey,
+  hint,
+  divider = false,
+  onOpen,
+  failedDest,
+}: {
+  title: string;
+  url: string;
+  destination?: string;
+  noteKey?: string;
+  hint: string;
+  divider?: boolean;
+  onOpen: (url: string, destination: string, noteKey?: string) => Promise<boolean>;
+  failedDest: string | null;
+}) {
+  const dest = destination ?? url.replace('https://', '');
+  return (
+    <>
+      <ListRow
+        title={title}
+        external
+        inset
+        onPress={() => {
+          void onOpen(url, dest, noteKey);
+        }}
+        accessibilityHint={hint}
+      />
+      <ExternalFailureNote destination={dest} noteKey={noteKey} failedDest={failedDest} />
+      {divider ? <RowDivider inset={0} /> : null}
+    </>
+  );
+});
+
 /* ------------------------------------------- extracted sections -- */
 
 /**
- * The ACCOUNT section body. Subscribes locally to the volatile per-probe
- * slices (`lastVerifiedAt`, `error`, `isRevalidating`) so a foreground
- * verify re-renders this card, not the whole ten-section screen (#7).
+ * The ACCOUNT section body. Subscribes locally to volatile per-probe slices
+ * so a verify re-renders this card, not the whole screen.
  */
 const AccountSectionContent = React.memo(function AccountSectionContent({
   status,
@@ -1827,7 +1518,7 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
   profile: ReturnType<typeof useCredentialStore.getState>['profile'];
   grantedCapabilities: readonly { capability: Capability; label: string }[];
   lockedShort: readonly string[];
-  /** Latched root navigations (#5) — a double-tap must not stack /connect. */
+  /** Latched root navigations: one push per focus. */
   onConnect: () => void;
   onConnectManagement: () => void;
   onOpenExternal: (url: string, destination: string, noteKey?: string) => Promise<boolean>;
@@ -1836,9 +1527,7 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
   const theme = useTheme();
   const lastVerifiedAt = useCredentialStore((s) => s.lastVerifiedAt);
   const storeError = useCredentialStore((s) => s.error);
-  // Leaf-owned Retry-After tick (#5/#6): Re-verify disarms with the card's
-  // ErrorState countdown instead of bypassing it, and only this card
-  // re-renders on the tick — never the Settings root.
+  // Leaf-owned Retry-After tick: only this card re-renders on it.
   const { waiting: retryWaiting, remainingMs: retryRemainingMs } = useRetryWaiting(storeError);
   const verify = useCredentialStore((s) => s.verify);
   const retryClipboardClear = useCredentialStore((s) => s.retryClipboardClear);
@@ -1846,27 +1535,12 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
   const revalidating = useIsRevalidating();
   const tier: CredentialTier | null = profile?.tier ?? null;
   const verifying = status === 'checking' || revalidating;
-  // Mask at the display boundary too, not only at save time: a profile
-  // restored from the vault (legacy, backup-restored, or persisted by a
-  // pre-masking build) can carry a raw 64-hex hash as its label, and the
-  // store masks it only on a successful re-probe — indefinite while
-  // offline. Settings is not capture-protected, so the raw label would
-  // render (and screenshot) verbatim. With no secret at hand the empty-key
-  // form still masks any embedded hash run; safe labels pass through
-  // unchanged. The restore-boundary fix in the credential store/vault is
-  // the spillover half of this defect.
+  // Mask at the display boundary too: a restored profile can carry a raw
+  // hash label, and the store masks only on a successful re-probe.
   const displayLabel = profile ? maskApiKeyLabel('', profile.label) : '';
-  // Re-verify announces its outcome: success is otherwise silent (the
-  // "Updated just now" text sits inside a grouped accessibility stop
-  // up-screen), and a transport failure with the profile retained mounts
-  // the in-card ErrorState fresh — itself seeded silent — while the root
-  // announcer owns only the invalid ('401') transition. Exactly one
-  // speaker: when the probe fails with a *changed* message and an error
-  // was already on screen, the mounted in-card ErrorState speaks the
-  // change, so this handler stays silent. It speaks only where the card
-  // cannot: a fresh mount (no prior error) or an identical repeat (no
-  // message change, no busy edge in the card). 'invalid' stays silent —
-  // the root announcer owns that transition.
+  // Announce the outcome, but exactly one speaker: when the card's ErrorState
+  // was already mounted with a changed message it speaks itself. 'invalid'
+  // stays silent — the root announcer owns that transition.
   const onReverify = useCallback(async () => {
     const preVerifyErrorMessage = useCredentialStore.getState().error?.message ?? null;
     const outcome = await verify();
@@ -1884,10 +1558,7 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
   return (
     <>
       {status === 'disconnected' && hydrated && storeError ? (
-        // Carded like every sibling ACCOUNT sub-state (NoKeyState, the
-        // skeleton cards, the profile Surface): a bare ErrorState here
-        // read as page-plane text, flush against the gutter, while the
-        // same primitive inside the profile card sits on a surface.
+        // Carded like every sibling ACCOUNT sub-state.
         <Surface padding={theme.spacing.lg}>
           <ErrorState
             error={storeError}
@@ -1899,12 +1570,8 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
                     setClipboardRetrying(true);
                     void retryClipboardClear()
                       .then((cleared) => {
-                        // Success is this handler's to announce. Failure is
-                        // not: `retryClipboardClear` writes a fresh store
-                        // error and this ErrorState's busy-ended edge speaks
-                        // it (native message/busy transition; web assertive
-                        // region / busy-ended repeat) — announcing the same
-                        // sentence here too spoke it twice.
+                        // Success is announced here; failure is written to the
+                        // store and spoken by ErrorState's busy-ended edge.
                         if (cleared) announce(CLIPBOARD_CLEARED_MESSAGE);
                       })
                       .finally(() => setClipboardRetrying(false));
@@ -1947,34 +1614,13 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
 
       {((status === 'checking' && !profile) || !hydrated) && !storeError ? (
         <>
-          <Surface padding={theme.spacing.lg}>
-            <SkeletonPulse accessibilityLabel="Loading account" style={{ gap: theme.spacing.md }}>
-              <Skeleton width="70%" height={18} />
-              <Skeleton width="40%" height={13} />
-              <Skeleton width="60%" height={18} style={{ marginTop: theme.spacing.md }} />
-              <Skeleton width="85%" height={13} />
-              <Skeleton width="65%" height={13} />
-              <Skeleton width="100%" height={13} />
-              <Skeleton width={148} height={44} style={{ marginTop: theme.spacing.lg }} />
-            </SkeletonPulse>
-          </Surface>
-          <Surface padding={theme.spacing.lg}>
-            <SkeletonPulse accessibilityLabel={null} style={{ gap: theme.spacing.md }}>
-              <Skeleton width="60%" height={13} />
-              <Skeleton width="45%" height={13} />
-              <Skeleton width="70%" height={13} />
-              <Skeleton width="50%" height={13} />
-            </SkeletonPulse>
-          </Surface>
+          <AccountSkeleton extraLine />
         </>
       ) : null}
 
       {status === 'checking' && !profile && storeError ? (
-        // Carded like its skeleton siblings above (see the disconnected
-        // branch), and `announceOnMount`: this ErrorState replaces the
-        // skeletons when a cold-start check fails, so its mount *is* the
-        // transition a screen-reader user needs spoken — seeded silent by
-        // default, it would leave the first failure silent.
+        // Carded like its skeleton siblings; announceOnMount because this
+        // replaces the skeletons when a cold-start check fails.
         <Surface padding={theme.spacing.lg}>
           <ErrorState
             error={storeError}
@@ -1995,38 +1641,23 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
             style={{ flexDirection: 'row', alignItems: 'center' }}
           >
             <Icon name="key" size={20} tone="accent" />
-            {/* Logical start margin: in RTL the icon/text gap is the
-                  inline-start side, so a physical left margin would leave
-                  the icon touching the label with stray space trailing. */}
+            {/* Logical start margin, so the icon/label gap holds in RTL. */}
             <View style={{ flex: 1, marginStart: theme.spacing.md, minWidth: 0 }}>
               <Text variant="mono">{displayLabel}</Text>
               <Text variant="caption" tone="tertiary" style={{ marginTop: theme.spacing.xxs }}>
                 {formatLastUpdated(lastVerifiedAt)}
               </Text>
             </View>
-            {/* A tier is a privilege level, not a warning: MANAGEMENT takes
-                  the neutral management tone, never warning amber. Amber is
-                  reserved for states that need action. */}
+            {/* A tier is a privilege level, not a warning: never amber. */}
             <Chip
               label={profile.tier === 'management' ? 'Management' : 'Regular'}
               tone={profile.tier === 'management' ? 'management' : 'neutral'}
             />
           </View>
 
-          <View
-            style={{
-              height: theme.hairline,
-              backgroundColor: theme.colors.separator,
-              marginVertical: theme.spacing.md,
-            }}
-          />
+          <Hairline />
 
-          {/* No onRetry here on purpose: the Re-verify button below is the
-              single busy/disabled retry control, and ErrorState without one
-              still carries the remedy and announces message changes.
-              Start-aligned (#2): this Surface is a left-aligned card, so
-              the centred compact form's floating block broke its left
-              edge and rhythm. */}
+          {/* No onRetry: Re-verify below is the single busy/disabled retry. */}
           {storeError ? <ErrorState error={storeError} compact align="start" /> : null}
           <View
             accessible
@@ -2034,34 +1665,32 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
             style={{ marginTop: theme.spacing.sm }}
           >
             <Text variant="bodyStrong">{TIER_COPY[profile.tier].title}</Text>
-            {/* Secondary, not tertiary: for a Management key the unlocks line
-                  carries the screen's riskiest fact — it can create, edit and delete every key —
-                  and tertiary caption was burying it at reading-floor contrast.
-                  Glyphs (#12) distinguish granted from refused at sight. */}
-            <View
-              style={{ flexDirection: 'row', gap: theme.spacing.sm, marginTop: theme.spacing.xs }}
-            >
-              <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
-                <RowCheck size={12} tone="tertiary" />
+            {/* Secondary tone: for a Management key this line carries the
+                riskiest fact (it can manage every key). */}
+            {(
+              [
+                { ok: true, text: TIER_COPY[profile.tier].unlocks },
+                { ok: false, text: TIER_COPY[profile.tier].cannot },
+              ] as const
+            ).map((line) => (
+              <View
+                key={line.text}
+                style={{ flexDirection: 'row', gap: theme.spacing.sm, marginTop: theme.spacing.xs }}
+              >
+                <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
+                  {line.ok ? (
+                    <RowCheck size={12} tone="tertiary" />
+                  ) : (
+                    <RowClose size={12} tone="warning" />
+                  )}
+                </View>
+                <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
+                  {line.text}
+                </Text>
               </View>
-              <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
-                {TIER_COPY[profile.tier].unlocks}
-              </Text>
-            </View>
-            <View
-              style={{ flexDirection: 'row', gap: theme.spacing.sm, marginTop: theme.spacing.xs }}
-            >
-              <View style={{ width: theme.spacing.lg, paddingTop: theme.spacing.xxs }}>
-                <RowClose size={12} tone="warning" />
-              </View>
-              <Text variant="caption" tone="secondary" style={{ flex: 1 }}>
-                {TIER_COPY[profile.tier].cannot}
-              </Text>
-            </View>
+            ))}
           </View>
-          {/* Demoted from the full-width chartreuse primary: an already
-                connected key that reads "Updated just now" is not broken, and
-                a primary here competed with create/connect actions elsewhere. */}
+          {/* Secondary, not primary: a connected key is not broken. */}
           <Button
             label="Re-verify key"
             variant="secondary"
@@ -2081,22 +1710,11 @@ const AccountSectionContent = React.memo(function AccountSectionContent({
             Checks the stored key only — pull to refresh all data.
           </Text>
 
-          {/*
-              §7.2's credential section, minus one thing: "add a Management
-              key". A regular key unlocks the inference half of the app and
-              nothing else, and the only route to the other half was a link to
-              openrouter.ai — which is where a key is *created*, not where this
-              app's stored key is replaced. `/connect` is the screen that holds
-              that flow and the tier warnings, and it already handles the
-              connected case ("connecting another key replaces the stored one").
-            */}
+          {/* `/connect` handles replacing the stored key; creating a
+              Management key belongs on openrouter.ai. */}
           {profile.tier === 'regular' ? (
             <View style={{ marginTop: theme.spacing.lg, gap: theme.spacing.md }}>
-              {/* `alert`: this Notice nests base-on-base inside the account
-                  card's Surface (identical fill both levels), so the
-                  tone-coloured border is the compensating step every other
-                  nested Notice carries — without it only the amber
-                  icon/title marked the panel in dark theme. */}
+              {/* `alert`: nested base-on-base, so the tone border marks the panel. */}
               <Notice
                 tone="warning"
                 alert
@@ -2166,7 +1784,7 @@ const OrganizationSection = React.memo(function OrganizationSection({
   onNavigate,
 }: {
   show: boolean;
-  /** Latched root navigation (#5): one push per focus, however fast the taps. */
+  /** Latched root navigation: one push per focus. */
   onNavigate: (route: '/workspaces' | '/byok' | '/members' | '/guardrails') => void;
 }) {
   const theme = useTheme();
@@ -2176,77 +1794,72 @@ const OrganizationSection = React.memo(function OrganizationSection({
   const canManageGuardrails = useCan('guardrails.manage');
   if (!show) return null;
   return (
-    <>
-      {/* ---------------------------------------------- organization -- */}
-      {show ? (
-        <Section gap={theme.spacing.md}>
-          <SectionHeader title="ORGANIZATION" />
-          {!(canManageWorkspaces && canManageByok && canReadMembers && canManageGuardrails) ? (
-            <Text variant="caption" tone="tertiary">
-              All four need a Management key.
-            </Text>
-          ) : null}
-          <RowGroup>
-            <ListRow
-              title="Workspaces and budgets"
-              subtitle="Scopes and spending budgets"
-              navigates={canManageWorkspaces}
-              disabled={!canManageWorkspaces}
-              onPress={() => onNavigate('/workspaces')}
-              accessibilityHint={
-                canManageWorkspaces
-                  ? 'Opens the workspaces screen, where you can read and set a per-workspace spending cap'
-                  : 'Requires a Management key'
-              }
-            />
-            <ListRow
-              title="Bring-your-own-key"
-              subtitle="Upstream provider credentials"
-              navigates={canManageByok}
-              disabled={!canManageByok}
-              onPress={() => onNavigate('/byok')}
-              accessibilityHint={
-                canManageByok
-                  ? 'Opens the bring-your-own-key screen, where you can add, enable, disable and remove provider credentials'
-                  : 'Requires a Management key'
-              }
-            />
-            <ListRow
-              title="Organization members"
-              subtitle="Who can access the account"
-              navigates={canReadMembers}
-              disabled={!canReadMembers}
-              onPress={() => onNavigate('/members')}
-              accessibilityHint={
-                canReadMembers
-                  ? "Opens the members screen for this account's organization, if it has one"
-                  : 'Requires a Management key'
-              }
-            />
-            <ListRow
-              title="Guardrails"
-              subtitle="Limits on models, providers, regions"
-              navigates={canManageGuardrails}
-              disabled={!canManageGuardrails}
-              onPress={() => onNavigate('/guardrails')}
-              accessibilityHint={
-                canManageGuardrails
-                  ? "Opens guardrail policies, which can refuse a request before it's charged for policy reasons"
-                  : 'Requires a Management key'
-              }
-            />
-          </RowGroup>
-        </Section>
+    <Section gap={theme.spacing.md}>
+      <SectionHeader title="ORGANIZATION" />
+      {!(canManageWorkspaces && canManageByok && canReadMembers && canManageGuardrails) ? (
+        <Text variant="caption" tone="tertiary">
+          All four need a Management key.
+        </Text>
       ) : null}
-    </>
+      <RowGroup>
+        <ListRow
+          title="Workspaces and budgets"
+          subtitle="Scopes and spending budgets"
+          navigates={canManageWorkspaces}
+          disabled={!canManageWorkspaces}
+          onPress={() => onNavigate('/workspaces')}
+          accessibilityHint={
+            canManageWorkspaces
+              ? 'Opens the workspaces screen, where you can read and set a per-workspace spending cap'
+              : 'Requires a Management key'
+          }
+        />
+        <ListRow
+          title="Bring-your-own-key"
+          subtitle="Upstream provider credentials"
+          navigates={canManageByok}
+          disabled={!canManageByok}
+          onPress={() => onNavigate('/byok')}
+          accessibilityHint={
+            canManageByok
+              ? 'Opens the bring-your-own-key screen, where you can add, enable, disable and remove provider credentials'
+              : 'Requires a Management key'
+          }
+        />
+        <ListRow
+          title="Organization members"
+          subtitle="Who can access the account"
+          navigates={canReadMembers}
+          disabled={!canReadMembers}
+          onPress={() => onNavigate('/members')}
+          accessibilityHint={
+            canReadMembers
+              ? "Opens the members screen for this account's organization, if it has one"
+              : 'Requires a Management key'
+          }
+        />
+        <ListRow
+          title="Guardrails"
+          subtitle="Limits on models, providers, regions"
+          navigates={canManageGuardrails}
+          disabled={!canManageGuardrails}
+          onPress={() => onNavigate('/guardrails')}
+          accessibilityHint={
+            canManageGuardrails
+              ? "Opens guardrail policies, which can refuse a request before it's charged for policy reasons"
+              : 'Requires a Management key'
+          }
+        />
+      </RowGroup>
+    </Section>
   );
 });
 
 const AttributionSection = React.memo(function AttributionSection() {
   const theme = useTheme();
   const fontScale = useDisplayFontScale();
-  // Forwarded to the visibility ToggleRow's root Pressable so a successful
-  // Try-again retry can land focus on the switch (see the retry onPress).
+  // Forwarded to the ToggleRow root Pressable so a successful retry can
+  // land focus on the switch.
   const visibilityToggleRef = React.useRef<View>(null);
   const {
     hidden: hiddenFromMarketplace,
@@ -2294,9 +1907,7 @@ const AttributionSection = React.memo(function AttributionSection() {
               <Text variant="caption" tone="secondary">
                 X-OpenRouter-App-Visibility
               </Text>
-              {/* 'not sent' is a real value here, so it gets the same mono
-                  treatment as an actual header value instead of masquerading
-                  as a caption. */}
+              {/* 'not sent' is a real value, so it gets mono like a header value. */}
               <Text variant="mono" tone="primary">
                 {!visibilityHydrated ? 'unknown' : hiddenFromMarketplace ? 'hidden' : 'not sent'}
               </Text>
@@ -2308,13 +1919,7 @@ const AttributionSection = React.memo(function AttributionSection() {
             requests.
           </Text>
 
-          <View
-            style={{
-              height: theme.hairline,
-              backgroundColor: theme.colors.separator,
-              marginVertical: theme.spacing.md,
-            }}
-          />
+          <Hairline />
 
           <ToggleRow
             ref={visibilityToggleRef}
@@ -2331,9 +1936,7 @@ const AttributionSection = React.memo(function AttributionSection() {
             onToggle={setHiddenFromMarketplace}
             inset
           />
-          {/* The caption slot is reserved unconditionally from first paint,
-              so neither a toggle nor an async save-failure flip moves the
-              Disclosure below it; only its two children are conditional. */}
+          {/* Slot reserved unconditionally, so a late flip fills it in place. */}
           <View
             style={{
               marginTop: theme.spacing.xs,
@@ -2348,17 +1951,9 @@ const AttributionSection = React.memo(function AttributionSection() {
                 accessibilityLabel="Try again: read your saved visibility choice"
                 onPress={() => {
                   void retryHydrate().then(() => {
-                    // A successful retry unmounts this very button in the
-                    // same commit (the unconditional slot stays mounted —
-                    // only the button unmounts), which drops
-                    // screen-reader/keyboard focus to the top of the
-                    // screen. Announcing the recovery orients the user,
-                    // and focus moves to the switch itself (ToggleRow
-                    // forwards its root Pressable ref): web focuses the
-                    // DOM node, iOS uses setAccessibilityFocus, Android
-                    // keeps the announcement only (the accepted fallback
-                    // — sendAccessibilityEvent focus does not reliably
-                    // move TalkBack landing here).
+                    // The retry unmounts this button in the same commit, dropping
+                    // focus; announce the recovery and move focus to the switch
+                    // (web focus(), iOS setAccessibilityFocus; Android announce only).
                     const after = useAppVisibilityStore.getState();
                     if (after.hydrated && !after.readFailed) {
                       announce('Your saved visibility choice was read.');
@@ -2415,7 +2010,7 @@ const DataPrivacyRefresh = React.memo(function DataPrivacyRefresh({
   dataNote: { text: string; tone: TextTone } | null;
 }) {
   const theme = useTheme();
-  // Leaf-owned Retry-After tick (#5/#6), same gate as the account card.
+  // Leaf-owned Retry-After tick, same gate as the account card.
   const storeError = useCredentialStore((s) => s.error);
   const { waiting: refreshDisabled, remainingMs: refreshRemainingMs } = useRetryWaiting(storeError);
   const lastVerifiedAt = useCredentialStore((s) => s.lastVerifiedAt);
@@ -2465,13 +2060,8 @@ const DataPrivacyRefresh = React.memo(function DataPrivacyRefresh({
 
 /**
  * Screen frame subscribing to the volatile freshness slices so the root
- * body does not re-execute on every probe (#7).
- *
- * Deliberately NOT memoized: its `children` prop is a fresh element tree on
- * every root render, so a memo compare could never bail — it only
- * pretended to. The stable `handleRefresh` identity still keeps
- * `DataPrivacyRefresh`'s memo (whose props really are stable) honest; this
- * shell's subscribing slices are the re-render control here.
+ * body does not re-execute on every probe. Not memoized: `children` is a
+ * fresh tree each render, so a memo could never bail.
  */
 function SettingsScreenShell({
   bulkRefreshing,
@@ -2486,10 +2076,8 @@ function SettingsScreenShell({
   onRefresh: () => void;
   children: React.ReactNode;
 }) {
-  // Leaf-owned Retry-After tick (#5/#6): pull-to-refresh disarms with the
-  // rest of the screen's retries. The deadline rides along so `Screen`
-  // can retire the disarm itself at expiry even if this shell does not
-  // re-render first.
+  // Leaf-owned Retry-After tick; the deadline rides along so Screen can
+  // retire the disarm itself at expiry.
   const storeError = useCredentialStore((s) => s.error);
   const { waiting: refreshDisabled } = useRetryWaiting(storeError);
   const refreshDisabledUntil = storeError?.retryAfterUntil;

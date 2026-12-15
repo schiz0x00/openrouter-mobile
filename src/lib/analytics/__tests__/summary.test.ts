@@ -1,16 +1,3 @@
-/**
- * `GET /api/v1/key` → the key card's numbers.
- *
- * The one that costs money to get wrong is the cap meter. `usage` on this
- * endpoint is **all-time**; `limit` is a *windowed* allowance that
- * `limit_reset` refills. A meter is the surface a user reads to decide whether
- * a key is close to being contained, so a fraction built from the wrong
- * numerator is a containment control that lies — and it lies in the quiet
- * direction: it reads as "nearly spent" on a key that has spent nothing since
- * its last reset, and the reader's response to that is to stop using a key that
- * is actually fine.
- */
-
 import {
   summarizeActivity,
   summarizeBalance,
@@ -23,8 +10,6 @@ import {
 describe('summarizeKeyUsage: the cap meter measures the reset window', () => {
   it('uses the remaining figure as the numerator, not lifetime usage', () => {
     // A `$10 monthly` key that reset this morning: $340 of lifetime usage,
-    // $9.50 of the allowance still unspent. `usage / limit` is 34, clamped to a
-    // flat 100%; the window consumed is 5%.
     const summary = summarizeKeyUsage({ usage: 340, limit: 10, limit_remaining: 9.5 });
     expect(summary.limitUsed).toBeCloseTo(0.05, 10);
   });
@@ -35,8 +20,6 @@ describe('summarizeKeyUsage: the cap meter measures the reset window', () => {
 
   it('reads a lifetime cap through the same subtraction', () => {
     // With no reset period the window is the key's whole life, so
-    // `limit − limit_remaining` is `usage` again — the old formula's answer,
-    // reached the same way rather than as a special case.
     expect(summarizeKeyUsage({ usage: 5, limit: 10, limit_remaining: 5 }).limitUsed).toBeCloseTo(
       0.5,
       10
@@ -45,8 +28,6 @@ describe('summarizeKeyUsage: the cap meter measures the reset window', () => {
 
   it('floors an off-contract negative spend at zero rather than reporting a negative fraction', () => {
     // A limit_remaining above the limit can only mean the two figures were read
-    // a moment apart. A meter rendering "-20% used" is not a state that exists;
-    // the floor is the honest reading of "nothing of this window is spent".
     expect(summarizeKeyUsage({ usage: 5, limit: 10, limit_remaining: 12 }).limitUsed).toBe(0);
   });
 
@@ -62,8 +43,6 @@ describe('summarizeKeyUsage: the cap meter measures the reset window', () => {
 
   it('classifies a negative server limit as uncapped, like a null or zero one', () => {
     // A negative limit is off-contract, but if it arrives it must agree with
-    // `isKeyCapped` (limit > 0): capped in the summary while limitUsed is
-    // null would show "No spend cap" beside a meter state that says capped.
     for (const limit of [null, 0, -5]) {
       const summary = summarizeKeyUsage({ usage: 12, limit, limit_remaining: null });
       expect(summary.isUncapped).toBe(true);
@@ -122,11 +101,6 @@ describe('summarizeKeyHeadroom: aggregate remaining across capped keys', () => {
 
   it('does not judge a key expired on an impossible or garbage-trailed expires_at', () => {
     // `Date.parse` leniently rolls `2026-02-31T...` over to 3 Mar (before
-    // the 1 Jun as-of) and misreads trailing garbage to an unrelated
-    // instant: either would wrongly drop the key's headroom. An impossible
-    // calendar prefix is unparseable for eligibility purposes, so the key
-    // counts — exactly like an absent expiry — while a real past expiry
-    // still excludes it.
     expect(
       summarizeKeyHeadroom(
         [{ limit: 50, limit_remaining: 40, expires_at: '2026-02-31T00:00:00.000Z' }],
@@ -227,8 +201,6 @@ describe('summarizeKeyUsage: the free-model allowance', () => {
 describe('summarizeBalance: overage is stated, not clamped away', () => {
   it('surfaces overage and the unclamped utilisation past 100%', () => {
     // The Overview hero: $20.48 used of $20.00 purchased. The clamped
-    // utilisation reads a full 100% meter for this and for exactly-exhausted
-    // alike; the unclamped pair is what tells them apart in words.
     const balance = summarizeBalance({ total_credits: 20, total_usage: 20.48 });
     expect(balance.overageUsd).toBeCloseTo(0.48, 10);
     expect(balance.utilisationUnclamped).toBeCloseTo(1.024, 10);
@@ -311,7 +283,6 @@ describe('spendFree / hasActivity / spendIsZero', () => {
     // No spend column reported: not a measured zero spend either.
     expect(summary.spendIsZero).toBe(false);
     expect(summary.hasSpend).toBe(false);
-    expect(summary.spendReported).toBe(false);
   });
 
   it('names free activity in the activity rollup too', () => {
@@ -335,8 +306,6 @@ describe('spendFree / hasActivity / spendIsZero', () => {
 
   it('does not call BYOK-only activity free (credit $0 beside BYOK spend)', () => {
     // Every row reported credit usage of exactly 0, but BYOK inference was
-    // spent: the net credit total is still 0, yet the requests were not
-    // free. The old `totalCost === 0` gate read this window as free spend.
     const summary = summarizeActivity([
       { date: '2026-09-27', usage: 0, byok_usage_inference: 4.5, requests: 12 },
     ] as never[]);
@@ -348,8 +317,6 @@ describe('spendFree / hasActivity / spendIsZero', () => {
 
   it('does not call a +5/−5 refund offset free activity', () => {
     // Spend and a refund net to exactly 0, but real money moved: the window
-    // is measured zero-*net*, not free. `spendIsZero` keeps its net meaning;
-    // only the per-row `spendFree` gate refuses the "all free" claim.
     const summary = summarizeActivity([
       { date: '2026-09-27', usage: 5, byok_usage_inference: 0, requests: 3 },
       { date: '2026-09-27', usage: -5, byok_usage_inference: 0, requests: 2 },
@@ -396,8 +363,6 @@ describe('spendFree / hasActivity / spendIsZero', () => {
 describe('reasoningShare: unreported is unavailable, not 0%', () => {
   it('is null when completion tokens exist but reasoning_tokens was never reported', () => {
     // The column is absent because the query never asked for it (or the
-    // metric is unsupported upstream): totalling it as 0 rendered a
-    // confident "Reasoning share 0%".
     const summary = summarizeRows([
       { total_usage: 1, request_count: 4, tokens_completion: 100, tokens_prompt: 50 },
     ]);
@@ -451,7 +416,7 @@ describe('summarizeKeyUsage over a missing response', () => {
   });
 });
 
-describe('summarizeActivity zero-spend ranking (item 6)', () => {
+describe('summarizeActivity zero-spend ranking', () => {
   it('orders $0 groups by tokens then requests and carries both metrics', () => {
     const summary = summarizeActivity([
       {
@@ -498,8 +463,6 @@ describe('summarizeActivity zero-spend ranking (item 6)', () => {
 describe('summarizeActivity per-group token gating (parity with buildRanked)', () => {
   it('exposes tokens: 0 with hasTokens: false for a half-reported group', () => {
     // A prompt-only group's summed half must not present as its token
-    // total (the activity twin of `buildRanked`'s per-item gate), while a
-    // group reporting both halves keeps its sum. Providers gate the same.
     const s = summarizeActivity([
       {
         date: '2026-01-01',
@@ -685,8 +648,6 @@ describe('summarizeActivity active days and distinct counts', () => {
     expect(summary.distinctModels).toBe(1);
     expect(summary.distinctProviders).toBe(1);
     // The sentinel rows still contribute to totals and rankings — missing,
-    // blank and whitespace-only names are ONE 'unknown' group ($2 + $3),
-    // not a blank bar of its own beside it.
     expect(summary.totalCost).toBe(6);
     const unknownModel = summary.topModels.find((m) => m.key === 'unknown');
     expect(unknownModel?.value).toBe(5);
@@ -708,7 +669,6 @@ describe('windowedSpend: the cap caption numerator', () => {
   it('pairs windowed spend with the cap for a resetting key', () => {
     const s = summarizeKeyUsage({ usage: 340, limit: 10, limit_remaining: 9.5 });
     expect(s.windowedSpend).toBe(0.5);
-    expect(s.spentInWindow).toBe(0.5);
   });
   it('equals lifetime usage for a lifetime cap in-contract', () => {
     expect(summarizeKeyUsage({ usage: 5, limit: 10, limit_remaining: 5 }).windowedSpend).toBe(5);
@@ -744,7 +704,6 @@ describe('windowedSpend: the cap caption numerator', () => {
       const s = summarizeKeyUsage(input);
       expect(s.usage).toBeNull();
       expect(s.windowedSpend).toBeNull();
-      expect(s.spentInWindow).toBeNull();
       expect(s.limitUsed).toBeNull();
       expect(s.isUncapped).toBe(false);
     }
@@ -780,25 +739,19 @@ describe('negative (refund) values in ranked shares', () => {
 describe('unreported spend/tokens are unavailable, not measured zeros', () => {
   it('does not read an absent spend column as $0.00-per-request/free', () => {
     // Requests and prompt tokens only: the meta-omitted-spend shape. The
-    // folded `totalCost` stays 0 for summing, but every derived verdict
-    // that would assert it measured must stay unavailable.
     const s = summarizeRows([{ request_count: 5, tokens_prompt: 10 }]);
     expect(s.totalCost).toBe(0);
     expect(s.hasSpend).toBe(false);
-    expect(s.spendReported).toBe(false);
     expect(s.costPerRequest).toBeNull();
     expect(s.spendFree).toBe(false);
     expect(s.spendIsZero).toBe(false);
     // Prompt-only is half-reported: not a token total either.
     expect(s.hasTokens).toBe(false);
-    expect(s.tokensReported).toBe(false);
     expect(s.tokensPerRequest).toBeNull();
   });
 
   it('exposes completionReported separately from the both-sides hasTokens', () => {
     // Prompt-only rows: no row ever reported a completion column, so a
-    // zero completion sum is missing data (`completionReported` false),
-    // not a measured "no output tokens".
     const promptOnly = summarizeRows([{ request_count: 5, tokens_prompt: 10 }]);
     expect(promptOnly.completionReported).toBe(false);
     expect(promptOnly.hasTokens).toBe(false);
@@ -836,9 +789,6 @@ describe('unreported spend/tokens are unavailable, not measured zeros', () => {
 
   it('does not call a +5/−5 refund offset free activity (rows)', () => {
     // The Rows twin of the activity pin above: spend and a refund net to
-    // exactly 0, but real money moved. `spendIsZero` keeps its net-zero
-    // meaning; only the per-row `spendFree` gate refuses "all free" — a
-    // net-zero total must not suppress the spend chart over billed rows.
     const s = summarizeRows([
       { total_usage: 5, request_count: 3 },
       { total_usage: -5, request_count: 2 },
@@ -851,8 +801,6 @@ describe('unreported spend/tokens are unavailable, not measured zeros', () => {
 
   it('does not call mixed reported-zero/unreported rows free (rows)', () => {
     // One measured-zero row beside one row that reported no spend column:
-    // `hasSpend` (any-row) and the net total both read "free" under the old
-    // gate, but not every request was *measured* free.
     const s = summarizeRows([{ total_usage: 0, request_count: 5 }, { request_count: 5 }]);
     expect(s.totalCost).toBe(0);
     expect(s.hasSpend).toBe(true);
@@ -873,8 +821,6 @@ describe('unreported spend/tokens are unavailable, not measured zeros', () => {
     expect(byokZero.spendFree).toBe(true);
 
     // BYOK reported on one row but absent on its sibling: not *every* row
-    // measured BYOK-zero, so the claim fails rather than assuming the
-    // silent row spent nothing.
     const byokPartial = summarizeRows([
       { total_usage: 0, byok_usage: 0, request_count: 5 },
       { total_usage: 0, request_count: 5 },
@@ -884,10 +830,6 @@ describe('unreported spend/tokens are unavailable, not measured zeros', () => {
 
   it('does not call a consistent BYOK-funded window free (total_usage includes BYOK)', () => {
     // Verified semantics: analytics `total_usage` = sum(usage) +
-    // sum(byok_usage_inference), so a BYOK-funded window reports the BYOK
-    // amount AS its total. The $25 here is BYOK inference estimate — the
-    // window is neither free nor measured-zero credit spend, and a +5/−5
-    // offset beside reported-zero BYOK columns is still not free either.
     const byokFunded = summarizeRows([{ total_usage: 25, byok_usage: 25, request_count: 10 }]);
     expect(byokFunded.totalCost).toBe(25);
     expect(byokFunded.spendFree).toBe(false);
@@ -932,6 +874,13 @@ describe('unreported spend/tokens are unavailable, not measured zeros', () => {
 });
 
 describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel', () => {
+  // [decorated row (usage 2), clean row (usage 1)] for one model/provider pair.
+  const pairSummary = (model: string, provider: string, cleanModel = 'openai/gpt-5') =>
+    summarizeActivity([
+      { date: '2026-09-27', model, provider_name: provider, usage: 2, requests: 1 },
+      { date: '2026-09-27', model: cleanModel, provider_name: 'P1', usage: 1, requests: 1 },
+    ] as never[]);
+
   it('merges padded and unpadded spellings of one model/provider', () => {
     const s = summarizeActivity([
       { date: '2026-09-27', model: ' a/model ', provider_name: ' P1 ', usage: 2, requests: 1 },
@@ -961,10 +910,7 @@ describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel',
   });
 
   it('strips the full prose invisible set rows.ts strips, not only bidi/C0-C1', () => {
-    // `summary`'s CONTROL_RE must match `readString`'s prose set: ZWSP,
-    // WORD JOINER + invisible operators, SOFT HYPHEN, ALM, MONGOLIAN VOWEL
-    // SEPARATOR, combining enclosing marks and the Unicode tags all vanish,
-    // so a name carrying only spoofers groups with its clean spelling.
+    // `summary` shares `readString`'s PROSE_STRIP_RE set: ZWSP,
     const spoofed = 'openai/​gpt­-5⁠⁡؜᠎⃐\u{E0067}';
     const s = summarizeActivity([
       { date: '2026-09-27', model: spoofed, provider_name: 'P1', usage: 2, requests: 1 },
@@ -978,37 +924,15 @@ describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel',
 
   it('strips the extended invisible set rows.ts strips (U+034F, U+2065, fillers, U+FE00-U+FE0E)', () => {
     // Parity with `rows.ts`'s extended prose/identifier sets: a decorated
-    // activity label carrying only one of these must group (and label)
-    // exactly as its clean spelling, for both the prose label and the
-    // identifier key — previously these survived `CONTROL_RE` and split
-    // one model into visually identical duplicate groups.
     const extended = [
       0x034f, 0x2065, 0xfff9, 0xfffa, 0xfffb, 0x17b4, 0x17b5, 0x115f, 0x1160, 0x3164, 0xffa0,
       0xfe00, 0xfe0e,
       // Lockstep additions from `rows.ts`: U+070F, U+08E2, the
-      // U+180B–U+180F Mongolian range (superset of U+180E), U+206A–U+206F
-      // (extending U+2060–U+2069), U+2800, and U+FFF0–U+FFF8 (extending
-      // U+FFF9–U+FFFB).
       0x070f, 0x08e2, 0x180b, 0x180f, 0x206a, 0x206f, 0x2800, 0xfff0, 0xfff8,
     ];
     for (const cp of extended) {
       const ch = String.fromCodePoint(cp);
-      const s = summarizeActivity([
-        {
-          date: '2026-09-27',
-          model: `openai/${ch}gpt-5`,
-          provider_name: `P${ch}1`,
-          usage: 2,
-          requests: 1,
-        },
-        {
-          date: '2026-09-27',
-          model: 'openai/gpt-5',
-          provider_name: 'P1',
-          usage: 1,
-          requests: 1,
-        },
-      ] as never[]);
+      const s = pairSummary(`openai/${ch}gpt-5`, `P${ch}1`);
       expect(s.distinctModels).toBe(1);
       expect(s.distinctProviders).toBe(1);
       expect(s.topModels[0]?.key).toBe('openai/gpt-5');
@@ -1020,31 +944,11 @@ describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel',
 
   it('strips supplementary-plane invisibles interleaved in activity labels (lockstep with rows.ts)', () => {
     // `rows.ts`'s supplementary-plane additions: U+E0100–U+E01EF
-    // variation selectors, U+1BCA0–U+1BCA3 shorthand format controls and
-    // U+1D173–U+1D182 musical format specials. Interleaved between every
-    // character (via `String.fromCodePoint`, since none is a single
-    // UTF-16 code unit), they must group — and label — exactly as the
-    // clean spelling in both the prose label and the identifier key.
     const supplementary = [0xe0100, 0xe0101, 0xe01ef, 0x1bca0, 0x1bca3, 0x1d173, 0x1d182];
     for (const cp of supplementary) {
       const ch = String.fromCodePoint(cp);
       const decoratedModel = 'openai/gpt-5'.split('').join(ch);
-      const s = summarizeActivity([
-        {
-          date: '2026-09-27',
-          model: decoratedModel,
-          provider_name: `P${ch}1`,
-          usage: 2,
-          requests: 1,
-        },
-        {
-          date: '2026-09-27',
-          model: 'openai/gpt-5',
-          provider_name: 'P1',
-          usage: 1,
-          requests: 1,
-        },
-      ] as never[]);
+      const s = pairSummary(decoratedModel, `P${ch}1`);
       expect(s.distinctModels).toBe(1);
       expect(s.distinctProviders).toBe(1);
       expect(s.topModels).toHaveLength(1);
@@ -1058,11 +962,6 @@ describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel',
 
   it('groups identifier invisibles (ZWJ/ZWNJ/variation selectors) to the clean slug', () => {
     // The identifier class `cleanLabel` (prose) deliberately keeps: ZWJ,
-    // ZWNJ and U+FE0F are legitimate in prose, but a model id
-    // is a route key. Carrying one must not split one model into visually
-    // identical duplicate groups, inflate the distinct count, or route a
-    // percent-encoded invisible to a 404 — the *key* is identifier-clean
-    // while the label stays prose-cleaned.
     const s = summarizeActivity([
       {
         date: '2026-09-27',
@@ -1106,22 +1005,9 @@ describe('summarizeActivity label hygiene: sanitised, trimmed, honest sentinel',
 
   it('strips internal U+2028/U+2029 separators through both prose and identifier cleaning', () => {
     // Internal separators survive `trim()` (only edge ones fall to it), so
-    // only the regex strip removes them: 'a<sep>b' must clean to 'ab' as
-    // both the prose label (`cleanLabel`) and the identifier key
-    // (`cleanIdentifierKey`), grouping with the clean spelling instead of
-    // splitting one entity into visually identical duplicates.
     for (const cp of [0x2028, 0x2029]) {
       const sep = String.fromCodePoint(cp);
-      const s = summarizeActivity([
-        {
-          date: '2026-09-27',
-          model: `a${sep}b`,
-          provider_name: `P${sep}1`,
-          usage: 2,
-          requests: 1,
-        },
-        { date: '2026-09-27', model: 'ab', provider_name: 'P1', usage: 1, requests: 1 },
-      ] as never[]);
+      const s = pairSummary(`a${sep}b`, `P${sep}1`, 'ab');
       expect(s.distinctModels).toBe(1);
       expect(s.distinctProviders).toBe(1);
       expect(s.topModels[0]?.key).toBe('ab');
@@ -1212,8 +1098,6 @@ describe('validCalendarDay: strict calendar round-trip', () => {
 describe('saturating accumulation: huge finite sums stay renderable, never Infinity', () => {
   it('summarizeActivity clamps two 1e308 spend rows at MAX_VALUE instead of Infinity', () => {
     // Each row alone renders fine (exponential notation); the unchecked sum
-    // overflowed to Infinity, which the formatters dash — reading as
-    // "not reported" under a "credit spend only" caption for a reported value.
     const s = summarizeActivity([
       { date: '2026-01-01', model: 'a/model', usage: 1e308, requests: 1 },
       { date: '2026-01-02', model: 'a/model', usage: 1e308, requests: 1 },
@@ -1247,7 +1131,6 @@ describe('saturating accumulation: huge finite sums stay renderable, never Infin
     expect(s.promptTokens).toBe(Number.MAX_VALUE);
     expect(s.completionTokens).toBe(Number.MAX_VALUE);
     expect(s.totalTokens).toBe(Number.MAX_VALUE);
-    expect(s.totalTokensReported).toBe(true);
     expect(Number.isFinite(s.tokensPerRequest ?? NaN)).toBe(true);
   });
 
@@ -1270,12 +1153,8 @@ describe('saturating accumulation: huge finite sums stay renderable, never Infin
 describe('tokens_total-only rows: a reported total is a reportable total', () => {
   it('summarizeRows derives totalTokens/tokensPerRequest from tokens_total when halves are absent', () => {
     // The anticipated-by-the-picker shape: neither half, only the total.
-    // `hasTokens` keeps its both-halves meaning, but the total must not
-    // read "tokens not reported" beside a chart plotting the same total.
     const s = summarizeRows([{ request_count: 10, tokens_total: 5000 }]);
     expect(s.hasTokens).toBe(false);
-    expect(s.tokensReported).toBe(false);
-    expect(s.totalTokensReported).toBe(true);
     expect(s.totalTokens).toBe(5000);
     expect(s.tokensPerRequest).toBe(500);
     expect(s.hasActivity).toBe(true);
@@ -1299,45 +1178,29 @@ describe('tokens_total-only rows: a reported total is a reportable total', () =>
 
   it('a prompt-only halves sum with no reported total still has no total', () => {
     const s = summarizeRows([{ request_count: 2, tokens_prompt: 100 }]);
-    expect(s.totalTokensReported).toBe(false);
     expect(s.totalTokens).toBeNull();
     expect(s.tokensPerRequest).toBeNull();
   });
 
   it('a halves-only set with no server total still reports its total (twin-type parity)', () => {
-    // The latent trap: `RowSummary.totalTokensReported` used to mean "any row
-    // carried a `tokens_total` column" while `ActivitySummary`'s identically
-    // named field means `totalTokens !== null`. A halves-reported set with no
-    // server total anywhere therefore returned the real figure (12) with
-    // `reported: false` here but `true` from `summarizeActivity` — a consumer
-    // migrating the Activity gate (`reported ? show : dash`) to `RowSummary`
-    // would silently dash a reported total. Aligned: reported ⇔ a total
-    // exists to show.
     const s = summarizeRows([{ tokens_prompt: 5, tokens_completion: 7 }]);
     expect(s.hasTokens).toBe(true);
     expect(s.totalTokens).toBe(12);
-    expect(s.totalTokensReported).toBe(true);
     const activity = summarizeActivity([
       { date: '2026-01-01', model: 'a/model', prompt_tokens: 5, completion_tokens: 7 },
     ] as never[]);
     expect(activity.totalTokens).toBe(12);
-    expect(activity.totalTokensReported).toBe(true);
   });
 
   it('halves split across rows (no single row has both) still report the total', () => {
     // `adaptRows` synthesises `tokens_total` only when one row carries both
-    // halves, so this shape arrives with no server-total column at all — yet
-    // both halves were reported across the set (`hasTokens` true), and the
-    // real total must not read unreported.
     const s = summarizeRows([{ tokens_prompt: 5 }, { tokens_completion: 7 }]);
     expect(s.hasTokens).toBe(true);
     expect(s.totalTokens).toBe(12);
-    expect(s.totalTokensReported).toBe(true);
   });
 
   it('a measured-zero total is reported (totalTokens 0), without inventing activity', () => {
     const s = summarizeRows([{ tokens_total: 0 }]);
-    expect(s.totalTokensReported).toBe(true);
     expect(s.totalTokens).toBe(0);
     expect(s.hasActivity).toBe(false);
   });
@@ -1347,20 +1210,16 @@ describe('tokens_total-only rows: a reported total is a reportable total', () =>
       { date: '2026-01-01', model: 'a/model', prompt_tokens: 10, completion_tokens: 5 },
     ] as never[]);
     expect(both.totalTokens).toBe(15);
-    expect(both.totalTokensReported).toBe(true);
     const promptOnly = summarizeActivity([
       { date: '2026-01-01', model: 'a/model', prompt_tokens: 10 },
     ] as never[]);
     expect(promptOnly.totalTokens).toBeNull();
-    expect(promptOnly.totalTokensReported).toBe(false);
   });
 });
 
-describe('spillover: summarizeActivity/summarizeRows skip non-object rows', () => {
+describe('summarizeActivity/summarizeRows skip non-object rows', () => {
   it('summarizeActivity does not throw on [null, junk, validRow] and keeps the valid row', () => {
     // Defence in depth for direct callers bypassing the schema (which now
-    // isolates null rows): a null/non-object element used to throw on
-    // `row.usage` and take every neighbour's totals down with it.
     const rows = [
       null,
       'junk',
@@ -1403,9 +1262,6 @@ describe('spillover: summarizeActivity/summarizeRows skip non-object rows', () =
 describe('impossible negative counts: floored at the final total, spend stays signed', () => {
   it('summarizeRows zeroes negative request/token accumulations but keeps negative spend as credit', () => {
     // The analytics row schema is an open record, so a negative
-    // `request_count`/`tokens_prompt` accumulated verbatim and rendered as a
-    // measured fact. Counts cannot be negative; spend legitimately can
-    // (a refund). Floored at the final total — not per row — below.
     const s = summarizeRows([
       {
         total_usage: -5,
@@ -1421,7 +1277,6 @@ describe('impossible negative counts: floored at the final total, spend stays si
     expect(s.completionTokens).toBe(0);
     expect(s.reasoningTokens).toBe(0);
     expect(s.totalTokens).toBe(0);
-    expect(s.totalTokensReported).toBe(true);
     expect(s.costPerRequest).toBeNull();
     expect(s.tokensPerRequest).toBeNull();
     expect(s.reasoningShare).toBeNull();
@@ -1433,7 +1288,6 @@ describe('impossible negative counts: floored at the final total, spend stays si
     const s = summarizeRows([{ request_count: 3, tokens_total: -42 }]);
     expect(s.requests).toBe(3);
     expect(s.totalTokens).toBe(0);
-    expect(s.totalTokensReported).toBe(true);
     expect(s.tokensPerRequest).toBe(0);
   });
 
@@ -1513,8 +1367,6 @@ describe('impossible negative counts: floored at the final total, spend stays si
 describe('summarizeActivity per-call clean caches: repeated spellings stay one group', () => {
   it('padded and invisible-carrying variants of one date/model/provider group together over many rows', () => {
     // The rollup repeats ≤30 dates and bounded model/provider spellings on
-    // every row; the per-call caches make the repeats cheap without changing
-    // any outcome — one day, one model, one provider, exact totals.
     const spellings = [
       { date: '2026-01-01', model: 'openai/gpt-5', provider_name: 'OpenAI' },
       { date: ' 2026-01-01 ', model: ' openai/gpt-5 ', provider_name: ' OpenAI ' },
@@ -1541,8 +1393,6 @@ describe('summarizeActivity per-call clean caches: repeated spellings stay one g
 
   it('cached null cleans (garbage date, blank/absent model) still fall back honestly', () => {
     // `null` results are cached too (`Map.has`): a garbage date repeated on
-    // every row mints neither a day nor a duplicate group, and blank/absent
-    // models fold into the one `'unknown'` sentinel.
     const rows = Array.from({ length: 10 }, (_, i) => ({
       date: i % 2 === 0 ? '2026-02-30' : 'garbage',
       model: i % 3 === 0 ? null : i % 3 === 1 ? '' : '   ',

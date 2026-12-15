@@ -1,35 +1,7 @@
 /**
- * `app-store/privacy-nutrition-label.md` is the literal App Store Connect
- * App Privacy declaration, so every factual sentence in it has to stay true
- * of the built app. These tests are the drift alarm for the claims that
- * changed most recently:
- *
- *   - the marketplace-visibility preference really is persisted under
- *     `or.appVisibility.v1` with the literal `'hidden'` value
- *     (`src/lib/storage/preferences.ts`), really is reset to off by
- *     Settings → Disconnect (`src/app/(tabs)/settings.tsx`, scoped to
- *     `onDisconnect`'s body — the same call also appears in the full wipe),
- *     and `saveAppVisibility(false)` really removes the key — so the label's
- *     storage table and Disconnect paragraph cannot quietly go stale;
- *   - `no-console` really is error-grade in app code with `warn`/`error`
- *     allowed and the rule off only in scripts and tests
- *     (`eslint.config.js`), so "Nothing is logged" keeps its evidence;
- *   - the transmission evidence pointers (`attempt()` for the bearer
- *     token and the visibility header, `ATTRIBUTION_HEADERS`) still name
- *     the lines in `src/lib/api/client.ts` actually holding each claim
- *     (expected lines derived from that file, never hard-coded);
- *   - lab/provider logos really do include public https icon URLs from
- *     OpenRouter's provider list fetched through the same `image-proxy`
- *     as favicons (`src/lib/catalog/vendorLogos.ts`), with literal-IP,
- *     localhost and metadata-host targets rejected before fetching —
- *     in all three places the label describes the proxy, not just one.
- *
- * This test runs in Jest's Node environment, where `fs`, `__dirname` and
- * `require` genuinely exist — but the app tsconfig restricts `types` to
- * `jest` (React Native code has no Node globals), so nothing declares
- * them. Following `clipboard-sensitive-plugin.test.ts`, the two globals
- * actually used are declared here with the narrow shapes the assertions
- * need, rather than pulling `@types/node` into the app typecheck.
+ * Pins `app-store/privacy-nutrition-label.md` claims to the code they
+ * describe, so label and app cannot drift apart. Runs in Jest's Node env;
+ * the two globals used are declared narrowly (app tsconfig has no Node types).
  */
 
 declare const __dirname: string;
@@ -42,7 +14,7 @@ const fs = require('fs') as {
 const read = (relative: string): string => fs.readFileSync(`${__dirname}/${relative}`, 'utf8');
 
 const label = read('../../app-store/privacy-nutrition-label.md');
-/** The label is hard-wrapped prose; phrase checks run on collapsed whitespace. */
+/** Label is hard-wrapped; phrase checks run on collapsed whitespace. */
 const normalized = label.replace(/\s+/g, ' ');
 
 describe('privacy nutrition label — storage table', () => {
@@ -59,10 +31,6 @@ describe('privacy nutrition label — storage table', () => {
   });
 
   it('states what Disconnect leaves, what Settings resets, and what only the full wipe removes', () => {
-    // Normalized label text (hard-wrapped at a different column than the
-    // phrases below): "Settings → Disconnect leaves the theme preference and
-    // the public catalog/logo caches in place, and resets the
-    // marketplace-visibility preference to off".
     expect(normalized).toContain(
       'Disconnect leaves the theme preference and the public catalog/logo caches in place, and resets the marketplace-visibility preference to off'
     );
@@ -71,12 +39,7 @@ describe('privacy nutrition label — storage table', () => {
     );
     expect(normalized).not.toContain('only the full wipe removes them');
     expect(normalized).toContain('Delete all local data sweeps every `or.*` key');
-    // The reset the label describes is the one onDisconnect actually
-    // performs: scope the assertion to that callback's body (the same
-    // `setHiddenFromMarketplace(false, { origin: 'reset' })` call also
-    // appears in the full wipe, so a whole-file string check cannot tell
-    // the two apart), gated on disconnect()'s boolean — a superseded
-    // disconnect must not reset the new account's choice.
+    // Scope to onDisconnect's body: the same reset call also appears in the full wipe.
     const settings = read('../app/(tabs)/settings.tsx');
     const onDisconnectStart = settings.indexOf('const onDisconnect');
     const onDisconnectEnd = settings.indexOf('const onDeleteAll', onDisconnectStart);
@@ -86,11 +49,8 @@ describe('privacy nutrition label — storage table', () => {
     expect(onDisconnectBody).toContain('const ok = await disconnect();');
     expect(onDisconnectBody).toContain('if (!ok)');
     expect(onDisconnectBody).toContain("setHiddenFromMarketplace(false, { origin: 'reset' })");
-    // And `false` really means removal, not a stored 'visible' literal:
-    // saveAppVisibility(false) removes the persisted key.
+    // `false` removes the key, not a stored 'visible' literal.
     const preferences = read('../lib/storage/preferences.ts');
-    // The false branch of saveAppVisibility's invokeNative write removes
-    // the key (the true branch stores the literal 'hidden', pinned above).
     expect(preferences).toContain('AsyncStorage.removeItem(APP_VISIBILITY_KEY)');
   });
 });
@@ -130,11 +90,7 @@ describe('privacy nutrition label — image-proxy disclosures', () => {
 
 describe('privacy nutrition label — transmission evidence pointers', () => {
   it('points the bearer-token and visibility-header claims at the attempt() code holding them', () => {
-    // The expected line numbers are derived from client.ts itself, never
-    // hard-coded: the pointer must name the line currently holding each
-    // claim, so this fails the moment the label and the code part ways
-    // (whoever moves the code bumps the label), instead of the test and
-    // the label drifting together.
+    // Expected lines derived from client.ts itself, never hard-coded.
     const lines = read('../lib/api/client.ts').split('\n');
     const lineOf = (needle: string): number => {
       const index = lines.findIndex((line) => line.includes(needle));

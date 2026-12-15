@@ -1,19 +1,12 @@
-/**
- * The shared model-id validity check.
- *
- * `isSafeIdentifier` started life as a local check on the model screen (for
- * the deep-linked id and the provider routing tag). It now lives beside
- * `encodeModelId` in `openrouter.ts`, so the encoder behind `fetchModel`/
- * `fetchModelEndpoints` refuses exactly what the screen refused — an id one
- * surface calls safe must not be a traversal, a control string, or a
- * double-encoded segment on another. These pins keep the two in agreement.
- */
+/* The shared model-id validity check: `encodeModelId` (behind `fetchModel`/
+ * `fetchModelEndpoints`) must refuse exactly what the screens refuse — an id
+ * one surface calls safe must not be a traversal or double-encoded segment
+ * on another. */
 
 import { encodeModelId, fetchModel, fetchModelEndpoints, isSafeIdentifier } from '../openrouter';
 import { ApiError } from '../errors';
 
-// The setup file automocks `lib/api/openrouter` for screen tests; this suite
-// tests the real encoder, so opt back in (hoisted above the imports).
+// Opt back into the real module (setup automocks it for screen tests).
 jest.unmock('../openrouter');
 
 const VALID: [string, string][] = [

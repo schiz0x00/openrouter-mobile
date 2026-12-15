@@ -1,13 +1,7 @@
 /**
- * Analytics column-naming tests.
- *
- * These pin the defect that made the Overview tab's spend chart, its stat row
- * and its "Top models" ranking read a confident zero on a real account:
- * `/analytics/query` names money `total_usage` and tokens `tokens_prompt` /
- * `tokens_completion`, and a screen that asks for `cost` or `prompt_tokens`
- * gets no error — it gets rows with no such column in them. `adaptRows` is the
- * bridge, so its behaviour is load-bearing and worth a test rather than a
- * comment.
+ * `adaptRows` bridges wire names (`total_usage`, `tokens_*`, `created_at__*`)
+ * onto the helpers' names; the readers must not fabricate values from
+ * absent, zero, or wrongly-typed cells.
  */
 
 import {
@@ -28,11 +22,8 @@ import { buildTimeRange } from '../../format/dates';
 
 describe('adaptRows', () => {
   it('treats a non-array as no rows rather than crashing the screen', () => {
-    // `/analytics/query` declares `data` as a free-form object per row, so a
-    // response can parse and still carry something else — and a query that is
-    // `enabled: false` keeps whatever it last held. Both arrive here as
-    // `data.rows`, and `rows.map is not a function` took down the whole Usage
-    // tab: a screen crash for a shape the engine is allowed to send.
+    // A non-array `data.rows` (free-form schema) degrades to no rows,
+    // not a screen crash.
     const notAnArray = { data: 'not-a-list' } as unknown as Parameters<typeof adaptRows>[0];
     expect(adaptRows(notAnArray)).toEqual([]);
   });
@@ -65,10 +56,8 @@ describe('adaptRows', () => {
   });
 
   it('treats an explicit null alias as absent, so the helpers agree', () => {
-    // `summarizeRows` reads `total_usage` through `firstReported` (null =
-    // absent) and reports 5, while an unadapted null `cost` read as a
-    // confident $0 in the `cost` series. Adaptation must overwrite null —
-    // but a reported 0 is a measurement and still wins over the alias.
+    // Adaptation overwrites a null alias (null reads as absent); a
+    // reported 0 still wins.
     const [row] = adaptRows([
       { total_usage: 5, cost: null, tokens_prompt: 100, prompt_tokens: null },
     ]);
@@ -191,10 +180,8 @@ describe('adaptRows', () => {
 });
 
 describe('the helpers agree on what adaptRows gives them', () => {
-  // The regression itself: a row straight off the wire, where the spend column
-  // is `total_usage` and the token columns are `tokens_*`. `buildRanked` and
-  // `buildTimeSeries` take an explicit `valueColumn` and cannot guess a name —
-  // `adaptRows` is what guarantees the column they are pointed at exists.
+  // A raw wire row: spend is `total_usage`, tokens are `tokens_*` —
+  // `adaptRows` guarantees the column each helper is pointed at exists.
   const row = {
     date__day: '2026-09-20T00:00:00.000Z',
     model: 'anthropic/claude-sonnet-5',
@@ -303,10 +290,8 @@ describe('readString', () => {
   });
 
   it('bounds the work and memory for an oversized cell', () => {
-    // The cap used to be enforced after spreading the *whole* cell into a
-    // code-point array, so a ~1M-char cell (the body ceiling is 16 MB)
-    // allocated a million-entry throwaway per read — the defence against
-    // oversized labels failing its own memory purpose.
+    // The cap is enforced during the scan: an oversized cell must not be
+    // spread into a code-point array first.
     const huge = 'a'.repeat(1_000_000);
     expect(readString({ model: huge }, 'model')).toBe('a'.repeat(256));
     const hugeEmoji = '\u{1F600}'.repeat(1_000_000);
@@ -335,22 +320,13 @@ describe('readString', () => {
   });
 
   it('strips the extended invisible set from prose and identifiers, short and long cells', () => {
-    // U+034F, U+2065 (inside U+2060–U+2069), U+FFF9–U+FFFB, U+17B4–U+17B5,
-    // U+115F/U+1160/U+3164/U+FFA0 fillers and U+FE00–U+FE0E variation
-    // selectors: decorated labels must be stripped at read time, not only
-    // masked centrally for `apiKey` — otherwise two labels differing only
-    // by one of these group (and render) as different names.
+    // Extended invisibles stripped at read time, not only masked centrally,
+    // or decorated labels would group (and render) as different names.
     const extended = [
       0x034f, 0x2065, 0xfff9, 0xfffa, 0xfffb, 0x17b4, 0x17b5, 0x115f, 0x1160, 0x3164, 0xffa0,
-      // U+2028/U+2029 LINE/PARAGRAPH SEPARATOR: the only Unicode separator
-      // code points, missed by every explicit range above them — internally
-      // they survive a trim and render as a forged line break in chart
-      // labels and a segment break in accessibility strings.
+      // U+2028/U+2029: render as a false line/segment break in labels.
       0x2028, 0x2029, 0xfe00, 0xfe0e,
-      // Lockstep with `series.ts`'s `API_KEY_LABEL_STRIP_RE`: U+070F, U+08E2,
-      // the U+180B–U+180F Mongolian range (superset of U+180E), U+206A–U+206F
-      // (extending U+2060–U+2069), U+2800, U+FFF0–U+FFF8 (extending
-      // U+FFF9–U+FFFB), and the supplementary-plane specials/selectors.
+      // Lockstep with `series.ts`'s strip set.
       0x070f, 0x08e2, 0x180b, 0x180f, 0x206a, 0x206f, 0x2800, 0xfff0, 0xfff8, 0xe0101, 0x1bca0,
       0x1bca3, 0x1d173, 0x1d182,
     ];
@@ -407,6 +383,7 @@ describe('readString', () => {
 
     expect(dimensionNotReportedLabel('model')).toBe('Model not reported');
     expect(dimensionNotReportedLabel('something_else')).toBe('Dimension not reported');
+    expect(dimensionNotReportedLabel('toString')).toBe('Dimension not reported');
     expect(isNotReportedLabel('Model not reported')).toBe(true);
     expect(isNotReportedLabel('Unknown')).toBe(false);
 
@@ -448,11 +425,8 @@ describe('readString', () => {
   });
 
   it('groups prose and identifiers interleaved with supplementary invisibles together', () => {
-    // U+E0101 (supplementary variation selector), U+180B (Mongolian free
-    // variation selector) and U+2800 (Braille blank) interleaved in a label
-    // or a hash must not split the group: `series.ts` masks such a hash at
-    // display time, but without the same strip here the invisible-carrying
-    // spelling still grouped apart and routed separately.
+    // Supplementary invisibles interleaved in a label or hash must not
+    // split the group.
     const invisibles = [0xe0101, 0x180b, 0x2800].map((cp) => String.fromCodePoint(cp));
     for (const ch of invisibles) {
       const decoratedLabel = `openai${ch}/gpt${ch}-5`;
@@ -521,10 +495,8 @@ describe('findBucketColumn with absent bucket cells', () => {
   });
 
   it('skips present-but-unusable date__ buckets for a valid created_at bucket', () => {
-    // Wrong JSON types (the schema admits unknown cells), garbage and
-    // impossible date strings, and the epoch are all "present" to a
-    // null/blank test but unusable to `parseBucket` — they must not shadow
-    // the valid bucket beside them and drop the row's spend.
+    // Wrong types, garbage and impossible dates are "present" but unusable:
+    // they must not shadow the valid bucket beside them.
     const valid = '2026-09-20T00:00:00.000Z';
     for (const bad of [
       true,
@@ -614,11 +586,8 @@ describe('parseBucket calendar validation', () => {
   });
 
   it('rejects trailing garbage instead of parsing an unrelated instant', () => {
-    // `Date.parse('2026-09-28junk')` leniently yields a real-but-unrelated
-    // instant on V8/web instead of NaN, and the old fallthrough handed the
-    // raw string straight to it: a junk `date__day` then shadowed the valid
-    // `created_at__day` beside it and dropped the row's spend. Strict
-    // full-string validation refuses every trailing-garbage shape.
+    // Strict full-string validation: trailing garbage must be refused,
+    // not parsed into an unrelated instant.
     for (const bad of [
       '2026-09-28junk',
       '2026-09-28garbage',
@@ -679,13 +648,8 @@ describe('parseBucket calendar validation', () => {
 });
 
 /**
- * Column precedence.
- *
- * Each quantity has more than one name across the API (`total_usage` /
- * `usage` / `cost`, `tokens_prompt` / `prompt_tokens`), so a summary has to
- * decide which one speaks for a row. The rule is **first column present**, not
- * "first column with a truthy value": a reported `0` is a measurement, and a
- * `||` chain cannot tell it apart from a missing field.
+ * Column precedence: first column present wins — a reported `0` is a
+ * measurement, not a missing field, so `||` chains are wrong here.
  */
 describe('summarizeRows column precedence', () => {
   it('takes a reported zero as the answer instead of falling through to an alias', () => {

@@ -1,9 +1,4 @@
-/**
- * The motion tokens must actually drive the animations: the bezier helper
- * builds its easing from `theme.motion.easing` control points, so changing
- * a token curve changes every primitive that consumes it (Button,
- * ToggleRow, ProgressMeter, the skeleton pulse) instead of none of them.
- */
+/** Pins that the easings are built from the `theme.motion.easing` tokens. */
 
 import { Easing } from 'react-native-reanimated';
 

@@ -1,15 +1,4 @@
-/**
- * `FreshnessNote`'s two production-pass behaviours:
- *
- *   - the 30s tick **pauses while the tab is blurred** (NativeTabs keeps
- *     every tab mounted, so an unconditional interval re-rendered a leaf
- *     nobody could see, on the same boundary as the analytics poll burst),
- *     and snaps to the wall clock on refocus;
- *   - tapping the line toggles relative ↔ absolute time, suffix included.
- *
- * Focus is controllable here because this file mocks `expo-router`'s
- * `useIsFocused` — the component's only router dependency.
- */
+/** FreshnessNote: the tick pauses while blurred, and tapping toggles relative ↔ absolute. */
 
 import { act, fireEvent, render, screen } from '@testing-library/react-native';
 import React from 'react';
@@ -31,28 +20,52 @@ const mockUseIsFocused = useIsFocused as jest.MockedFunction<() => boolean>;
 const T0 = 1_790_000_000_000;
 const TWO_MINUTES_AGO = T0 - 120_000;
 
-function tree(error: ApiError | null = null) {
+function noteTree({
+  timestamp = TWO_MINUTES_AGO,
+  suffix = ' · Last 7 days',
+  error = null,
+  style,
+}: {
+  timestamp?: number | null;
+  suffix?: string;
+  error?: ApiError | null;
+  style?: React.ComponentProps<typeof FreshnessNote>['style'];
+} = {}) {
   return (
     <ThemeProvider>
-      <FreshnessNote timestamp={TWO_MINUTES_AGO} suffix=" · Last 7 days" error={error} />
+      <FreshnessNote timestamp={timestamp} suffix={suffix} error={error} style={style} />
     </ThemeProvider>
   );
 }
 
-// `Pressable`'s style reaches the test renderer either still a function or
-// already resolved to an array/object, depending on the platform build —
-// flatten any of those shapes into one mutable record.
-function flattenStyle(style: unknown): Record<string, unknown> {
+function tree(error: ApiError | null = null) {
+  return noteTree({ error });
+}
+
+/** Runs `fn` with `Platform.OS === 'web'`, restoring the real OS afterwards. */
+async function withWeb(fn: () => Promise<void>): Promise<void> {
+  const originalOS = Platform.OS;
+  (Platform as { OS: string }).OS = 'web';
+  try {
+    await fn();
+  } finally {
+    (Platform as { OS: string }).OS = originalOS;
+  }
+}
+
+// A `Pressable` style may still be a function or already resolved — flatten either.
+function flattenStyle(
+  style: unknown,
+  state: Record<string, unknown> = { pressed: false, focused: false }
+): Record<string, unknown> {
   if (Array.isArray(style)) {
     return style.reduce<Record<string, unknown>>(
-      (acc, part) => ({ ...acc, ...flattenStyle(part) }),
+      (acc, part) => ({ ...acc, ...flattenStyle(part, state) }),
       {}
     );
   }
   if (typeof style === 'function') {
-    return flattenStyle(
-      (style as (s: Record<string, unknown>) => unknown)({ pressed: false, focused: false })
-    );
+    return flattenStyle((style as (s: Record<string, unknown>) => unknown)(state), state);
   }
   return style && typeof style === 'object' ? (style as Record<string, unknown>) : {};
 }
@@ -76,8 +89,7 @@ describe('FreshnessNote focus pausing', () => {
     const before = screen.getByText(/Updated .*ago · Last 7 days/);
     const beforeText = before.props.children as string;
 
-    // Blur the tab: the interval must be gone, so three minutes (six ticks)
-    // of wall-clock time change nothing on screen.
+    // Blurred: no interval, so three minutes of wall clock change nothing.
     mockUseIsFocused.mockReturnValue(false);
     await result.rerender(tree());
     await act(async () => {
@@ -85,8 +97,7 @@ describe('FreshnessNote focus pausing', () => {
     });
     expect(screen.getByText(/Updated .*ago · Last 7 days/).props.children).toBe(beforeText);
 
-    // Refocus: the effect snaps `now` to the wall clock immediately — the
-    // line now reads five minutes ago, not the two it showed when blurred.
+    // Refocus snaps `now` to the wall clock: five minutes ago, not two.
     mockUseIsFocused.mockReturnValue(true);
     await result.rerender(tree());
     const after = screen.getByText(/Updated .*ago · Last 7 days/).props.children as string;
@@ -115,11 +126,9 @@ describe('FreshnessNote absolute toggle', () => {
     await render(tree());
     const relative = screen.getByText(/Updated .*ago · Last 7 days/).props.children as string;
     expect(relative).toContain('ago');
-    // Label-in-name: the accessible name is the visible string in both
-    // forms; the action rides in the hint, never the hidden opposite form.
+    // Label-in-name: the accessible name is the visible string; the action rides in the hint.
     expect(screen.getByRole('button').props.accessibilityLabel).toBe(relative);
-    // Plain-words hint: "Show the exact time", never the relative/absolute
-    // jargon a screen-reader user has to decode on every data-age screen.
+    // Plain-words hint, not relative/absolute jargon.
     expect(screen.getByRole('button').props.accessibilityHint).toBe('Show the exact time');
 
     await fireEvent.press(screen.getByRole('button'));
@@ -137,9 +146,7 @@ describe('FreshnessNote absolute toggle', () => {
   });
 
   it('announces the newly-shown form on toggle, instead of swapping silently', async () => {
-    // The label swap alone fires nothing on VoiceOver/TalkBack: without the
-    // announcement a screen-reader user double-taps, hears no change, and
-    // must swipe away and back to discover the new form was spoken nowhere.
+    // Without the announcement a double-tap hears no change on VoiceOver/TalkBack.
     const announceSpy = jest
       .spyOn(AccessibilityInfo, 'announceForAccessibility')
       .mockImplementation(() => {});
@@ -166,9 +173,7 @@ describe('FreshnessNote absolute toggle', () => {
   });
 
   it('folds the toggle action into the web label, where RNW drops the hint', async () => {
-    const originalOS = Platform.OS;
-    (Platform as { OS: string }).OS = 'web';
-    try {
+    await withWeb(async () => {
       await render(tree());
       const relative = screen.getByText(/Updated .*ago · Last 7 days/).props.children as string;
       const button = screen.getByRole('button');
@@ -183,31 +188,15 @@ describe('FreshnessNote absolute toggle', () => {
         `${absoluteText}, show how long ago`
       );
       expect(screen.getByRole('button').props.accessibilityHint).toBeUndefined();
-    } finally {
-      (Platform as { OS: string }).OS = originalOS;
-    }
+    });
   });
 
   it('does not dim with press opacity (the tertiary footnote would drop below contrast)', async () => {
     await render(tree());
-    const flatten = (style: unknown): Record<string, unknown> => {
-      if (Array.isArray(style)) {
-        return style.reduce<Record<string, unknown>>(
-          (acc, part) => ({ ...acc, ...flatten(part) }),
-          {}
-        );
-      }
-      if (typeof style === 'function') {
-        return flatten(
-          (style as (s: Record<string, unknown>) => unknown)({ pressed: true, focused: false })
-        );
-      }
-      return style && typeof style === 'object' ? (style as Record<string, unknown>) : {};
-    };
+    const flatten = (style: unknown) => flattenStyle(style, { pressed: true, focused: false });
     expect(flatten(screen.getByRole('button').props.style).opacity).toBeUndefined();
 
-    // The responder events a real touch drives through Pressability, which
-    // flips the Pressable into its pressed state (same pattern as Button).
+    // A responder grant drives a real press through Pressability.
     const touchEvent = {
       persist: () => {},
       stopPropagation: () => {},
@@ -237,18 +226,14 @@ describe('FreshnessNote absolute toggle', () => {
   });
 
   it('gives the toggle a real 44pt box on web, where hitSlop does not expand the DOM hit area', async () => {
-    const originalOS = Platform.OS;
-    (Platform as { OS: string }).OS = 'web';
-    try {
+    await withWeb(async () => {
       await render(tree());
       const button = screen.getByRole('button');
       expect(button.props.hitSlop).toBe(0);
       const flattened = flattenStyle(button.props.style);
       expect(flattened.minHeight).toBe(44);
       expect(flattened.justifyContent).toBe('center');
-    } finally {
-      (Platform as { OS: string }).OS = originalOS;
-    }
+    });
   });
 
   it('merges a caller `style` onto the Pressable, after the web 44pt box', async () => {
@@ -256,17 +241,9 @@ describe('FreshnessNote absolute toggle', () => {
     // centered chip row: the caller style must land on the toggle's own
     // box (last, so it can override the web minHeight/justifyContent) and
     // must accept the full StyleProp forms structural styles arrive in.
-    const originalOS = Platform.OS;
-    (Platform as { OS: string }).OS = 'web';
-    try {
+    await withWeb(async () => {
       await render(
-        <ThemeProvider>
-          <FreshnessNote
-            timestamp={TWO_MINUTES_AGO}
-            suffix=""
-            style={[{ alignSelf: 'flex-start' }, { marginTop: 4 }]}
-          />
-        </ThemeProvider>
+        noteTree({ suffix: '', style: [{ alignSelf: 'flex-start' }, { marginTop: 4 }] })
       );
       const flattened = flattenStyle(screen.getByRole('button').props.style);
       expect(flattened.alignSelf).toBe('flex-start');
@@ -274,39 +251,27 @@ describe('FreshnessNote absolute toggle', () => {
       // The web hit box is still there underneath the caller's override.
       expect(flattened.minHeight).toBe(44);
       expect(flattened.justifyContent).toBe('center');
-    } finally {
-      (Platform as { OS: string }).OS = originalOS;
-    }
+    });
   });
 
   it('applies a caller `style` to the not-loaded-yet line too', async () => {
-    await render(
-      <ThemeProvider>
-        <FreshnessNote timestamp={null} suffix="" style={{ alignSelf: 'flex-start' }} />
-      </ThemeProvider>
-    );
+    await render(noteTree({ timestamp: null, suffix: '', style: { alignSelf: 'flex-start' } }));
     expect(flattenStyle(screen.getByText('Not loaded yet').props.style).alignSelf).toBe(
       'flex-start'
     );
   });
 
   it('renders no toggle before anything has loaded', async () => {
-    await render(
-      <ThemeProvider>
-        <FreshnessNote timestamp={null} suffix="" />
-      </ThemeProvider>
-    );
+    await render(noteTree({ timestamp: null, suffix: '' }));
     expect(screen.getByText('Not loaded yet')).toBeTruthy();
     expect(screen.queryByRole('button')).toBeNull();
   });
 });
 
 describe('FreshnessNote embedded alert role', () => {
-  // The line sits inside the toggle button, so it must never carry the
-  // standalone `alert` role: nested in a button it is a separate
-  // unactivatable stop on Android and is swallowed into the button label
-  // on iOS. FreshnessNote announces transitions itself (below), and the
-  // button label speaks the full line, so nothing is lost.
+  // Inside the toggle button the line must not carry a standalone `alert`
+  // role (a separate dead stop on Android, swallowed on iOS); FreshnessNote
+  // announces transitions itself and the button label speaks the full line.
   it('does not nest an alert-role Text in the toggle when refresh failed', async () => {
     await render(tree(refreshFailedError));
     expect(screen.getByRole('button')).toBeTruthy();
@@ -314,11 +279,7 @@ describe('FreshnessNote embedded alert role', () => {
   });
 
   it('does not nest an alert-role Text in the toggle when stale past 15 min', async () => {
-    await render(
-      <ThemeProvider>
-        <FreshnessNote timestamp={T0 - 16 * 60_000} suffix="" />
-      </ThemeProvider>
-    );
+    await render(noteTree({ timestamp: T0 - 16 * 60_000, suffix: '' }));
     expect(screen.getByRole('button')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
   });
@@ -338,24 +299,22 @@ describe('FreshnessNote failure announcements', () => {
   });
 
   it('announces only on the transition into offline, not on mount or while it persists', async () => {
-    // Mounting straight into the offline state is not a flip — the opening
-    // kind is recorded silently.
+    // Mounting straight into offline is not a flip — recorded silently.
     const result = await render(tree(offlineError));
     expect(announceSpy).not.toHaveBeenCalled();
 
-    // Recovery is not announced either; the line simply goes back to neutral.
+    //
     await result.rerender(tree());
     expect(announceSpy).not.toHaveBeenCalled();
 
-    // The flip into offline is announced, once, in the line's own words.
+    //
     await result.rerender(tree(offlineError));
     expect(announceSpy).toHaveBeenCalledTimes(1);
     expect(announceSpy).toHaveBeenCalledWith(
       expect.stringContaining('Offline · showing data from 2 minutes ago · Last 7 days')
     );
 
-    // Persisting in the same kind — re-renders and the 30s tick alike — must
-    // not repeat the announcement.
+    // Persisting in the same kind must not repeat the announcement.
     await result.rerender(tree(offlineError));
     await act(async () => {
       jest.advanceTimersByTime(60_000);
@@ -364,14 +323,8 @@ describe('FreshnessNote failure announcements', () => {
   });
 
   it('clamps a future timestamp to "just now" in the announcement, never a future age', async () => {
-    // A fetch timestamp ahead of the device clock (server skew): the rendered
-    // relative text already clamps via `shownAt`, so the flip announcement
-    // must not say "in 2 minutes" while the line on screen says otherwise.
-    const futureTree = (error: ApiError | null) => (
-      <ThemeProvider>
-        <FreshnessNote timestamp={T0 + 120_000} suffix=" · Last 7 days" error={error} />
-      </ThemeProvider>
-    );
+    // A future timestamp (clock skew) clamps to "just now", as on screen.
+    const futureTree = (error: ApiError | null) => noteTree({ timestamp: T0 + 120_000, error });
     const result = await render(futureTree(null));
     await result.rerender(futureTree(offlineError));
     expect(announceSpy).toHaveBeenCalledTimes(1);
@@ -393,10 +346,8 @@ describe('FreshnessNote failure announcements', () => {
   });
 
   it('does not announce a flip while blurred, then announces it once on refocus', async () => {
-    // The active gate: a flip that happens while the tab is blurred must
-    // not be silently recorded (which would swallow it forever) nor
-    // announced into a tab nobody is looking at — it fires once, on
-    // regaining focus.
+    // A flip while blurred is neither recorded nor announced into an unseen
+    // tab — it fires once, on regaining focus.
     const result = await render(tree());
     mockUseIsFocused.mockReturnValue(false);
     await result.rerender(tree());
@@ -416,16 +367,11 @@ describe('FreshnessNote failure announcements', () => {
   });
 
   it('announces the stale→warning escalation once, when the 15-minute threshold is crossed', async () => {
-    const staleTree = (
-      <ThemeProvider>
-        <FreshnessNote timestamp={T0 - 14 * 60_000} suffix=" · Last 7 days" />
-      </ThemeProvider>
-    );
+    const staleTree = noteTree({ timestamp: T0 - 14 * 60_000 });
     await render(staleTree);
     expect(announceSpy).not.toHaveBeenCalled();
 
-    // 90s of ticks carries the age past 15 minutes: exactly one
-    // announcement, in the relative line's own words.
+    // Crossing 15 minutes announces exactly once.
     await act(async () => {
       jest.advanceTimersByTime(90_000);
     });
@@ -433,7 +379,7 @@ describe('FreshnessNote failure announcements', () => {
     expect(announceSpy).toHaveBeenCalledWith(expect.stringContaining('Updated'));
     expect(announceSpy).toHaveBeenCalledWith(expect.stringContaining('· Last 7 days'));
 
-    // Persisting past the threshold must not repeat it.
+    //
     await act(async () => {
       jest.advanceTimersByTime(120_000);
     });
@@ -441,13 +387,8 @@ describe('FreshnessNote failure announcements', () => {
   });
 
   it('does not announce the stale→warning escalation on mount when already past 15 minutes', async () => {
-    // Mount-seed silence, matching the kind announcer: the first active
-    // run only records the already-warning state.
-    await render(
-      <ThemeProvider>
-        <FreshnessNote timestamp={T0 - 16 * 60_000} suffix="" />
-      </ThemeProvider>
-    );
+    // Mounting already past the threshold only records, never announces.
+    await render(noteTree({ timestamp: T0 - 16 * 60_000, suffix: '' }));
     expect(announceSpy).not.toHaveBeenCalled();
     await act(async () => {
       jest.advanceTimersByTime(60_000);
@@ -456,11 +397,7 @@ describe('FreshnessNote failure announcements', () => {
   });
 
   it('announces the stale→warning escalation once on refocus when it was crossed while blurred', async () => {
-    const makeStaleTree = () => (
-      <ThemeProvider>
-        <FreshnessNote timestamp={T0 - 14 * 60_000} suffix=" · Last 7 days" />
-      </ThemeProvider>
-    );
+    const makeStaleTree = () => noteTree({ timestamp: T0 - 14 * 60_000 });
     const result = await render(makeStaleTree());
     mockUseIsFocused.mockReturnValue(false);
     await result.rerender(makeStaleTree());
@@ -469,8 +406,7 @@ describe('FreshnessNote failure announcements', () => {
     });
     expect(announceSpy).not.toHaveBeenCalled();
 
-    // Refocus snaps `now` to the wall clock (age now ~19 min, past the
-    // threshold) and the recorded false→true flip announces once.
+    // Refocus snaps `now` (age ~19 min, past threshold); the flip announces once.
     mockUseIsFocused.mockReturnValue(true);
     await result.rerender(makeStaleTree());
     expect(announceSpy).toHaveBeenCalledTimes(1);

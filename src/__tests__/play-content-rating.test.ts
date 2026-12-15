@@ -1,17 +1,8 @@
-/**
- * `app-store/play-content-rating.md` is the transcription source for Play's
- * content-rating questionnaire and target-audience answers, so its account
- * of the Management key's powers has to stay true of the Connect screen's
- * own disclosure (`MANAGEMENT_CONSEQUENCE` in `src/app/connect.tsx`): a
- * Management key can create, **edit** and delete every key. These tests
- * are the drift alarm (mirroring `play-data-safety.test.ts`): if either
- * text drops a capability, the questionnaire answers and the in-app
- * warning stop telling the same story.
- *
- * Jest's Node environment provides `fs`/`__dirname`/`require`; the app
- * tsconfig restricts `types` to `jest`, so the two globals used are
- * declared narrowly here, following the sibling test.
- */
+/* Drift alarm: `app-store/play-content-rating.md` must stay true of the
+ * Connect screen's `MANAGEMENT_CONSEQUENCE` — a Management key can create,
+ * edit and delete every key. Jest's Node env provides `fs`/`__dirname`/
+ * `require`; the tsconfig restricts `types` to `jest`, so they are declared
+ * narrowly here. */
 
 declare const __dirname: string;
 declare function require(moduleId: string): unknown;
@@ -40,10 +31,7 @@ describe('play content rating — management-key powers', () => {
   });
 
   it('answers the category question with Business, agreeing with the listing doc', () => {
-    // Google's category list has no "Developer Tools" entry and "Tools"
-    // means device utilities; `play-store-listing.md` (researched
-    // 2026-09-28) mandates Business. The two submission docs must not
-    // instruct different answers for the same console field.
+    // The listing doc mandates Business; both submission docs must agree.
     expect(listing).toContain('| App category | **Business** |');
     expect(normalized).toContain('Which category best describes your app? | **Business**');
     expect(normalized).not.toContain('Utility / Productivity / Developer tool');

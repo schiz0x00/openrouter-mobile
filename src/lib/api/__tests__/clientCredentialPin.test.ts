@@ -1,20 +1,12 @@
 /**
- * Credential pinning across the retry loop.
- *
- * A logical request's attempts must all authenticate as the account the
- * request started with. Before the pin, `request` re-read the vault on every
- * attempt, so a credential swap landing between attempts re-authenticated
- * the retry as the *new* account — replaying an old account's PATCH/PUT/
- * DELETE payload against the new account.
- *
- * The vault is mocked here (the sibling suite drives the real one) so the
- * read count and a mid-loop swap are directly observable.
+ * Credential pinning across the retry loop: every attempt of a logical
+ * request authenticates as the account it started with, even if the user
+ * swaps credentials mid-flight. The vault is mocked here so the read count
+ * and a mid-loop swap are directly observable.
  */
 
 jest.mock('../../storage/vault', () => {
-  // Mirrors the real class (name + message + private cause): `client.ts`
-  // branches on `instanceof VaultReadUnavailable`, so the mock must provide
-  // the very class the client checks against.
+  // Mirrors the real class: `client.ts` branches on `instanceof`.
   class VaultReadUnavailable extends Error {
     constructor(cause?: unknown) {
       super('Secure store unavailable. Try again.');
@@ -94,9 +86,6 @@ describe('request: the credential is pinned for the whole logical request', () =
   });
 
   it('never re-authenticates a retry as a swapped-in credential', async () => {
-    // The vault would answer with the new account's secret from the second
-    // read on — the swap landed between attempts. The retry must still go
-    // out under the credential the logical request started with.
     mockLoadCredential.mockResolvedValueOnce(SECRET_A).mockResolvedValue(SECRET_B);
     const calls = stubFetch([
       { status: 503, body: { error: { message: 'upstream' } } },
@@ -129,9 +118,6 @@ describe('request: the credential is pinned for the whole logical request', () =
   });
 
   it('fails closed for a PATCH when the pin read is unavailable — no retry as the swapped-in account', async () => {
-    // Pin fails transiently; a later read would answer with the *new*
-    // account's secret. The write must not be re-authenticated as B: the
-    // logical request fails before any fetch, on the single pin read.
     mockLoadCredential
       .mockRejectedValueOnce(new VaultReadUnavailable(new Error('keystore busy')))
       .mockResolvedValue(SECRET_B);
@@ -164,12 +150,6 @@ describe('request: the credential is pinned for the whole logical request', () =
   });
 
   it('spends a single bounded slice on a hung vault for a write — one read, no fetch, secure-store copy', async () => {
-    // A vault that never answers: the pin slice (min(timeoutMs, 2s)) is the
-    // only deadline. Falling back would read a second time and arm a second
-    // deadline inside `attempt` — allowed for GETs, forbidden for writes.
-    // The slice bounds only the local vault read and no HTTP request was
-    // ever sent, so the failure is the secure store — never "OpenRouter
-    // took too long to respond."
     mockLoadCredential.mockImplementation(() => new Promise<string | null>(() => {}));
     const calls = stubFetch([{ status: 200, body: {} }]);
 
@@ -188,9 +168,6 @@ describe('request: the credential is pinned for the whole logical request', () =
   });
 
   it('keeps the per-attempt fallback for a GET whose pin slice elapses', async () => {
-    // GETs may fall back: pin (50ms slice) + one attempt read (50ms deadline)
-    // both hang, so the timeout surfaces from `attempt` with no fetch. Two
-    // reads pins that the fallback — and only the fallback — still exists.
     mockLoadCredential.mockImplementation(() => new Promise<string | null>(() => {}));
     const calls = stubFetch([{ status: 200, body: {} }]);
 
@@ -199,6 +176,7 @@ describe('request: the credential is pinned for the whole logical request', () =
     )) as ApiError;
 
     expect(error.kind).toBe('timeout');
+    // Pin + the fallback attempt read: two reads pins the fallback exists.
     expect(mockLoadCredential).toHaveBeenCalledTimes(2);
     expect(calls).toHaveLength(0);
   });
@@ -225,11 +203,6 @@ describe('request: the credential is pinned for the whole logical request', () =
     const error = (await request({ path: '/credits' }).catch((e: unknown) => e)) as ApiError;
 
     expect(error.kind).toBe('unauthorized');
-    // This transport provably sent no credential: it must say so via the
-    // `authenticated: false` contract (which is what stops the credential
-    // store's tier-remedy rebuild from swapping in "create a new key at
-    // …/management-keys" advice for a key that does not exist), suppress
-    // any kind-derived link explicitly, and use key vocabulary.
     expect(error.authenticated).toBe(false);
     expect(error.remedyUrl).toBeNull();
     expect(error.message).toBe('No key is connected.');
