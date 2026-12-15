@@ -544,7 +544,10 @@ const RankedBar = memo(function RankedBar({
               tone="tertiary"
               tabular
               numberOfLines={1}
-              ellipsizeMode="middle"
+              // Shrink rather than clip: a middle ellipsis cut figures like
+              // "1.9M tok" into "1…9M tok", which reads as a different number.
+              adjustsFontSizeToFit
+              minimumFontScale={0.7}
               maxFontSizeMultiplier={1.3}
               style={styles.detail}
             >

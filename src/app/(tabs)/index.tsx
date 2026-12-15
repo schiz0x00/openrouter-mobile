@@ -1344,6 +1344,16 @@ export default function OverviewScreen() {
   // A retained frozen ranking counts as settled: after a failed switch its
   // rows are on screen under "Previous window" even though the new key has
   // no data — the section must render those rows, not its ErrorState.
+  // An all-free window swaps the chart for a token total, so the section
+  // title must not promise spend.
+  const showsFreeTokens =
+    overviewSettled &&
+    series !== null &&
+    !spendUnavailable &&
+    seriesEmpty &&
+    !trimmedOnlyActive &&
+    spendFreeStats !== null;
+  const spendSectionTitle = showsFreeTokens ? 'Tokens in this window' : 'Spend over time';
   const modelsSettled =
     modelsQuery.data !== undefined || (modelsShowFrozen && frozenModels !== null);
 
@@ -1560,7 +1570,7 @@ export default function OverviewScreen() {
               />
               {balance.overageUsd !== null && balance.overageUsd > 0 ? (
                 <Text variant="captionStrong" tone="danger">
-                  {`${formatMoney(balance.overageUsd)} over purchased credits`}
+                  {`${formatMoney(balance.overageUsd, balance.overageUsd >= 0.01 ? { decimals: 2 } : {})} over purchased credits`}
                 </Text>
               ) : null}
               {/* Unclamped ratio: exactly-exhausted is warning, over-limit danger. */}
@@ -1657,7 +1667,7 @@ export default function OverviewScreen() {
           <Section>
             <View style={{ gap: theme.spacing.md }}>
               <SectionHeader
-                title="Spend over time"
+                title={spendSectionTitle}
                 scope={displayedFrozenOverview ? 'Previous window' : undefined}
                 titleRef={chartSectionRef}
               />

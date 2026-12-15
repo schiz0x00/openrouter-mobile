@@ -345,7 +345,7 @@ describe('the exhausted-balance hero', () => {
 
     await waitFor(() => expect(screen.getByText('$20.48 of $20.00 used')).toBeTruthy());
     // formatMoney's sub-dollar band renders four decimals, by design.
-    expect(screen.getByText(/\$0\.4800 over purchased credits/)).toBeTruthy();
+    expect(screen.getByText(/\$0\.48 over purchased credits/)).toBeTruthy();
     expect(screen.getByTestId('progress-overflow')).toBeTruthy();
     expect(screen.getByText('Left')).toBeTruthy();
   });
@@ -522,6 +522,9 @@ describe('zero-spend demotion', () => {
     await waitFor(() => expect(screen.getByText('All requests free in this window')).toBeTruthy());
     // Tokens take the chart's display slot.
     expect(screen.getAllByText('5.11B').length).toBeGreaterThan(0);
+    // The section title follows the swap instead of promising spend.
+    expect(screen.getByText('Tokens in this window')).toBeTruthy();
+    expect(screen.queryByText('Spend over time')).toBeNull();
     expect(screen.queryByText('$0.00 total')).toBeNull();
     // The ranking re-values onto tokens instead of a $0.00 / 0% wall.
     expect(screen.getByText('Ranked by tokens — no spend in this window')).toBeTruthy();

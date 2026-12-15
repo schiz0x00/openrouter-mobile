@@ -502,6 +502,9 @@ describe('RankedBars colour and columns', () => {
       // One reserved detail line — bar tracks share one rhythm grid.
       const detail = result.getByText('50% · 1.2M tok');
       expect(detail.props.numberOfLines).toBe(1);
+      // Shrinks to fit instead of middle-ellipsising a figure.
+      expect(detail.props.adjustsFontSizeToFit).toBe(true);
+      expect(detail.props.ellipsizeMode).toBeUndefined();
     } finally {
       spy.mockRestore();
     }
