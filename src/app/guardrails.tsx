@@ -789,12 +789,18 @@ function GuardrailSheet({
   const retryRemainingMs = sheetError ? retryAfterRemainingMs(sheetError, retryWaitNow) : 0;
   const retryWaiting = retryRemainingMs > 0;
   useEffect(() => {
-    if (!sheetError) return;
-    const freshRemainingMs = retryAfterRemainingMs(sheetError, Date.now());
-    if (freshRemainingMs <= 0) return;
-    const id = setTimeout(() => setRetryWaitNow(Date.now()), Math.min(freshRemainingMs, 60_000));
+    // Keyed on the rendered wait, not a fresh clock: a timer firing a
+    // millisecond early leaves `retryWaitNow` just short of the deadline,
+    // and bailing on the fresh remaining then left the button disabled for
+    // good. Re-arm (+1ms) until the rendered wait itself reaches zero.
+    if (!sheetError || !retryWaiting) return;
+    const freshRemainingMs = Math.max(0, retryAfterRemainingMs(sheetError, Date.now()));
+    const id = setTimeout(
+      () => setRetryWaitNow(Date.now()),
+      Math.min(freshRemainingMs + 1, 60_000)
+    );
     return () => clearTimeout(id);
-  }, [sheetError, retryWaitNow]);
+  }, [sheetError, retryWaiting, retryWaitNow]);
   // Ambiguous create failure: the request may have landed, so Create stays disabled until the
   // sheet is closed/reopened (the remount clears the mutation error) — a warning above a live
   // Create button left the duplicate-minting retry one tap away.

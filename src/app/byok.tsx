@@ -1395,12 +1395,18 @@ function CreateByokSheet({
   const retryRemainingMs = createError ? retryAfterRemainingMs(createError, retryWaitNow) : 0;
   const retryWaiting = retryRemainingMs > 0;
   useEffect(() => {
-    if (!createError) return;
-    const freshRemainingMs = retryAfterRemainingMs(createError, Date.now());
-    if (freshRemainingMs <= 0) return;
-    const id = setTimeout(() => setRetryWaitNow(Date.now()), Math.min(freshRemainingMs, 60_000));
+    // Keyed on the rendered wait, not a fresh clock: a timer firing a
+    // millisecond early leaves `retryWaitNow` just short of the deadline,
+    // and bailing on the fresh remaining then left the button disabled for
+    // good. Re-arm (+1ms) until the rendered wait itself reaches zero.
+    if (!createError || !retryWaiting) return;
+    const freshRemainingMs = Math.max(0, retryAfterRemainingMs(createError, Date.now()));
+    const id = setTimeout(
+      () => setRetryWaitNow(Date.now()),
+      Math.min(freshRemainingMs + 1, 60_000)
+    );
     return () => clearTimeout(id);
-  }, [createError, retryWaitNow]);
+  }, [createError, retryWaiting, retryWaitNow]);
 
   const canSubmit =
     form.provider != null &&

@@ -2010,7 +2010,7 @@ describe('production-pass pins', () => {
       throw new ApiError({
         kind: 'rate_limited',
         message: 'Slow down.',
-        retryAfterMs: 1200,
+        retryAfterMs: 400,
       });
     });
     const result = await renderScreen(<ByokScreen />);
@@ -2020,8 +2020,8 @@ describe('production-pass pins', () => {
     await fireEvent.press(result.getByLabelText('Add credential'));
     await waitFor(() => expect(result.getByText('Slow down.')).toBeTruthy());
     expect(submitDisabled(result)).toBe(true);
-    await waitFor(() => expect(submitDisabled(result)).toBe(false), { timeout: 5000 });
-  });
+    await waitFor(() => expect(submitDisabled(result)).toBe(false), { timeout: 12_000 });
+  }, 25_000);
 
   it('bounded the secret at the state layer with a too-long error', async () => {
     givenApi({
