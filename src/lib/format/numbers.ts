@@ -254,7 +254,7 @@ export function formatPercent(
   // adaptive bound below fires only on the adaptive path.
   const places = sanitiseDecimals(options.decimals, undefined, 4);
   if (places !== undefined) {
-    const resolution = 10 ** -places;
+    const resolution = 1 / 10 ** places;
     // A real share rounding to "0%" at this precision gets a signed bound.
     if (abs > 0 && abs < resolution) return `${signed}<${resolution}%`;
     return `${signed}${grouped(abs, places, places)}%`;
@@ -290,7 +290,7 @@ export function formatPercentValue(pct: number | null | undefined, decimals = 1)
   const places = sanitiseDecimals(decimals, 1, 4) ?? 1;
   // Bound at requested resolution, signed (an unsigned bound on a
   // negative delta states the opposite of what happened).
-  const resolution = 10 ** -places;
+  const resolution = 1 / 10 ** places;
   if (pct !== 0 && Math.abs(pct) < resolution) return `${pct < 0 ? '-' : ''}<${resolution}%`;
   return `${pct.toFixed(places)}%`;
 }

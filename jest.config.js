@@ -1,10 +1,9 @@
 /** @type {import('jest').Config} */
 module.exports = {
   preset: 'jest-expo',
-  // Locally, cap parallelism: the default (cores - 1) on a 24-core machine
-  // exhausted RAM and swap. CI runners have 4 cores and room for all of them;
-  // 25% there would be one worker and a 30-minute run.
-  maxWorkers: process.env.CI ? '100%' : '25%',
+  // Cap parallelism: the default (cores - 1) on a 24-core machine exhausted
+  // RAM and swap. CI shards the suite and passes its own `--maxWorkers`.
+  maxWorkers: '25%',
   setupFilesAfterEnv: ['<rootDir>/jest.setup.ts'],
   moduleNameMapper: {
     '^@/(.*)$': '<rootDir>/src/$1',
@@ -48,8 +47,8 @@ module.exports = {
   // enforcement lives in the `test:coverage` script, which `validate` runs
   // *instead of* plain `pnpm test` (once, instrumented — the suite is not
   // run twice). `collectCoverage` is deliberately not set here: that would
-  // instrument every watch/dev run. CI runs `validate`, so the ratchet holds
-  // there too.
+  // instrument every watch/dev run. CI merges its shards' coverage and checks
+  // these same thresholds (`.github/workflows/ci.yml`).
   //
   // The test scripts also pin `TZ=Pacific/Midway` (see `package.json`): the
   // UTC-vs-local date tests require a negative-offset zone to be meaningful,
