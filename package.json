@@ -6,6 +6,7 @@
   "packageManager": "pnpm@11.21.0",
   "scripts": {
     "start": "expo start",
+    "demo": "EXPO_PUBLIC_DEMO=1 expo start",
     "android": "expo run:android",
     "ios": "expo run:ios",
     "web": "expo start --web",

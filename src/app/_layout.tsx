@@ -34,6 +34,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 
 import { isApiError, shouldRetryQuery } from '../lib/api/errors';
+import { DEMO_KEY, DEMO_MODE, installDemoApi } from '../lib/demo/demoApi';
 import { acquireScreenCaptureProtection, useScreenCaptureProtection } from '../lib/screenCapture';
 import { subscribeWipeGeneration } from '../lib/storage/clearAll';
 import { clearIfExpired, scheduleStoredComparatorSweep } from '../lib/storage/clipboardSecret';
@@ -94,6 +95,9 @@ if (Platform.OS !== 'web') {
     })
   );
 }
+
+/** Demo builds (`EXPO_PUBLIC_DEMO=1`) answer account routes from fixtures. */
+if (DEMO_MODE) installDemoApi();
 
 /** Start the keychain read at import, before the credential store's first effect. */
 primeVault();
@@ -602,6 +606,15 @@ function RootNavigator() {
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
+
+  // Demo builds connect the fixture account as soon as no key is found.
+  const hydrated = useCredentialStore((s) => s.hydrated);
+  const demoStatus = useCredentialStore((s) => s.status);
+  useEffect(() => {
+    if (DEMO_MODE && hydrated && demoStatus === 'disconnected') {
+      void useCredentialStore.getState().connect(DEMO_KEY);
+    }
+  }, [hydrated, demoStatus]);
 
   // Entering `invalid` from a verify-origin rejection: announce once
   // (iOS moves focus to the root heading below; Android/web announce).
