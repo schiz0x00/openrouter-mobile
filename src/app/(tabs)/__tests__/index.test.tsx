@@ -48,6 +48,7 @@ import {
   setIsFocused,
   waitFor,
 } from '@/testing/screen';
+import { pinDateMidWeek } from '@/testing/midWeekDate';
 
 type AnalyticsInput = {
   metrics: string[];
@@ -1131,6 +1132,9 @@ describe('reporting honesty: wire contract, truncation and remedies', () => {
 });
 
 describe('trimmed current week (90D)', () => {
+  beforeEach(pinDateMidWeek);
+  afterEach(() => jest.useRealTimers());
+
   function route90d(
     handler: (input: AnalyticsInput, isCurrent: boolean) => Record<string, unknown>[]
   ) {
@@ -1394,6 +1398,9 @@ describe('ranking, credential and offline edge cases', () => {
  * pulls, partial-offline heroes and remedy-row failure feedback.
  */
 describe('ranking honesty, latch, retention and remedies', () => {
+  // For the tests here that pin the date.
+  afterEach(() => jest.useRealTimers());
+
   it('ranks by tokens without claiming $0 when the ranking spend column is absent', async () => {
     routeAnalytics({
       stats: (input) => [fundedRow(input)],
@@ -1876,6 +1883,7 @@ describe('ranking honesty, latch, retention and remedies', () => {
   });
 
   it('headlines a net-credit trimmed period as a credit, not as spend', async () => {
+    pinDateMidWeek();
     useAnalyticsRangeStore.setState({ overviewRange: '90d' });
     const currentStart = toApiTimestamp(buildTimeRange('90d', nowBucketStart('90d')).start);
     const trailingDayIso = new Date(
