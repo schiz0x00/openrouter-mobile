@@ -521,6 +521,10 @@ describe('zero-spend demotion', () => {
     await renderScreen(<OverviewScreen />);
 
     await waitFor(() => expect(screen.getByText('All requests free in this window')).toBeTruthy());
+    // The ranking is a separate request, so it can land after the totals.
+    await waitFor(() =>
+      expect(screen.getByText('Ranked by tokens — no spend in this window')).toBeTruthy()
+    );
     // Tokens take the chart's display slot.
     expect(screen.getAllByText('5.11B').length).toBeGreaterThan(0);
     // The section title follows the swap instead of promising spend.
