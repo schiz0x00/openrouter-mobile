@@ -22,6 +22,7 @@ import {
   setIsFocused,
   waitFor,
 } from '@/testing/screen';
+import { pinDateMidWeek } from '@/testing/midWeekDate';
 
 function sentBodies(): Record<string, unknown>[] {
   return (mockedOpenrouter.queryAnalytics as jest.Mock).mock.calls.map(
@@ -1716,6 +1717,9 @@ describe('the truncation notice', () => {
 });
 
 describe('trimmed-only activity (current partial bucket)', () => {
+  beforeEach(pinDateMidWeek);
+  afterEach(() => jest.useRealTimers());
+
   const trailingDayIso = (): string =>
     new Date(buildTimeRange('90d').end.getTime() - 86_400_000).toISOString();
 
