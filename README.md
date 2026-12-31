@@ -26,7 +26,8 @@ full model catalog. A native iOS and Android app with no backend of its own.**
 ## What it does
 
 - **Overview.** Credits left, spend over 24 hours, 7, 30 or 90 days, this period against the last,
-  top models, and per-key limits with their reset windows.
+  top models. With a Management key, the keys close to their cap or spending today; with a regular
+  key, its own limits and reset window.
 - **Usage.** Interactive spend, request, token and latency charts (drag to inspect), broken down by
   model, provider and API key.
 - **Models.** The whole catalog (~760 models) with search, sorting, a free-only filter, lab logos,
@@ -240,7 +241,7 @@ rejects is withdrawn the same way a foreground re-check withdraws it. The probe'
 under the `/key` query's own cache entry, so the Overview never requests it a second time (at
 launch, on foreground, or on pull-to-refresh). Blurred tabs defer their requests
 (`hooks/useTabWarm.ts`) until they are focused or the launch has settled, so a cold start issues
-the Overview's six requests and nothing else.
+the Overview's seven requests and nothing else.
 
 **Catalog on disk.** `GET /models` is a megabyte of JSON. It is written to the app's document
 directory after each successful read and restored before the first frame

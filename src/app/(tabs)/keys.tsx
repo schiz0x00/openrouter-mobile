@@ -89,6 +89,7 @@ import {
   settleOrPaused,
   useApiKeys,
   useCreateApiKey,
+  useNowBucket,
 } from '../../hooks/queries';
 import { acquireScreenCaptureProtection, hasCaptureProtectionGap } from '../../lib/screenCapture';
 import {
@@ -98,6 +99,12 @@ import {
 } from '../../lib/storage/clipboardSecret';
 import { onCredentialClearedExternally } from '../../lib/storage/vault';
 import { useIsOnline, useTabWarm } from '../../hooks/useTabWarm';
+import {
+  compareOldestFirst,
+  KEYS_PAGE_SIZE,
+  sortByTodaySpend,
+  todaySpend,
+} from '../../lib/analytics/keyWatch';
 import { sumKeyUsage, summarizeKeyHeadroom, summarizeKeyUsage } from '../../lib/analytics/summary';
 import { KEYS_URL } from '../../lib/api/capabilities';
 import { ApiError, retryAfterRemainingMs, toApiError } from '../../lib/api/errors';
@@ -122,12 +129,6 @@ export { capKeyNameForSubmit, KEY_NAME_MAX_LENGTH };
 /* --------------------------------------------------------------- helpers -- */
 
 /**
- * `GET /keys` is offset-only with no documented page size; assume 100 and,
- * at/above it, mark counts as lower bounds rather than account totals.
- */
-const ASSUMED_KEYS_PAGE_SIZE = 100;
-
-/**
  * Sorts by spend, descending. The expensive key is the one that decides whether
  * this screen is read carefully, so it is the one that is on top. Ties fall back
  * to oldest-first, which is stable and matches how the list is normally read.
@@ -138,12 +139,7 @@ function sortBySpend(keys: ApiKey[]): ApiKey[] {
     const au = a.usage ?? Number.NEGATIVE_INFINITY;
     const bu = b.usage ?? Number.NEGATIVE_INFINITY;
     if (bu !== au) return bu - au;
-    const at = a.created_at ? Date.parse(a.created_at) : Number.POSITIVE_INFINITY;
-    const bt = b.created_at ? Date.parse(b.created_at) : Number.POSITIVE_INFINITY;
-    return (
-      (Number.isNaN(at) ? Number.POSITIVE_INFINITY : at) -
-      (Number.isNaN(bt) ? Number.POSITIVE_INFINITY : bt)
-    );
+    return compareOldestFirst(a, b);
   });
 }
 
@@ -199,6 +195,13 @@ function copiedKeyDisclosure(): string {
 
 type KeyFilter = 'all' | 'uncapped' | 'disabled';
 
+type KeySort = 'total' | 'today';
+
+const SORT_OPTIONS: readonly { value: KeySort; label: string; spokenLabel: string }[] = [
+  { value: 'total', label: 'Total', spokenLabel: 'Total spend' },
+  { value: 'today', label: 'Today', spokenLabel: 'Today’s spend, UTC day' },
+];
+
 /**
  * Announcements ride `announce()` alone: a screen-local live region would
  * double-speak on web and swallow identical repeats on native.
@@ -210,6 +213,8 @@ interface KeyRowProps {
   title: string;
   subtitle: string;
   value: string;
+  /** Today's spend, or that it is not reported. */
+  today: string;
   /** Capped keys only. Uncapped rows drop the detail: the chip already says it. */
   detail?: string;
   meterValue: number | null;
@@ -236,6 +241,7 @@ const KeyRow = memo(function KeyRow({
   title,
   subtitle,
   value,
+  today,
   detail,
   meterValue,
   meterCaption,
@@ -273,6 +279,18 @@ const KeyRow = memo(function KeyRow({
         }
         style={{ alignItems: 'flex-start' }}
       />
+      {/* Its own full-width line, so it wraps at large text. */}
+      <Text
+        variant="caption"
+        tone="secondary"
+        tabular
+        style={[
+          styles.meterRow,
+          { paddingHorizontal: theme.spacing.lg, paddingBottom: theme.spacing.md },
+        ]}
+      >
+        {today}
+      </Text>
       {capped && meterCaption !== undefined ? (
         <View
           accessibilityElementsHidden
@@ -1433,6 +1451,9 @@ const KeysListHeader = memo(function KeysListHeader({
   possiblyTruncated,
   isPending,
   onShowUncapped,
+  showSort,
+  sort,
+  onSortChange,
 }: {
   dataUpdatedAt: number;
   error: React.ComponentProps<typeof FreshnessNote>['error'];
@@ -1440,6 +1461,9 @@ const KeysListHeader = memo(function KeysListHeader({
   possiblyTruncated: boolean;
   isPending: boolean;
   onShowUncapped: () => void;
+  showSort: boolean;
+  sort: KeySort;
+  onSortChange: (sort: KeySort) => void;
 }) {
   const theme = useTheme();
   return (
@@ -1504,6 +1528,16 @@ const KeysListHeader = memo(function KeysListHeader({
           body="OpenRouter's key list is a single offset page with no documented size. This app asks for one page and assumes 100 rows, so an account with more keys than that shows only the first 100 here. openrouter.ai/settings/keys lists all of them."
         />
       ) : null}
+
+      {/* Last, and in the scrolling header, so the pinned block stays short. */}
+      {showSort ? (
+        <Segmented
+          options={SORT_OPTIONS}
+          value={sort}
+          onChange={onSortChange}
+          accessibilityLabel="Sort keys by spend"
+        />
+      ) : null}
     </View>
   );
 });
@@ -1511,21 +1545,32 @@ const KeysListHeader = memo(function KeysListHeader({
 const KeysListFooter = memo(function KeysListFooter({
   hasVisible,
   spendUnreported,
+  sort,
   onOpenSettings,
 }: {
   hasVisible: boolean;
-  /** Any loaded key's spend unreported: those keys sort last (never as
-   *  $0), so the sort claim must announce so instead of reading absolute. */
+  /** Any loaded key's figure for the active sort is unreported: those keys
+   *  sort last (never as $0), so the sort claim must say so. */
   spendUnreported: boolean;
+  sort: KeySort;
   onOpenSettings: () => void;
 }) {
   if (!hasVisible) return null;
   return (
     <View style={styles.footer}>
       <Text variant="caption" tone="tertiary">
-        {spendUnreported
-          ? 'Sorted by total spend. Keys whose spend was not reported are listed last. Caps and limits are also managed at openrouter.ai/settings/keys.'
-          : 'Sorted by total spend. Caps and limits are also managed at openrouter.ai/settings/keys.'}
+        {[
+          sort === 'today' ? 'Sorted by today’s spend.' : 'Sorted by total spend.',
+          'Today is the current UTC day.',
+          !spendUnreported
+            ? null
+            : sort === 'today'
+              ? 'Keys whose spend today was not reported are listed last.'
+              : 'Keys whose spend was not reported are listed last.',
+          'Caps and limits are also managed at openrouter.ai/settings/keys.',
+        ]
+          .filter(Boolean)
+          .join(' ')}
       </Text>
       <Button
         label="Open key settings"
@@ -1607,6 +1652,10 @@ export default function KeysScreen() {
   );
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<KeyFilter>('all');
+  const [sort, setSort] = useState<KeySort>('total');
+  // The start of the current UTC day, rolling over at midnight.
+  const utcDayStartMs = useNowBucket('7d').getTime();
+  const readAtMs = query.dataUpdatedAt;
   const deferredSearch = useDeferredValue(search);
   const needle = deferredSearch.trim().toLowerCase();
 
@@ -1620,6 +1669,14 @@ export default function KeysScreen() {
   const handleFilterChange = useCallback(
     (next: KeyFilter) => {
       setFilter(next);
+      scrollToTop();
+    },
+    [scrollToTop]
+  );
+
+  const handleSortChange = useCallback(
+    (next: KeySort) => {
+      setSort(next);
       scrollToTop();
     },
     [scrollToTop]
@@ -1692,10 +1749,11 @@ export default function KeysScreen() {
     prevEpochRef.current = epoch;
     setSearch('');
     setFilter('all');
+    setSort('total');
   }, [epoch]);
 
   const keys = useMemo(() => (query.data ? sortBySpend(query.data) : []), [query.data]);
-  const possiblyTruncated = keys.length >= ASSUMED_KEYS_PAGE_SIZE;
+  const possiblyTruncated = keys.length >= KEYS_PAGE_SIZE;
 
   const uncappedCount = useMemo(() => keys.filter((key) => !isKeyCapped(key)).length, [keys]);
   const disabledCount = useMemo(() => keys.filter((key) => key.disabled === true).length, [keys]);
@@ -1720,8 +1778,20 @@ export default function KeysScreen() {
     [keys, query.dataUpdatedAt]
   );
 
+  const sorted = useMemo(
+    () =>
+      sort === 'today' && query.data
+        ? sortByTodaySpend(query.data, { readAtMs, utcDayStartMs })
+        : keys,
+    [sort, query.data, keys, readAtMs, utcDayStartMs]
+  );
+  const todayUnreported = useMemo(
+    () => keys.some((key) => todaySpend(key, { readAtMs, utcDayStartMs }) === null),
+    [keys, readAtMs, utcDayStartMs]
+  );
+
   const visible = useMemo(() => {
-    const filtered = keys.filter((key) => {
+    const filtered = sorted.filter((key) => {
       if (filter === 'uncapped') return !isKeyCapped(key);
       if (filter === 'disabled') return key.disabled === true;
       return true;
@@ -1732,7 +1802,7 @@ export default function KeysScreen() {
     return filtered.filter((key) =>
       `${key.name ?? ''} ${sanitiseLabelFallback(key.label) ?? ''}`.toLowerCase().includes(needle)
     );
-  }, [keys, filter, needle]);
+  }, [sorted, filter, needle]);
 
   // Debounced settled-count announcement, applied filters/search only.
   useEffect(() => {
@@ -1822,6 +1892,7 @@ export default function KeysScreen() {
       // Expiry chips spoken always; visual precedence in KeyRow matches
       // the detail screen.
       const expiry = expiryState(item.expires_at);
+      const today = todaySpend(item, { readAtMs, utcDayStartMs });
       const accessibilityLabel = [
         title,
         item.disabled === true ? 'disabled' : null,
@@ -1829,6 +1900,7 @@ export default function KeysScreen() {
         capSpendUnreported || item.usage === null || item.usage === undefined
           ? 'spend unreported'
           : `${spendValue} spent`,
+        today === null ? 'today not reported' : `${formatMoney(today)} spent today`,
         capSpendUnreported
           ? null
           : capped
@@ -1860,6 +1932,7 @@ export default function KeysScreen() {
               : 'Manage this key at openrouter.ai/settings/keys'
           }
           value={spendValue}
+          today={today === null ? 'Today not reported' : `${formatMoney(today)} today`}
           // No percent detail here: meter caption below states it (spoken
           // label above still carries it).
           detail={capSpendUnreported ? 'spend unreported' : undefined}
@@ -1876,7 +1949,7 @@ export default function KeysScreen() {
         />
       );
     },
-    [openKey]
+    [openKey, readAtMs, utcDayStartMs]
   );
 
   // Create sheet mounted once outside every Screen branch, so a credential
@@ -2133,6 +2206,9 @@ export default function KeysScreen() {
               possiblyTruncated={possiblyTruncated}
               isPending={query.isPending}
               onShowUncapped={showUncappedKeys}
+              showSort={keys.length > 0}
+              sort={sort}
+              onSortChange={handleSortChange}
             />
           }
           ListEmptyComponent={
@@ -2156,7 +2232,8 @@ export default function KeysScreen() {
           ListFooterComponent={
             <KeysListFooter
               hasVisible={visible.length > 0}
-              spendUnreported={spendUnreported}
+              spendUnreported={sort === 'today' ? todayUnreported : spendUnreported}
+              sort={sort}
               onOpenSettings={openKeySettings}
             />
           }

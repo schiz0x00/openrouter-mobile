@@ -590,6 +590,9 @@ export function summarizeBalance(
   };
 }
 
+/** Fraction of a cap from which consumption reads as a warning. */
+export const CONSUMPTION_WARNING_LEVEL = 0.75;
+
 export interface KeyUsageSummary {
   /** Lifetime spend, `null` when unreported. */
   usage: number | null;
