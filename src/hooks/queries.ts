@@ -675,7 +675,7 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
       buildTimeRange(range, nowBucketStart(range, new Date())).start.getTime();
 
   const query = useQuery<
-    { rows: AnalyticsRow[]; truncated: boolean; rowCount: number | null },
+    { rows: AnalyticsRow[]; truncated: boolean; rowCount: number | null; warnings: string[] },
     ApiError
   >({
     queryKey: queryKeys.analytics(
@@ -706,6 +706,8 @@ export function useAnalytics(options: AnalyticsQueryOptions) {
         rows: analyticsRows(response),
         truncated: response.data.metadata.truncated ?? false,
         rowCount: response.data.metadata.row_count,
+        // e.g. a filter value that did not resolve, so the query ran without it.
+        warnings: response.data.warnings ?? [],
       };
     },
     staleTime: REFETCH_INTERVALS.live,

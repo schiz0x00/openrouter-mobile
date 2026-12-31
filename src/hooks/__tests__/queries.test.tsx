@@ -852,3 +852,30 @@ describe('BYOK mutation secret retention', () => {
     client.clear();
   });
 });
+
+describe('useAnalytics warnings', () => {
+  it.each([
+    [['Could not resolve a filter value'], ['Could not resolve a filter value']],
+    [undefined, []],
+  ])('passes %j through as %j', async (sent, expected) => {
+    mockedOpenrouter.queryAnalytics.mockResolvedValue({
+      data: {
+        data: [],
+        metadata: { row_count: 0, truncated: false, query_time_ms: 1 },
+        warnings: sent,
+      },
+    } as unknown as Awaited<ReturnType<typeof openrouter.queryAnalytics>>);
+    const client = makeClient();
+
+    const { result } = await renderHook(
+      () => useAnalytics({ tier: 'management', range: '7d', metrics: ['total_usage'] }),
+      { wrapper: wrapper(client) }
+    );
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(0);
+    });
+
+    expect(result.current.data?.warnings).toEqual(expected);
+    client.clear();
+  });
+});

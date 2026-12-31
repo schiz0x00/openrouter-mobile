@@ -130,6 +130,12 @@ beforeEach(() => {
   mockNavigation.dispatch.mockClear();
   mockBeforeRemoveHandler = null;
   mockDispatchPreventDefault = null;
+  // The spend breakdown reads analytics below the fold: empty by default.
+  givenApi({
+    queryAnalytics: {
+      data: { data: [], metadata: { row_count: 0, truncated: false, query_time_ms: 1 } },
+    },
+  });
 });
 
 /**
@@ -1133,6 +1139,8 @@ describe('settled screen does not re-render per credential probe', () => {
     await waitFor(() => expect(profiled.getByText('Edit')).toBeTruthy());
     // Zero after the below-fold latch fires (a legitimate mount commit).
     await waitFor(() => expect(profiled.getByText('Usage by window')).toBeTruthy());
+    // The spend breakdown loads once it mounts; its replies commit too.
+    await waitFor(() => expect(profiled.getByText('No activity in this window')).toBeTruthy());
     await act(async () => {});
     commits = 0;
     await act(async () => {
@@ -2554,5 +2562,416 @@ describe('in-place route-hash change', () => {
     expect(result.getByLabelText('Delete permanently').props.accessibilityState.disabled).toBe(
       true
     );
+  });
+});
+
+describe('Where it went: the spend breakdown for one key', () => {
+  const OTHER_HASH = 'b'.repeat(64);
+  const DAY = 86_400_000;
+  type Input = Parameters<typeof mockedOpenrouter.queryAnalytics>[0];
+  type Response = Awaited<ReturnType<typeof mockedOpenrouter.queryAnalytics>>;
+  type Row = Record<string, string | number>;
+
+  const reply = (rows: Row[], warnings?: string[]) =>
+    ({
+      data: {
+        data: rows,
+        metadata: { row_count: rows.length, truncated: false, query_time_ms: 1 },
+        warnings,
+      },
+    }) as unknown as Response;
+
+  /** A bucket inside every completed-day window. */
+  const yesterday = () => new Date((Math.floor(Date.now() / DAY) - 1) * DAY).toISOString();
+  const seriesRows = (spend = 3.5, requests = 12): Row[] => [
+    { date__day: yesterday(), total_usage: spend, request_count: requests },
+  ];
+  const MODEL_ROWS: Row[] = [{ model: 'openai/gpt-5', total_usage: 2.25, request_count: 9 }];
+
+  const isModels = (input: Input) => input.dimensions !== undefined;
+  const analyticsCalls = () => mockedOpenrouter.queryAnalytics.mock.calls.map(([input]) => input);
+  const filterFor = (hash: string) => [{ field: 'api_key_id', operator: 'eq', value: hash }];
+
+  function givenBreakdown(
+    series: () => Promise<Response> = async () => reply(seriesRows()),
+    models: () => Promise<Response> = async () => reply(MODEL_ROWS)
+  ) {
+    mockedOpenrouter.queryAnalytics.mockImplementation((input) =>
+      isModels(input) ? models() : series()
+    );
+  }
+
+  const never = () => new Promise<Response>(() => {});
+  const failure = (retryAfterMs?: number) => async (): Promise<Response> => {
+    throw new ApiError({ kind: 'server', message: 'Analytics is down.', retryAfterMs });
+  };
+
+  function holdBelowFold() {
+    const held: Parameters<typeof InteractionManager.runAfterInteractions>[0][] = [];
+    const spy = jest
+      .spyOn(InteractionManager, 'runAfterInteractions')
+      .mockImplementation((task) => {
+        held.push(task);
+        return { cancel: jest.fn() } as unknown as ReturnType<
+          typeof InteractionManager.runAfterInteractions
+        >;
+      });
+    const release = () =>
+      act(async () => {
+        for (const task of held.splice(0)) {
+          if (typeof task === 'function') task();
+        }
+      });
+    return { spy, release };
+  }
+
+  function expectNoFigures(result: Awaited<ReturnType<typeof renderScreen>>) {
+    expect(result.queryByText(/\$3\.50 total/)).toBeNull();
+    expect(result.queryByText('$2.25')).toBeNull();
+    expect(result.queryByText('openai/gpt-5')).toBeNull();
+  }
+
+  it('asks for this key only, and nothing before the below-the-fold delay ends', async () => {
+    const { spy, release } = holdBelowFold();
+    try {
+      givenCredential('management');
+      givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+      givenBreakdown();
+      setSearchParams({ hash: HASH });
+      const result = await renderScreen(<KeyDetailScreen />);
+      await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+      expect(mockedOpenrouter.queryAnalytics).not.toHaveBeenCalled();
+
+      await release();
+      await waitFor(() => expect(result.getByText('$3.50 total · 12 requests')).toBeTruthy());
+
+      expect(result.getByText('openai/gpt-5')).toBeTruthy();
+      expect(result.getByText('$2.25')).toBeTruthy();
+      expect(result.getByText('9 requests')).toBeTruthy();
+      expect(
+        result.getByText('Previous 7 completed days. Today is not included; 24H covers it.')
+      ).toBeTruthy();
+      expect(textIndex(result, 'Usage by window')).toBeLessThan(textIndex(result, 'Where it went'));
+      expect(textIndex(result, 'Where it went')).toBeLessThan(textIndex(result, 'Key'));
+
+      const calls = analyticsCalls();
+      expect(calls).toHaveLength(2);
+      const series = calls.find((input) => !isModels(input))!;
+      const models = calls.find(isModels)!;
+      expect(series.filters).toEqual(filterFor(HASH));
+      expect(models.filters).toEqual(filterFor(HASH));
+      expect(series.metrics).toEqual(['total_usage', 'request_count']);
+      expect(series.granularity).toBe('day');
+      expect(models.metrics).toEqual(['total_usage', 'request_count']);
+      expect(models.dimensions).toEqual(['model']);
+      expect(models.granularity).toBeUndefined();
+      expect(models.orderBy).toEqual({ field: 'total_usage', direction: 'desc' });
+      expect(models.limit).toBe(7);
+      expect(models.timeRange).toEqual(series.timeRange);
+      // The hash is never on screen.
+      walkTree(result.toJSON(), (node) => {
+        if (typeof node === 'string') expect(node).not.toContain(HASH);
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it.each(['series', 'models'])(
+    'shows no figures when only the %s response carries a warning',
+    async (warned) => {
+      const warnings = [`Could not resolve ${HASH}`];
+      givenBreakdown(
+        async () => reply(seriesRows(), warned === 'series' ? warnings : []),
+        async () => reply(MODEL_ROWS, warned === 'models' ? warnings : [])
+      );
+      const result = await renderKey();
+
+      await waitFor(() =>
+        expect(result.getByText('Breakdown unavailable for this key')).toBeTruthy()
+      );
+      expectNoFigures(result);
+      expect(result.queryByText(/Could not resolve/)).toBeNull();
+      expect(result.getByText('30D')).toBeTruthy();
+    }
+  );
+
+  it('holds one half back until the other has answered', async () => {
+    givenBreakdown(async () => reply(seriesRows()), never);
+    const result = await renderKey();
+
+    await waitFor(() => expect(analyticsCalls()).toHaveLength(2));
+    await act(async () => {});
+    expectNoFigures(result);
+  });
+
+  it('shows nothing of the previous key after an in-place hash change', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    registerHarnessQueryClient(client);
+    const makeUi = () => (
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <QueryClientProvider client={client}>
+          <ThemeProvider>
+            <KeyDetailScreen />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>
+    );
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [KEY, { ...KEY, hash: OTHER_HASH, name: 'Other key' }] });
+    givenBreakdown();
+    setSearchParams({ hash: HASH });
+    const result = await render(makeUi());
+    await waitFor(() => expect(result.getByText('openai/gpt-5')).toBeTruthy());
+
+    mockedOpenrouter.queryAnalytics.mockClear();
+    givenBreakdown(never, never);
+    setSearchParams({ hash: OTHER_HASH });
+    await result.rerender(makeUi());
+
+    await waitFor(() => expect(analyticsCalls()).toHaveLength(2));
+    expectNoFigures(result);
+    for (const input of analyticsCalls()) expect(input.filters).toEqual(filterFor(OTHER_HASH));
+  });
+
+  it('never shows the old window under a new range', async () => {
+    givenBreakdown();
+    const result = await renderKey();
+    await waitFor(() => expect(result.getByText('openai/gpt-5')).toBeTruthy());
+
+    mockedOpenrouter.queryAnalytics.mockClear();
+    let answer: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    givenBreakdown(
+      () => gate.then(() => reply(seriesRows(8, 20))),
+      () => gate.then(() => reply(MODEL_ROWS))
+    );
+    await fireEvent.press(result.getByText('30D'));
+
+    expectNoFigures(result);
+    expect(
+      result.getByText('Previous 30 completed days. Today is not included; 24H covers it.')
+    ).toBeTruthy();
+    await act(async () => answer());
+    await waitFor(() => expect(result.getByText('$8.00 total · 20 requests')).toBeTruthy());
+    const [first] = analyticsCalls();
+    const { start, end } = first!.timeRange!;
+    expect(Date.parse(end) - Date.parse(start)).toBe(30 * DAY);
+  });
+
+  it('keeps a failed breakdown to itself: the key can still be disabled', async () => {
+    givenBreakdown(failure(), failure());
+    const result = await renderKey();
+    await waitFor(() => expect(result.getByText('Analytics is down.')).toBeTruthy());
+    expect(result.getAllByText('Analytics is down.')).toHaveLength(1);
+
+    givenApi({ updateApiKey: { ...KEY, disabled: true } });
+    await fireEvent.press(result.getByRole('switch', { name: /Disabled/ }));
+    await fireEvent.press(result.getByText('Save changes'));
+
+    await waitFor(() => expect(lastSubmittedUpdate()).toBeTruthy());
+    expect(lastSubmittedUpdate().slice(0, 2)).toEqual([HASH, { disabled: true }]);
+    await waitFor(() =>
+      expect(result.getByText('Saved. OpenRouter applied the change to this key.')).toBeTruthy()
+    );
+  });
+
+  it('shows the half that loaded and retries the half that failed', async () => {
+    givenBreakdown(undefined, failure());
+    const result = await renderKey();
+    await waitFor(() => expect(result.getByText('Analytics is down.')).toBeTruthy());
+    expect(result.getByText('$3.50 total · 12 requests')).toBeTruthy();
+
+    givenBreakdown();
+    await fireEvent.press(result.getByLabelText('Retry spend breakdown'));
+    await waitFor(() => expect(result.getByText('openai/gpt-5')).toBeTruthy());
+  });
+
+  it('holds Retry for the length of a Retry-After wait', async () => {
+    givenBreakdown(failure(60_000), failure(60_000));
+    const result = await renderKey();
+    await waitFor(() => expect(result.getByText('Analytics is down.')).toBeTruthy());
+
+    mockedOpenrouter.queryAnalytics.mockClear();
+    await fireEvent.press(result.getByText(/Try again in/));
+    expect(mockedOpenrouter.queryAnalytics).not.toHaveBeenCalled();
+  });
+
+  it('keeps the figures and says so when a refresh fails', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    registerHarnessQueryClient(client);
+    givenCredential('management');
+    givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+    givenBreakdown();
+    setSearchParams({ hash: HASH });
+    const result = await render(
+      <SafeAreaProvider
+        initialMetrics={{
+          frame: { x: 0, y: 0, width: 390, height: 844 },
+          insets: { top: 47, left: 0, right: 0, bottom: 34 },
+        }}
+      >
+        <QueryClientProvider client={client}>
+          <ThemeProvider>
+            <KeyDetailScreen />
+          </ThemeProvider>
+        </QueryClientProvider>
+      </SafeAreaProvider>
+    );
+    await waitFor(() => expect(result.getByText('openai/gpt-5')).toBeTruthy());
+
+    givenBreakdown(failure(), failure());
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['analytics'] });
+    });
+
+    await waitFor(() => expect(result.getByText("Couldn't refresh this breakdown")).toBeTruthy());
+    expect(result.getByText('$3.50 total · 12 requests')).toBeTruthy();
+    expect(result.getByText('openai/gpt-5')).toBeTruthy();
+  });
+
+  it('says it is offline inside the section', async () => {
+    const { spy, release } = holdBelowFold();
+    try {
+      givenCredential('management');
+      givenApi({ fetchApiKeys: [KEY], fetchApiKey: KEY });
+      givenBreakdown();
+      setSearchParams({ hash: HASH });
+      const result = await renderScreen(<KeyDetailScreen />);
+      await waitFor(() => expect(result.getByText('Edit')).toBeTruthy());
+
+      await act(async () => onlineManager.setOnline(false));
+      await release();
+
+      await waitFor(() => expect(result.getByText('You are offline.')).toBeTruthy());
+      expect(result.getByText('Usage by window')).toBeTruthy();
+      expect(result.getByText('Save changes')).toBeTruthy();
+      expect(mockedOpenrouter.queryAnalytics).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => onlineManager.setOnline(true));
+      spy.mockRestore();
+    }
+  });
+
+  it('has one empty state for a key with no activity', async () => {
+    givenBreakdown(
+      async () => reply([]),
+      async () => reply([])
+    );
+    const result = await renderKey();
+    await waitFor(() => expect(result.getByText('No activity in this window')).toBeTruthy());
+    expect(result.queryByText('No models recorded')).toBeNull();
+  });
+
+  it('shows request counts for free requests rather than calling it no activity', async () => {
+    givenBreakdown(
+      async () => reply(seriesRows(0, 4)),
+      async () => reply([{ model: 'openai/gpt-5', total_usage: 0, request_count: 4 }])
+    );
+    const result = await renderKey();
+    await waitFor(() => expect(result.getByText('No spend in this window')).toBeTruthy());
+    expect(result.getByText('4 requests, $0.00 spend.')).toBeTruthy();
+    expect(result.getByText('4 requests')).toBeTruthy();
+    expect(result.queryByText('No activity in this window')).toBeNull();
+  });
+
+  it('does not print unreported spend as $0', async () => {
+    givenBreakdown(
+      async () => reply([{ date__day: yesterday(), request_count: 4 }]),
+      async () => reply([{ model: 'openai/gpt-5', request_count: 4 }])
+    );
+    const result = await renderKey();
+    await waitFor(() => expect(result.getByText('Spend was not reported')).toBeTruthy());
+    expect(result.getByText('Spend not reported · 4 requests')).toBeTruthy();
+    expect(result.getByText('—')).toBeTruthy();
+  });
+
+  const twoDaysAgo = () => new Date((Math.floor(Date.now() / DAY) - 2) * DAY).toISOString();
+  const partlyReported = (spend: number) => async () =>
+    reply([
+      { date__day: yesterday(), total_usage: spend, request_count: 2 },
+      { date__day: twoDaysAgo(), request_count: 50 },
+    ]);
+
+  it('does not call a window $0 when part of its spend was not reported', async () => {
+    givenBreakdown(partlyReported(0), async () =>
+      reply([{ model: 'openai/gpt-5', request_count: 52 }])
+    );
+    const result = await renderKey();
+
+    await waitFor(() => expect(result.getByText('Spend was not fully reported')).toBeTruthy());
+    expect(
+      result.getByText(
+        '52 requests. Spend was not reported for part of this window. The reported part is $0.00.'
+      )
+    ).toBeTruthy();
+    expect(result.queryByText('No spend in this window')).toBeNull();
+    expect(result.queryByText(/\$0\.00 spend/)).toBeNull();
+  });
+
+  it('does not present a partly reported total as complete', async () => {
+    givenBreakdown(partlyReported(3));
+    const result = await renderKey();
+
+    await waitFor(() => expect(result.getByText('$3.00 reported · 52 requests')).toBeTruthy());
+    expect(
+      result.getByText('Spend was not reported for part of this window. The total is incomplete.')
+    ).toBeTruthy();
+    expect(result.queryByText(/\$3\.00 total/)).toBeNull();
+    expect(
+      result.getByLabelText(
+        'Spend over time for this key. $3.00 reported. Spend was not reported for part of this window.'
+      )
+    ).toBeTruthy();
+
+    // Stepping back from the peak lands on the day with no spend figure.
+    await fireEvent(result.getByLabelText('Spend chart'), 'accessibilityAction', {
+      nativeEvent: { actionName: 'decrement' },
+    });
+    expect(result.getByLabelText('Spend chart').props.accessibilityValue.text).toMatch(/: —$/);
+  });
+
+  it('draws refunds, and says when there are more models than it lists', async () => {
+    givenBreakdown(
+      async () => reply(seriesRows(-2, 7)),
+      async () =>
+        reply(
+          Array.from({ length: 7 }, (_, i) => ({
+            model: `vendor/model-${i}`,
+            total_usage: -i - 1,
+            request_count: 1,
+          }))
+        )
+    );
+    const result = await renderKey();
+    await waitFor(() => expect(result.getByText(/total · 7 requests/)).toBeTruthy());
+    expect(result.getByText('vendor/model-5')).toBeTruthy();
+    expect(result.queryByText('vendor/model-6')).toBeNull();
+    expect(result.getByText('Only 6 models are listed. This key used more.')).toBeTruthy();
+  });
+
+  it('opens a model once per double tap, and leaves an unnamed row inert', async () => {
+    givenBreakdown(undefined, async () =>
+      reply([...MODEL_ROWS, { total_usage: 1, request_count: 3 }])
+    );
+    const result = await renderKey();
+    await waitFor(() => expect(result.getByText('openai/gpt-5')).toBeTruthy());
+
+    await fireEvent.press(result.getByText('Model not reported'));
+    expect(routerMock.push).not.toHaveBeenCalled();
+    await fireEvent.press(result.getByText('openai/gpt-5'));
+    await fireEvent.press(result.getByText('openai/gpt-5'));
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/model/[id]',
+      params: { id: 'openai/gpt-5' },
+    });
   });
 });

@@ -132,3 +132,44 @@ describe('demo account', () => {
     expect(res?.status).toBe(404);
   });
 });
+
+describe('demo analytics filtered to one key', () => {
+  const day = 86_400_000;
+  const end = Math.floor(Date.now() / day) * day;
+  const query = async (extra: Record<string, unknown> = {}, hash?: string) =>
+    analyticsQuerySchema.parse(
+      await body('/analytics/query', 'POST', {
+        metrics: ['total_usage'],
+        time_range: {
+          start: new Date(end - 7 * day).toISOString(),
+          end: new Date(end).toISOString(),
+        },
+        filters: hash ? [{ field: 'api_key_id', operator: 'eq', value: hash }] : undefined,
+        ...extra,
+      })
+    ).data;
+  const total = (rows: Record<string, unknown>[]) =>
+    rows.reduce((sum, row) => sum + Number(row.total_usage), 0);
+
+  it("scales figures by the key's share", async () => {
+    const all = await query();
+    const one = await query({}, 'd3m0b2stag');
+    expect(total(one.data) / total(all.data)).toBeCloseTo(0.17, 4);
+    expect(one.warnings).toBeUndefined();
+    expect(all.warnings).toBeUndefined();
+  });
+
+  it('grouped by key, returns that key alone with its share applied once', async () => {
+    const all = await query();
+    const grouped = await query({ dimensions: ['api_key_id'] }, 'd3m0b2stag');
+    expect(grouped.data.map((row) => row.api_key_id)).toEqual(['d3m0b2stag']);
+    expect(total(grouped.data) / total(all.data)).toBeCloseTo(0.17, 4);
+  });
+
+  it('runs unfiltered and warns when the hash is unknown', async () => {
+    const all = await query();
+    const unknown = await query({}, 'nope');
+    expect(total(unknown.data)).toBeCloseTo(total(all.data), 6);
+    expect(unknown.warnings).toHaveLength(1);
+  });
+});

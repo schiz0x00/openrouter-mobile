@@ -765,8 +765,15 @@ export const analyticsQuerySchema = z.looseObject({
       truncated: z.boolean().nullish().catch(undefined),
     }),
     cachedAt: numeric,
-    // Optional, like `truncated`.
-    warnings: z.array(z.string()).nullish().catch(undefined),
+    // Optional, like `truncated`. An unreadable entry is still a warning:
+    // dropping the array would pass off unfiltered figures as filtered.
+    warnings: z
+      .array(z.unknown())
+      .transform((entries) =>
+        entries.map((entry) => (typeof entry === 'string' ? entry : 'Unreadable warning'))
+      )
+      .nullish()
+      .catch(undefined),
   }),
 });
 

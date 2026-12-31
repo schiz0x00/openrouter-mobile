@@ -262,11 +262,24 @@ function analyticsQuery(body: Record<string, unknown>) {
   const dimension = Array.isArray(body.dimensions) ? (body.dimensions[0] as string) : undefined;
   const requested = Array.isArray(body.metrics) ? (body.metrics as string[]) : [];
 
+  // Only the `api_key_id` `eq` filter is modelled. Like the real API, a hash
+  // that does not resolve leaves the query unfiltered and says so.
+  const filters = Array.isArray(body.filters)
+    ? (body.filters as { field?: string; operator?: string; value?: unknown }[])
+    : [];
+  const keyFilter = filters.find((f) => f.field === 'api_key_id' && f.operator === 'eq');
+  const key = KEYS.find((k) => k.hash === keyFilter?.value);
+  // Grouped by key, a group's share is already its key's: keep the one group
+  // and do not apply the share a second time.
+  const byKey = dimension === 'api_key_id';
+  const keyShare = key && !byKey ? key.share : 1;
+
   const rows: Record<string, unknown>[] = [];
   for (let t = start; t < end; t += step) {
     const bucketSpend = spendBetween(t, Math.min(end, t + step));
     groupsFor(dimension).forEach((group, i) => {
-      const all = metricsFor(bucketSpend * group.share, i + Math.floor(t / DAY_MS));
+      if (key && byKey && group.key !== key.hash) return;
+      const all = metricsFor(bucketSpend * group.share * keyShare, i + Math.floor(t / DAY_MS));
       const row: Record<string, unknown> = {};
       for (const metric of requested) if (metric in all) row[metric] = all[metric];
       if (granularity) row[`date__${granularity}`] = iso(t);
@@ -291,6 +304,9 @@ function analyticsQuery(body: Record<string, unknown>) {
       data,
       metadata: { query_time_ms: 14, row_count: data.length, truncated: false },
       cachedAt: Date.now(),
+      ...(keyFilter && !key
+        ? { warnings: ['Could not resolve an api_key_id filter value.'] }
+        : null),
     },
   };
 }
