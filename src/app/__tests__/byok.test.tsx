@@ -2614,13 +2614,14 @@ describe('picker, identity node and workspace slot details', () => {
         totalCount: 2,
       });
       const client = harnessQueryClients[harnessQueryClients.length - 1];
+      // Cleared before the refetch: the landing can happen while it is still in flight.
+      announceSpy.mockClear();
+      focusSpy.mockClear();
       await act(async () => {
         await client?.refetchQueries({ queryKey: ['byok', 'management', 1], exact: true });
       });
       // The orphaned filter clears itself: the selected provider is gone, so the list returns to
       // unfiltered with the landing announcement and focus on the always-mounted All.
-      announceSpy.mockClear();
-      focusSpy.mockClear();
       await waitFor(() => expect(result.getByText('Work laptop')).toBeTruthy());
       await waitFor(() => expect(announceSpy).toHaveBeenCalledWith('2 credentials shown'));
       if (Platform.OS === 'ios') expect(focusSpy).toHaveBeenCalled();
