@@ -1139,6 +1139,8 @@ describe('settled screen does not re-render per credential probe', () => {
     await waitFor(() => expect(profiled.getByText('Edit')).toBeTruthy());
     // Zero after the below-fold latch fires (a legitimate mount commit).
     await waitFor(() => expect(profiled.getByText('Usage by window')).toBeTruthy());
+    // The spend breakdown loads once it mounts; its replies commit too.
+    await waitFor(() => expect(profiled.getByText('No activity in this window')).toBeTruthy());
     await act(async () => {});
     commits = 0;
     await act(async () => {
