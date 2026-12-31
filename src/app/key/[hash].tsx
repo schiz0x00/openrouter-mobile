@@ -27,6 +27,7 @@ import { InteractionManager, View, type TextStyle } from 'react-native';
 
 import { Icon } from '../../components/ui/Icon';
 import { FreshnessNote } from '../../components/FreshnessNote';
+import { KeySpendBreakdown } from '../../components/keys/KeySpendBreakdown';
 import { ManagementGate } from '../../components/ManagementGate';
 import {
   CAP_MODE_OPTIONS,
@@ -1548,6 +1549,11 @@ export default function KeyDetailScreen() {
               ))}
             </RowGroup>
           </Section>
+
+          {/* Remounts per account and key, so no other key's rows can linger. */}
+          {keyHash ? (
+            <KeySpendBreakdown key={`${credentialEpoch}:${keyHash}`} keyHash={keyHash} />
+          ) : null}
 
           {/* Facts only: label/status/name are carried by the strip and form above. */}
           <Section gap={theme.spacing.sm}>

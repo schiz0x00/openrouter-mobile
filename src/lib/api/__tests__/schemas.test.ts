@@ -3748,3 +3748,17 @@ describe('public catalog secret strip', () => {
     }
   });
 });
+
+describe('analyticsQuerySchema warnings', () => {
+  const warningsOf = (warnings: unknown) =>
+    analyticsQuerySchema.parse({ data: { data: [], metadata: {}, warnings } }).data.warnings;
+
+  it('still counts an array with an unreadable entry as a warning', () => {
+    expect(warningsOf([{ code: 'unresolved' }])).toEqual(['Unreadable warning']);
+    expect(warningsOf(['unresolved', null])).toEqual(['unresolved', 'Unreadable warning']);
+  });
+
+  it('reads a non-array as absent', () => {
+    expect(warningsOf('not-an-array')).toBeUndefined();
+  });
+});
