@@ -14,6 +14,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { formatDurationAxis } from '../../../lib/format/numbers';
 import { darkTheme, lightTheme } from '../../../theme/tokens';
 import { resetAccessibilityPreferencesForTests, ThemeProvider } from '../../../theme/ThemeProvider';
+import { pinDateMidWeek } from '../../../testing/midWeekDate';
 import { renderScreen, setIsFocused } from '../../../testing/screen';
 import { linearPathWithGaps } from '../geometry';
 import {
@@ -42,6 +43,11 @@ import {
 const DAY = 24 * 60 * 60 * 1000;
 /** A fixed Monday, so the bucket labels are stable across runs. */
 const START = Date.UTC(2026, 0, 5);
+
+// Readouts name the year only outside the current one, so "now" has to sit in
+// the fixtures' year for the labels to stay the same after it ends.
+beforeEach(pinDateMidWeek);
+afterEach(() => jest.useRealTimers());
 
 /** Epoch-ms timestamps, one per value. */
 function timestamps(count: number): number[] {
