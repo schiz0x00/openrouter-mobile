@@ -193,7 +193,11 @@ function fundedRow(input: AnalyticsInput) {
 beforeEach(() => {
   // The credit figures are deliberately different from the key card's
   // percentages, so an assertion on "25%" can only be the cap meter.
-  givenApi({ fetchKeyInfo: KEY_FIXTURE, fetchCredits: { total_credits: 20, total_usage: 19 } });
+  givenApi({
+    fetchKeyInfo: KEY_FIXTURE,
+    fetchCredits: { total_credits: 20, total_usage: 19 },
+    fetchApiKeys: [],
+  });
   useAnalyticsRangeStore.setState({ overviewRange: '7d', usageRange: '30d' });
 });
 
@@ -320,6 +324,7 @@ describe('retained data survives a failed background refetch', () => {
     const failure = new ApiError({ kind: 'server', message: 'Server exploded.' });
     (mockedOpenrouter.fetchCredits as jest.Mock).mockRejectedValue(failure);
     (mockedOpenrouter.fetchKeyInfo as jest.Mock).mockRejectedValue(failure);
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockRejectedValue(failure);
     routeAnalytics({
       stats: () => {
         throw failure;
@@ -334,6 +339,208 @@ describe('retained data survives a failed background refetch', () => {
     await waitFor(() => expect(screen.getAllByText('Try again')).toHaveLength(1));
     expect(screen.getAllByText('Server exploded.')).toHaveLength(1);
     expect(screen.queryByText('Key limits')).toBeNull();
+    expect(screen.queryByText('Keys to watch')).toBeNull();
+  });
+});
+
+describe('keys to watch', () => {
+  function listKey(overrides: Record<string, unknown> = {}) {
+    return {
+      hash: 'hash-a',
+      name: 'Alpha',
+      label: '***…a',
+      limit: 10,
+      limit_remaining: 2,
+      usage_daily: 1.2,
+      disabled: false,
+      expires_at: null,
+      created_at: '2026-01-01T00:00:00Z',
+      ...overrides,
+    };
+  }
+
+  const CALM = 'No key is near its cap and none has spent today.';
+  const UNKNOWN = 'Some keys did not report their figures.';
+
+  it('lists near-cap keys and spenders, and counts the rest', async () => {
+    givenApi({
+      fetchApiKeys: [
+        listKey(),
+        listKey({ hash: 'hash-b', name: 'Beta', limit: null, usage_daily: 5 }),
+        listKey({ hash: 'hash-c', name: 'Gamma', limit_remaining: null, usage_daily: null }),
+        listKey({ hash: null, name: 'Delta', limit: null, usage_daily: 2 }),
+        listKey({ hash: 'hash-e', name: 'Epsilon', limit: null, usage_daily: 0.25 }),
+      ],
+    });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Alpha, $1.20 today, $2.00 left, near its cap')).toBeTruthy()
+    );
+    expect(screen.getByLabelText('Beta, $5.00 today')).toBeTruthy();
+    expect(screen.getByLabelText('Delta, $2.00 today')).toBeTruthy();
+    expect(screen.queryByText('Epsilon')).toBeNull();
+    expect(screen.getByText('1 more key is near its cap or has spent today.')).toBeTruthy();
+    expect(screen.getByText(UNKNOWN)).toBeTruthy();
+    expect(screen.getByText('Today means the current UTC day.')).toBeTruthy();
+    expect(screen.queryByText('Key limits')).toBeNull();
+    expect(screen.queryByText(CALM)).toBeNull();
+    // A hash-less row is not a button.
+    await fireEvent.press(screen.getByText('Delta'));
+    expect(routerMock.push).not.toHaveBeenCalled();
+  });
+
+  it('says a figure is missing rather than showing zero', async () => {
+    givenApi({ fetchApiKeys: [listKey({ limit_remaining: null })] });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() =>
+      expect(screen.getByLabelText('Alpha, $1.20 today, Amount left not reported')).toBeTruthy()
+    );
+    expect(screen.getByText(UNKNOWN)).toBeTruthy();
+  });
+
+  it('opens a key once on a double tap', async () => {
+    givenApi({ fetchApiKeys: [listKey()] });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    const name = await waitFor(() => screen.getByText('Alpha'));
+    await fireEvent.press(name);
+    await fireEvent.press(name);
+    expect(routerMock.push).toHaveBeenCalledTimes(1);
+    expect(routerMock.push).toHaveBeenCalledWith({
+      pathname: '/key/[hash]',
+      params: { hash: 'hash-a' },
+    });
+  });
+
+  it.each([
+    ['all figures are known', [listKey({ limit_remaining: 9, usage_daily: 0 })], CALM],
+    ['today is unreported', [listKey({ limit: null, usage_daily: null })], UNKNOWN],
+    ['no key is active', [listKey({ disabled: true })], 'There are no active keys.'],
+  ])('summarises the list when %s', async (_name, keys, line) => {
+    givenApi({ fetchApiKeys: keys });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText(line)).toBeTruthy());
+    if (line !== CALM) expect(screen.queryByText(CALM)).toBeNull();
+  });
+
+  it('limits the calm line to the loaded keys at a full page', async () => {
+    givenApi({
+      fetchApiKeys: Array.from({ length: 100 }, (_, index) =>
+        listKey({ hash: `hash-${index}`, limit: null, usage_daily: 0 })
+      ),
+    });
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() =>
+      expect(
+        screen.getByText('No loaded key is near its cap and none has spent today.')
+      ).toBeTruthy()
+    );
+    expect(screen.getByText('This list may be incomplete: only 100 keys are loaded.')).toBeTruthy();
+    expect(screen.queryByText(CALM)).toBeNull();
+  });
+
+  it('keeps a failed list read inside the section', async () => {
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockRejectedValue(
+      new ApiError({ kind: 'server', message: 'Key list failed.' })
+    );
+    routeAnalytics({ stats: (input) => [fundedRow(input)] });
+
+    await renderScreen(<OverviewScreen />);
+
+    await waitFor(() => expect(screen.getByText('Key list failed.')).toBeTruthy());
+    expect(screen.getByText('Keys to watch')).toBeTruthy();
+    expect(screen.getByText(/\$12\.50 total/)).toBeTruthy();
+    expect(screen.queryByText(CALM)).toBeNull();
+  });
+
+  it('keeps an offline list read inside the section beside settled figures', async () => {
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockImplementation(
+      () => new Promise<never>(() => undefined)
+    );
+    routeAnalytics({ stats: (input) => [fundedRow(input)] });
+
+    await renderScreen(<OverviewScreen />);
+    await waitFor(() => expect(screen.getByLabelText('Loading keys to watch')).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy());
+
+    onlineManager.setOnline(false);
+    try {
+      await waitFor(() => expect(screen.getByText('You are offline.')).toBeTruthy());
+      expect(screen.queryByLabelText('Loading keys to watch')).toBeNull();
+      expect(screen.getByText(/\$12\.50 total/)).toBeTruthy();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+    await act(async () => {});
+  });
+
+  it('drops a key that was disabled once the list is re-read', async () => {
+    givenApi({ fetchApiKeys: [listKey()] });
+    routeAnalytics({});
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    registerHarnessQueryClient(client);
+    await renderScreen(
+      <QueryClientProvider client={client}>
+        <OverviewScreen />
+      </QueryClientProvider>
+    );
+    await waitFor(() => expect(screen.getByText('Alpha')).toBeTruthy());
+
+    givenApi({ fetchApiKeys: [listKey({ disabled: true })] });
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: queryKeys.apiKeys('management', 1) });
+    });
+
+    await waitFor(() => expect(screen.queryByText('Alpha')).toBeNull());
+  });
+
+  it('requests the list only after the hero settles or the fallback fires', async () => {
+    jest.useFakeTimers();
+    try {
+      (mockedOpenrouter.queryAnalytics as jest.Mock).mockImplementation(
+        () => new Promise(() => undefined)
+      );
+      (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+
+      await renderScreen(<OverviewScreen />);
+      await act(async () => {
+        jest.advanceTimersByTime(2_000);
+      });
+      expect(mockedOpenrouter.fetchApiKeys).not.toHaveBeenCalled();
+
+      await act(async () => {
+        jest.advanceTimersByTime(1_500);
+      });
+      expect(mockedOpenrouter.fetchApiKeys).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('never requests the list for a regular key, which keeps its limits card', async () => {
+    (mockedOpenrouter.fetchApiKeys as jest.Mock).mockClear();
+    routeAnalytics({});
+
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
+
+    await waitFor(() => expect(screen.getByText(KEY_FIXTURE.label)).toBeTruthy());
+    expect(screen.getByText('Key limits')).toBeTruthy();
+    expect(screen.queryByText('Keys to watch')).toBeNull();
+    expect(mockedOpenrouter.fetchApiKeys).not.toHaveBeenCalled();
   });
 });
 
@@ -569,7 +776,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
   it('measures the cap against the reset window, not the key lifetime', async () => {
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     // $10 cap, $7.50 remaining => 25% of the window used. Lifetime usage is
     // ($4.50 lifetime usage would read 45%.)
@@ -582,7 +789,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
   it('counts down to the next reset', async () => {
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     await waitFor(() => expect(screen.getByText(/^Resets in /)).toBeTruthy());
   });
@@ -590,7 +797,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
   it('gives the free-model allowance the same mini-meter treatment as the spend cap', async () => {
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     // The spread is AT-hidden when the meter renders (its count folds
     // into the meter's label — one stop, not three), so sighted-text
@@ -610,7 +817,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     givenApi({ fetchKeyInfo: { ...KEY_FIXTURE, limit_reset: null } });
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     await waitFor(() => expect(screen.getByText('Does not reset automatically')).toBeTruthy());
   });
@@ -619,7 +826,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     givenApi({ fetchKeyInfo: { ...KEY_FIXTURE, limit_reset: 'quarterly' } });
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     await waitFor(() => expect(screen.getByText('Resets: quarterly')).toBeTruthy());
   });
@@ -631,7 +838,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     routeAnalytics({});
     const openURL = jest.spyOn(Linking, 'openURL').mockResolvedValue(undefined);
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     // Exactly one visible statement of the missing cap — the meter's own
     // ("No spend cap" / "No limit" wording is the meter's, Display-owned);
@@ -648,9 +855,9 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     ).toBeTruthy();
     expect(screen.queryByText('A runaway loop bills the account until you notice.')).toBeNull();
     expect(screen.queryByText(/blast radius/)).toBeNull();
-    // No meter track for "no limit": the balance meter and the free-quota
-    // mini-meter are the only tracks on screen.
-    expect(screen.getAllByTestId('progress-track')).toHaveLength(2);
+    // No meter track for "no limit": the free-quota mini-meter is the only
+    // track on screen.
+    expect(screen.getAllByTestId('progress-track')).toHaveLength(1);
 
     await fireEvent.press(screen.getByText('Set a limit at openrouter.ai/settings/keys'));
     expect(openURL).toHaveBeenCalledWith('https://openrouter.ai/settings/keys');
@@ -663,7 +870,7 @@ describe('the key card states the cap, its reset and the free-model allowance', 
     });
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     await waitFor(() =>
       expect(screen.getByText('No spend today, this week or this month')).toBeTruthy()
@@ -723,7 +930,7 @@ describe('a range switch keeps the previous window on its own axis', () => {
     // `marginRight` would collapse the gutter between label and figure.
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     const label = await waitFor(() => screen.getByText(KEY_FIXTURE.label));
     const style = StyleSheet.flatten(label.props.style as never) as Record<string, unknown>;
@@ -1496,22 +1703,21 @@ describe('ranking honesty, latch, retention and remedies', () => {
     });
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     await waitFor(() =>
       expect(screen.getByText('0 of 50 left', { includeHiddenElements: true })).toBeTruthy()
     );
     expect(screen.getByText('Free models draw on a separate daily allowance.')).toBeTruthy();
     expect(screen.queryByText(/not on the spend cap above/)).toBeNull();
-    // Hero meter (5% used, accent) and free-model meter (100% used): the
-    // exhausted meter must not render in the healthy accent colour.
+    // Free-model meter at 100% used: the exhausted meter must not render in
+    // the healthy accent colour.
     const fills = screen.getAllByTestId('progress-fill');
-    expect(fills).toHaveLength(2);
+    expect(fills).toHaveLength(1);
     const flat = (node: (typeof fills)[number]) =>
       StyleSheet.flatten(node.props.style as never) as Record<string, unknown>;
-    const heroFill = flat(fills[0]!);
-    const freeFill = flat(fills[1]!);
-    expect(freeFill.backgroundColor).not.toBe(heroFill.backgroundColor);
+    const freeFill = flat(fills[0]!);
+    expect(freeFill.backgroundColor).toBe(themes.light.colors.danger);
     expect(freeFill.backgroundColor).not.toBe('#C8FF00');
     expect(freeFill.transform).toEqual([{ scaleX: 1 }]);
   });
@@ -1705,18 +1911,13 @@ describe('ranking honesty, latch, retention and remedies', () => {
     await act(async () => {});
   });
 
-  it('shows an offline retry for Key limits while /key is paused beside settled siblings', async () => {
-    routeAnalytics({
-      stats: (input) => [fundedRow(input)],
-    });
+  it('shows an offline retry for Key limits while /key is paused', async () => {
     (mockedOpenrouter.fetchKeyInfo as jest.Mock).mockImplementation(
       () => new Promise<never>(() => undefined)
     );
 
-    await renderScreen(<OverviewScreen />);
-    await waitFor(() => expect(screen.getByText(/\$12\.50 total/)).toBeTruthy(), {
-      timeout: 5_000,
-    });
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
+    await waitFor(() => expect(screen.getByLabelText('Loading key limits')).toBeTruthy());
 
     onlineManager.setOnline(false);
     try {
@@ -1878,7 +2079,7 @@ describe('ranking honesty, latch, retention and remedies', () => {
     givenApi({ fetchKeyInfo: { ...KEY_FIXTURE, usage: null } });
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     const label = await waitFor(() => screen.getByText(KEY_FIXTURE.label));
     // The spread row carries only the key label: an unreported lifetime
@@ -2418,7 +2619,7 @@ describe('unreported figures, announcements and retained windows', () => {
     });
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     await waitFor(() => expect(screen.getByText('50 allowance')).toBeTruthy());
     // No meter renders (the used fraction is unknown), so the spread is
@@ -2430,7 +2631,7 @@ describe('unreported figures, announcements and retained windows', () => {
   it('folds the free-model count into the meter label and hides the spread from AT when the meter renders', async () => {
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     await waitFor(() =>
       expect(screen.getByLabelText(/Free-model requests today, 12 of 50 left/)).toBeTruthy()
@@ -2745,7 +2946,24 @@ describe('unreported figures, announcements and retained windows', () => {
     }
   });
 
-  it('caps the key name at two lines and the remedy label at none, and labels the lifetime figure', async () => {
+  it('caps the key name at two lines and labels the lifetime figure', async () => {
+    const dimsSpy = jest
+      .spyOn(Dimensions, 'get')
+      .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 2 }) as never);
+    try {
+      routeAnalytics({});
+
+      await renderScreen(<OverviewScreen />, { tier: 'regular' });
+
+      await waitFor(() => expect(screen.getByText(KEY_FIXTURE.label)).toBeTruthy());
+      expect(screen.getByText(KEY_FIXTURE.label).props.numberOfLines).toBe(2);
+      expect(screen.getByLabelText('Lifetime spend $4.50')).toBeTruthy();
+    } finally {
+      dimsSpy.mockRestore();
+    }
+  });
+
+  it('leaves the Add-credits remedy label uncapped at large text', async () => {
     const dimsSpy = jest
       .spyOn(Dimensions, 'get')
       .mockImplementation(() => ({ width: 360, height: 800, scale: 2, fontScale: 2 }) as never);
@@ -2755,11 +2973,10 @@ describe('unreported figures, announcements and retained windows', () => {
 
       await renderScreen(<OverviewScreen />);
 
-      await waitFor(() => expect(screen.getByText(KEY_FIXTURE.label)).toBeTruthy());
-      expect(screen.getByText(KEY_FIXTURE.label).props.numberOfLines).toBe(2);
-      const remedyLabel = screen.getByText('Add credits at openrouter.ai/settings/credits');
+      const remedyLabel = await waitFor(() =>
+        screen.getByText('Add credits at openrouter.ai/settings/credits')
+      );
       expect(remedyLabel.props.numberOfLines).toBeUndefined();
-      expect(screen.getByLabelText('Lifetime spend $4.50')).toBeTruthy();
     } finally {
       dimsSpy.mockRestore();
     }
@@ -2860,7 +3077,7 @@ describe('announcements, offline retention and latch re-arming', () => {
     });
     routeAnalytics({});
 
-    await renderScreen(<OverviewScreen />);
+    await renderScreen(<OverviewScreen />, { tier: 'regular' });
 
     await waitFor(() =>
       expect(screen.getByText('A runaway loop bills the account until you notice.')).toBeTruthy()

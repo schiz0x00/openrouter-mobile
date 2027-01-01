@@ -20,6 +20,7 @@ import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-na
 import { scheduleOnRN } from 'react-native-worklets';
 import * as Clipboard from 'expo-clipboard';
 
+import { CONSUMPTION_WARNING_LEVEL } from '../../lib/analytics/summary';
 import { type Theme } from '../../theme/tokens';
 import { easeOut } from '../../theme/motion';
 import { haptics, useReduceMotion, useTheme } from '../../theme/ThemeProvider';
@@ -297,7 +298,7 @@ export interface ProgressMeterProps {
 export function consumptionTone(used: number | null): 'accent' | 'warning' | 'danger' {
   if (used === null || !Number.isFinite(used)) return 'accent';
   if (used > 1 || used >= 0.95) return 'danger';
-  if (used >= 0.75) return 'warning';
+  if (used >= CONSUMPTION_WARNING_LEVEL) return 'warning';
   return 'accent';
 }
 

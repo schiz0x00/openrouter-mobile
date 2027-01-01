@@ -27,6 +27,7 @@ import {
 import { RankedBars, TimeSeriesChart } from '../../components/charts';
 import { isPressableModelItem } from '../../components/charts/DonutChart';
 import { FreshnessNote } from '../../components/FreshnessNote';
+import { KeysToWatch } from '../../components/keys/KeysToWatch';
 import { ManagementGate } from '../../components/ManagementGate';
 import { ResetCountdown } from '../../components/ResetCountdown';
 import { VendorLogo } from '../../components/VendorLogo';
@@ -65,6 +66,7 @@ import {
   REFETCH_INTERVALS,
   settleOrPaused,
   useAnalytics,
+  useApiKeys,
   useCredits,
   useKeyInfo,
   useOverviewAnalytics,
@@ -447,6 +449,7 @@ export default function OverviewScreen() {
   const connected = useIsConnected();
   const canAnalytics = useCan('analytics.query');
   const canBalance = useCan('credits.balance');
+  const canManageKeys = useCan('keys.manage');
 
   // The per-tab range store: Overview's scope only. `setRange('overview', …)`
   // leaves Usage's 30D default untouched.
@@ -591,6 +594,8 @@ export default function OverviewScreen() {
   // the list must not join the cold-start hero burst.
   const { icons: providerIcons, dataUpdatedAt: providerIconsUpdatedAt } =
     useProviderIconsWithMeta(secondaryAnalyticsEnabled);
+  // Shares its cache entry with the Keys tab.
+  const keyListQuery = useApiKeys(tier, secondaryAnalyticsEnabled && canManageKeys);
 
   const queryClient = useQueryClient();
   // A failed external open raises a Notice (and a native announcement)
@@ -634,6 +639,9 @@ export default function OverviewScreen() {
       if (secondaryAnalyticsEnabled) {
         if (!retryAfterWaiting(previousQuery.error)) tasks.push(previousQuery.refetch());
         if (!retryAfterWaiting(modelsQuery.error)) tasks.push(modelsQuery.refetch());
+        if (canManageKeys && !retryAfterWaiting(keyListQuery.error)) {
+          tasks.push(keyListQuery.refetch());
+        }
       }
       await settleOrPaused(queryClient, tasks);
       // If verify() left a store error (regular-key pull), refetch /key
@@ -660,13 +668,20 @@ export default function OverviewScreen() {
     previousQuery,
     modelsQuery,
     keyQuery,
+    canManageKeys,
+    keyListQuery,
   ]);
 
   // A *re*-read only: skeletons have nothing to re-read, so the spinner
   // waits until some query holds data.
-  const refreshing = [keyQuery, creditsQuery, overviewQuery, previousQuery, modelsQuery].some(
-    (query) => query.isFetching && query.data !== undefined && !query.isPlaceholderData
-  );
+  const refreshing = [
+    keyQuery,
+    creditsQuery,
+    overviewQuery,
+    previousQuery,
+    modelsQuery,
+    keyListQuery,
+  ].some((query) => query.isFetching && query.data !== undefined && !query.isPlaceholderData);
   // Manual pulls (and the credential probe they await) stay visible even
   // when no enabled query has data yet — notably the regular-key tier.
   const refreshBusy = manualRefreshing || refreshing;
@@ -1080,7 +1095,7 @@ export default function OverviewScreen() {
    * stamps that query's data.
    */
   const staleFailure = useMemo(() => {
-    const failed = [previousQuery, keyQuery, creditsQuery, overviewQuery, modelsQuery]
+    const failed = [previousQuery, keyQuery, creditsQuery, overviewQuery, modelsQuery, keyListQuery]
       .filter(
         (query) =>
           query.error !== null &&
@@ -1096,6 +1111,7 @@ export default function OverviewScreen() {
     creditsQuery,
     overviewQuery,
     modelsQuery,
+    keyListQuery,
     displayedFrozenOverview,
     modelsFrozenFailed,
   ]);
@@ -1108,6 +1124,7 @@ export default function OverviewScreen() {
       overviewQuery.dataUpdatedAt,
       previousQuery.dataUpdatedAt,
       modelsQuery.dataUpdatedAt,
+      keyListQuery.dataUpdatedAt,
       // A retained frozen ranking keeps its own settle stamp.
       modelsShowFrozen && frozenModels ? frozenModels.updatedAt : 0,
     ].filter((value): value is number => typeof value === 'number' && value > 0);
@@ -1137,6 +1154,7 @@ export default function OverviewScreen() {
     overviewQuery.dataUpdatedAt,
     previousQuery.dataUpdatedAt,
     modelsQuery.dataUpdatedAt,
+    keyListQuery.dataUpdatedAt,
     modelsShowFrozen,
     frozenModels,
     staleError,
@@ -1154,6 +1172,7 @@ export default function OverviewScreen() {
     keyQuery,
     ...(canBalance ? [creditsQuery] : []),
     ...(canAnalytics ? [overviewQuery, previousQuery, modelsQuery] : []),
+    ...(canManageKeys ? [keyListQuery] : []),
   ];
   // A retained frozen window blocks the wipe.
   const totalFailure =
@@ -1499,7 +1518,8 @@ export default function OverviewScreen() {
     overviewQuery.data === undefined &&
     // A retained Top-models ranking or previous read blocks the wipe too.
     modelsQuery.data === undefined &&
-    previousQuery.data === undefined
+    previousQuery.data === undefined &&
+    keyListQuery.data === undefined
   ) {
     return (
       <Screen
@@ -1594,7 +1614,7 @@ export default function OverviewScreen() {
               </Text>
               {keyUsage.freeModelLimit !== null ? (
                 <Text variant="caption" tone="tertiary">
-                  {`Free models draw on a daily allowance of ${plural(keyUsage.freeModelLimit, 'request')} — see Key limits below.`}
+                  {`Free models draw on a daily allowance of ${plural(keyUsage.freeModelLimit, 'request')}.`}
                 </Text>
               ) : (
                 <Text variant="caption" tone="tertiary">
@@ -1906,159 +1926,163 @@ export default function OverviewScreen() {
         </Section>
       ) : null}
 
-      {/* ------------------------------------------------------ key limits */}
+      {/* ------------------------------------- keys to watch / key limits */}
       {/* "Key limits", not "This key": the hero already shows that spend. */}
-      <Section>
-        <SectionHeader title="Key limits" />
-        {!keySettled ? (
-          isOfflinePending(keyQuery.isPending, keyQuery.fetchStatus, online) ? (
-            <CompactQueryError query={keyQuery} offline />
-          ) : keyQuery.isPending || !keyQuery.error ? (
-            <SkeletonPulse
-              accessibilityLabel="Loading key limits"
-              style={{ gap: theme.spacing.md }}
-            >
-              <Skeleton width="55%" height={18} />
-              <Skeleton width="100%" height={8} radius={theme.radius.md} />
-              <Skeleton width="70%" height={13} />
-              <Skeleton width="100%" height={8} radius={theme.radius.md} />
-              <Skeleton width="60%" height={13} />
-              <Skeleton width="100%" height={64} radius={theme.radius.md} />
-            </SkeletonPulse>
+      {canManageKeys ? (
+        <KeysToWatch query={keyListQuery} online={online} />
+      ) : (
+        <Section>
+          <SectionHeader title="Key limits" />
+          {!keySettled ? (
+            isOfflinePending(keyQuery.isPending, keyQuery.fetchStatus, online) ? (
+              <CompactQueryError query={keyQuery} offline />
+            ) : keyQuery.isPending || !keyQuery.error ? (
+              <SkeletonPulse
+                accessibilityLabel="Loading key limits"
+                style={{ gap: theme.spacing.md }}
+              >
+                <Skeleton width="55%" height={18} />
+                <Skeleton width="100%" height={8} radius={theme.radius.md} />
+                <Skeleton width="70%" height={13} />
+                <Skeleton width="100%" height={8} radius={theme.radius.md} />
+                <Skeleton width="60%" height={13} />
+                <Skeleton width="100%" height={64} radius={theme.radius.md} />
+              </SkeletonPulse>
+            ) : (
+              <CompactQueryError query={keyQuery} />
+            )
           ) : (
-            <CompactQueryError query={keyQuery} />
-          )
-        ) : (
-          <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.md }}>
-            <View style={styles.spread}>
-              <Text variant="bodyStrong" numberOfLines={2} style={styles.spreadText}>
-                {keyLabel ?? 'Connected key'}
-              </Text>
-              {showKeyUsageFigure && keyUsage.usage !== null ? (
-                <Text
-                  variant="callout"
-                  tone="secondary"
-                  tabular
-                  style={styles.spreadValue}
-                  accessibilityLabel={`Lifetime spend ${formatMoney(keyUsage.usage)}`}
-                >
-                  {formatMoney(keyUsage.usage)}
+            <Surface level="base" padding={theme.spacing.lg} style={{ gap: theme.spacing.md }}>
+              <View style={styles.spread}>
+                <Text variant="bodyStrong" numberOfLines={2} style={styles.spreadText}>
+                  {keyLabel ?? 'Connected key'}
                 </Text>
-              ) : null}
-            </View>
-
-            {keyUsage.isUncapped ? (
-              <>
-                {/* The sentence is the consequence; the meter states the cap fact. */}
-                <Text variant="caption" tone="secondary">
-                  {keyUsage.isFreeTier
-                    ? "A runaway loop burns through today's free allowance instead of your credits."
-                    : 'A runaway loop bills the account until you notice.'}
-                </Text>
-                {/* No track for "no limit": label + "No limit" is the statement. */}
-                <ProgressMeter value={null} caption="Spend cap" noLimit />
-                <RemedyRow
-                  label="Set a limit at openrouter.ai/settings/keys"
-                  onPress={openSetLimit}
-                />
-                {externalFailureNotice('openrouter.ai/settings/keys')}
-              </>
-            ) : (
-              <>
-                <View style={{ gap: theme.spacing.xs }}>
-                  <ProgressMeter
-                    value={keyUsage.limitUsed}
-                    tone={consumptionTone(keyUsage.limitUsed)}
-                    caption={
-                      keyUsage.limit !== null
-                        ? `Used against a ${formatMoney(keyUsage.limit)} cap`
-                        : 'Used against this key’s limit'
-                    }
-                  />
-                  {keyUsage.limitRemaining !== null ? (
-                    <Text variant="caption" tone="tertiary">
-                      {`${formatMoney(keyUsage.limitRemaining)} left`}
-                    </Text>
-                  ) : null}
-                  <ResetCountdown
-                    reset={keyQuery.data?.limit_reset ?? null}
-                    fallback="Does not reset automatically"
-                  />
-                </View>
-              </>
-            )}
-
-            {/* Free-model counter from `/key`: same mini-meter as the spend cap. */}
-            {keyUsage.freeModelLimit !== null ? (
-              <View style={{ gap: theme.spacing.xs }}>
-                {/* Hidden from AT when the meter renders (its label carries the count). */}
-                <View
-                  style={styles.spread}
-                  accessibilityElementsHidden={freeModelUsedFraction !== null}
-                  importantForAccessibility={
-                    freeModelUsedFraction !== null ? 'no-hide-descendants' : undefined
-                  }
-                  {...(freeModelUsedFraction !== null && Platform.OS === 'web'
-                    ? ({ 'aria-hidden': true } as Record<string, unknown>)
-                    : null)}
-                >
-                  <Text variant="caption" tone="secondary" style={styles.spreadText}>
-                    Free-model requests today
+                {showKeyUsageFigure && keyUsage.usage !== null ? (
+                  <Text
+                    variant="callout"
+                    tone="secondary"
+                    tabular
+                    style={styles.spreadValue}
+                    accessibilityLabel={`Lifetime spend ${formatMoney(keyUsage.usage)}`}
+                  >
+                    {formatMoney(keyUsage.usage)}
                   </Text>
-                  <Text variant="captionStrong" tabular style={styles.spreadValue}>
-                    {keyUsage.freeModelRemaining !== null
-                      ? `${formatInteger(keyUsage.freeModelRemaining)} of ${formatInteger(
-                          keyUsage.freeModelLimit
-                        )} left`
-                      : `${formatInteger(keyUsage.freeModelLimit)} allowance`}
-                  </Text>
-                </View>
-                {freeModelUsedFraction !== null && keyUsage.freeModelRemaining !== null ? (
-                  // No visible caption: it would print the label twice.
-                  <ProgressMeter
-                    value={freeModelUsedFraction}
-                    tone={consumptionTone(freeModelUsedFraction)}
-                    accessibilityLabel={`Free-model requests today, ${formatInteger(keyUsage.freeModelRemaining)} of ${formatInteger(keyUsage.freeModelLimit)} left`}
-                  />
                 ) : null}
-                <Text variant="micro" tone="tertiary">
-                  {keyUsage.isFreeTier
-                    ? 'Free models draw on this daily allowance instead of your credits.'
-                    : keyUsage.isUncapped
-                      ? 'Free models draw on a separate daily allowance.'
-                      : 'Free models draw on a separate daily allowance, not on the spend cap above.'}
-                </Text>
               </View>
-            ) : null}
 
-            {keyTrioAllZero ? (
-              <Text variant="caption" tone="secondary">
-                No spend today, this week or this month
-              </Text>
-            ) : (
-              <View style={styles.keyStats}>
-                {[
-                  { label: 'Today', detail: 'UTC day', value: keyUsage.daily },
-                  { label: 'This week', detail: 'UTC week', value: keyUsage.weekly },
-                  { label: 'This month', detail: 'UTC month', value: keyUsage.monthly },
-                ].map((stat) => (
-                  <Stat
-                    key={stat.label}
-                    label={stat.label}
-                    detail={stat.detail}
-                    value={formatMoney(stat.value)}
-                    align="left"
-                    reserveLabelLines
-                    reserveValueLines
-                    reserveDetailSlot
-                    style={styles.keyStat}
+              {keyUsage.isUncapped ? (
+                <>
+                  {/* The sentence is the consequence; the meter states the cap fact. */}
+                  <Text variant="caption" tone="secondary">
+                    {keyUsage.isFreeTier
+                      ? "A runaway loop burns through today's free allowance instead of your credits."
+                      : 'A runaway loop bills the account until you notice.'}
+                  </Text>
+                  {/* No track for "no limit": label + "No limit" is the statement. */}
+                  <ProgressMeter value={null} caption="Spend cap" noLimit />
+                  <RemedyRow
+                    label="Set a limit at openrouter.ai/settings/keys"
+                    onPress={openSetLimit}
                   />
-                ))}
-              </View>
-            )}
-          </Surface>
-        )}
-      </Section>
+                  {externalFailureNotice('openrouter.ai/settings/keys')}
+                </>
+              ) : (
+                <>
+                  <View style={{ gap: theme.spacing.xs }}>
+                    <ProgressMeter
+                      value={keyUsage.limitUsed}
+                      tone={consumptionTone(keyUsage.limitUsed)}
+                      caption={
+                        keyUsage.limit !== null
+                          ? `Used against a ${formatMoney(keyUsage.limit)} cap`
+                          : 'Used against this key’s limit'
+                      }
+                    />
+                    {keyUsage.limitRemaining !== null ? (
+                      <Text variant="caption" tone="tertiary">
+                        {`${formatMoney(keyUsage.limitRemaining)} left`}
+                      </Text>
+                    ) : null}
+                    <ResetCountdown
+                      reset={keyQuery.data?.limit_reset ?? null}
+                      fallback="Does not reset automatically"
+                    />
+                  </View>
+                </>
+              )}
+
+              {/* Free-model counter from `/key`: same mini-meter as the spend cap. */}
+              {keyUsage.freeModelLimit !== null ? (
+                <View style={{ gap: theme.spacing.xs }}>
+                  {/* Hidden from AT when the meter renders (its label carries the count). */}
+                  <View
+                    style={styles.spread}
+                    accessibilityElementsHidden={freeModelUsedFraction !== null}
+                    importantForAccessibility={
+                      freeModelUsedFraction !== null ? 'no-hide-descendants' : undefined
+                    }
+                    {...(freeModelUsedFraction !== null && Platform.OS === 'web'
+                      ? ({ 'aria-hidden': true } as Record<string, unknown>)
+                      : null)}
+                  >
+                    <Text variant="caption" tone="secondary" style={styles.spreadText}>
+                      Free-model requests today
+                    </Text>
+                    <Text variant="captionStrong" tabular style={styles.spreadValue}>
+                      {keyUsage.freeModelRemaining !== null
+                        ? `${formatInteger(keyUsage.freeModelRemaining)} of ${formatInteger(
+                            keyUsage.freeModelLimit
+                          )} left`
+                        : `${formatInteger(keyUsage.freeModelLimit)} allowance`}
+                    </Text>
+                  </View>
+                  {freeModelUsedFraction !== null && keyUsage.freeModelRemaining !== null ? (
+                    // No visible caption: it would print the label twice.
+                    <ProgressMeter
+                      value={freeModelUsedFraction}
+                      tone={consumptionTone(freeModelUsedFraction)}
+                      accessibilityLabel={`Free-model requests today, ${formatInteger(keyUsage.freeModelRemaining)} of ${formatInteger(keyUsage.freeModelLimit)} left`}
+                    />
+                  ) : null}
+                  <Text variant="micro" tone="tertiary">
+                    {keyUsage.isFreeTier
+                      ? 'Free models draw on this daily allowance instead of your credits.'
+                      : keyUsage.isUncapped
+                        ? 'Free models draw on a separate daily allowance.'
+                        : 'Free models draw on a separate daily allowance, not on the spend cap above.'}
+                  </Text>
+                </View>
+              ) : null}
+
+              {keyTrioAllZero ? (
+                <Text variant="caption" tone="secondary">
+                  No spend today, this week or this month
+                </Text>
+              ) : (
+                <View style={styles.keyStats}>
+                  {[
+                    { label: 'Today', detail: 'UTC day', value: keyUsage.daily },
+                    { label: 'This week', detail: 'UTC week', value: keyUsage.weekly },
+                    { label: 'This month', detail: 'UTC month', value: keyUsage.monthly },
+                  ].map((stat) => (
+                    <Stat
+                      key={stat.label}
+                      label={stat.label}
+                      detail={stat.detail}
+                      value={formatMoney(stat.value)}
+                      align="left"
+                      reserveLabelLines
+                      reserveValueLines
+                      reserveDetailSlot
+                      style={styles.keyStat}
+                    />
+                  ))}
+                </View>
+              )}
+            </Surface>
+          )}
+        </Section>
+      )}
 
       {/* One combined gate, after the content a regular key *can* use. */}
       {missingCapabilities.length > 0 ? (

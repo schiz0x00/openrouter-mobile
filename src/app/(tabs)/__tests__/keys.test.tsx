@@ -216,6 +216,69 @@ beforeEach(() => {
   screenCapture.disableAppSwitcherProtectionAsync.mockResolvedValue(undefined);
 });
 
+describe('sorting by today’s spend', () => {
+  const FIXTURES = [
+    keyFixture({ hash: 'h-a', name: 'Alpha key', usage: 30, usage_daily: 1 }),
+    keyFixture({ hash: 'h-b', name: 'Beta key', usage: 20, usage_daily: null, limit: null }),
+    keyFixture({ hash: 'h-c', name: 'Gamma key', usage: 10, usage_daily: 7, limit: null }),
+  ];
+
+  function rowOrder(result: Awaited<ReturnType<typeof renderScreen>>): string[] {
+    return result
+      .getAllByLabelText(/^(Alpha|Beta|Gamma) key,/)
+      .map((row) => String(row.props.accessibilityLabel).split(',')[0]!);
+  }
+
+  async function renderList() {
+    givenApi({ fetchApiKeys: FIXTURES });
+    const result = await renderScreen(<KeysScreen />);
+    await waitFor(() => expect(result.getByText('Alpha key')).toBeTruthy());
+    return result;
+  }
+
+  it('keeps total order by default and shows each row’s spend today', async () => {
+    const result = await renderList();
+    expect(rowOrder(result)).toEqual(['Alpha key', 'Beta key', 'Gamma key']);
+    expect(result.getByText('$1.00 today')).toBeTruthy();
+    expect(result.getByText('Today not reported')).toBeTruthy();
+    expect(result.getByLabelText(/Alpha key,.*\$1\.00 spent today/)).toBeTruthy();
+    expect(result.getByLabelText(/Beta key,.*today not reported/)).toBeTruthy();
+    expect(
+      result.getByText(
+        'Sorted by total spend. Today is the current UTC day. Caps and limits are also managed at openrouter.ai/settings/keys.'
+      )
+    ).toBeTruthy();
+  });
+
+  it('sorts by today with unknown last, under search and filter too', async () => {
+    const result = await renderList();
+    await fireEvent.press(result.getByText('Today'));
+    expect(rowOrder(result)).toEqual(['Gamma key', 'Alpha key', 'Beta key']);
+    expect(
+      result.getByText(
+        'Sorted by today’s spend. Today is the current UTC day. Keys whose spend today was not reported are listed last. Caps and limits are also managed at openrouter.ai/settings/keys.'
+      )
+    ).toBeTruthy();
+
+    await fireEvent.press(result.getByLabelText(/Uncapped, 2 keys/));
+    expect(rowOrder(result)).toEqual(['Gamma key', 'Beta key']);
+    await fireEvent.changeText(result.getByTestId('keys-search'), 'beta');
+    await waitFor(() => expect(rowOrder(result)).toEqual(['Beta key']));
+  });
+
+  it('returns to total order when the credential changes', async () => {
+    const result = await renderList();
+    await fireEvent.press(result.getByText('Today'));
+    expect(rowOrder(result)[0]).toBe('Gamma key');
+
+    await act(async () => {
+      useCredentialStore.setState((state) => ({ epoch: state.epoch + 1 }));
+    });
+
+    await waitFor(() => expect(rowOrder(result)).toEqual(['Alpha key', 'Beta key', 'Gamma key']));
+  });
+});
+
 describe('no key connected', () => {
   it('connects with management intent, because this tab is management-gated whole', async () => {
     const result = await renderScreen(<KeysScreen />, { tier: null });
